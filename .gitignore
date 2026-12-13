@@ -1,0 +1,84 @@
+# ==============================================================================
+# Battlefield 1 VR Mod — Defense-in-Depth .gitignore
+# Excludes all game binaries, local reverse-engineering artifacts, personal
+# machine reports, build outputs, credentials, and temporary files.
+# ==============================================================================
+
+# --- Local game sandbox, reference repos, RE dumps, and agent scratchpads ---
+/Game/
+/build/
+/out/
+/release/
+/dist/
+/Ref/
+/local/
+/.agents/
+/.vs/
+/.vscode/
+/.idea/
+/CMakeUserPresets.json
+
+# --- Local helper tools & Steam/bridge utilities (keep tools/bf1vr_probe.py) ---
+/tools/DepotDownloader/
+/tools/dsh-bf1-bridge/
+/tools/Register-BF1.reg
+/tools/OneKey-Register.bat
+/tools/Download-BF1-Legacy.*
+/tools/Toggle-BF1-Version.*
+/tools/dump_fb_types.py
+/tools/__pycache__/
+*.pyc
+__pycache__/
+
+# --- Machine-specific reports & internal working notes ---
+/docs/environment.md
+/docs/handoff.md
+/docs/test-results.md
+/docs/access-feasibility.md
+/docs/reverse-engineering.md
+/docs/frostbite-reflection-db.md
+/PHASE1_DEVELOPMENT_PLAN.md
+
+# --- Tauri v2 launcher build artifacts ---
+/launcher/node_modules/
+/launcher/src-tauri/target/
+/launcher/src-tauri/gen/
+
+# --- Runtime artifacts, logs, captures, and backups ---
+.DepotDownloader/
+captures/
+vr_logs/
+*.log
+*.old
+*.old_*
+*.bak
+*.vr_bak
+*.tmp
+*.dmp
+
+# --- Native build intermediates, binaries, and archives ---
+*.pdb
+*.obj
+*.ilk
+*.exp
+*.lib
+*.exe
+*.dll
+*.zip
+*.7z
+*.rar
+
+# --- Secrets, tokens, environment files, and OS clutter ---
+.env
+.env*
+*token*
+*secret*
+*credential*
+*.user
+*.suo
+Thumbs.db
+.DS_Store
+
+# --- Explicitly keep Tauri application icons tracked ---
+!launcher/src-tauri/icons/*.png
+!launcher/src-tauri/icons/*.ico

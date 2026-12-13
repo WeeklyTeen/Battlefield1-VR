@@ -1,0 +1,36 @@
+[package]
+name = "bf1vr-launcher"
+version = "0.0.1"
+description = "Battlefield 1 VR Mod Launcher"
+edition = "2021"
+
+[lib]
+name = "bf1vr_launcher_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bf1vr-launcher"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+winreg = "0.56"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

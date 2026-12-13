@@ -1,0 +1,1793 @@
+#pragma once
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <DirectXMath.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <string>
+
+namespace bf1vr::bf1 {
+
+// Wave 4.4 实机验证 (bf1.exe +0x3F724C8 InputDeviceKeys 枚举): 寒霜 RawKeyboard (+0xB8 + idk) 扫描码常量
+namespace IdkKey {
+    inline constexpr uint8_t Escape    = 0x01;
+    inline constexpr uint8_t Num1      = 0x02;
+    inline constexpr uint8_t Num2      = 0x03;
+    inline constexpr uint8_t Num3      = 0x04;
+    inline constexpr uint8_t Num4      = 0x05;
+    inline constexpr uint8_t Q         = 0x10;
+    inline constexpr uint8_t W         = 0x11;
+    inline constexpr uint8_t E         = 0x12;
+    inline constexpr uint8_t R         = 0x13;
+    inline constexpr uint8_t T         = 0x14;
+    inline constexpr uint8_t Enter     = 0x1C;
+    inline constexpr uint8_t LeftCtrl  = 0x1D;
+    inline constexpr uint8_t A         = 0x1E;
+    inline constexpr uint8_t S         = 0x1F;
+    inline constexpr uint8_t D         = 0x20;
+    inline constexpr uint8_t F         = 0x21;
+    inline constexpr uint8_t G         = 0x22;
+    inline constexpr uint8_t LeftShift = 0x2A;
+    inline constexpr uint8_t Z         = 0x2C;
+    inline constexpr uint8_t V         = 0x2F;
+    inline constexpr uint8_t M         = 0x32;
+    inline constexpr uint8_t Space     = 0x39;
+    inline constexpr uint8_t F1        = 0x3B;
+    inline constexpr uint8_t F2        = 0x3C;
+    inline constexpr uint8_t F3        = 0x3D;
+    inline constexpr uint8_t F4        = 0x3E;
+    inline constexpr uint8_t F5        = 0x3F;
+    inline constexpr uint8_t F6        = 0x40;
+} // namespace IdkKey
+
+/**
+ * 实时寒霜 3 活动相机分类（对齐 docs/phase1-vr-design-spec.md §5.2）：
+ *   - 仅 NoneOrMenu（及活动 Bink 全屏预渲染视频）使用 CinemaFlat 悬浮巨幕；
+ *   - InfantryFirstPerson / VehicleOrTurret3D / ForcedCutsceneOrDeath3D 全部保留同 Tick 真双目 3D 立体渲染；
+ *   - ForcedCutsceneOrDeath3D 自动激活外围防晕黑边（Comfort Vignette）并暂停手部 6DoF 武器覆盖。
+ */
+enum class ActiveCameraKind : uint8_t {
+    NoneOrMenu              = 0, // activeCam == 0（主菜单 / 加载）
+    InfantryFirstPerson     = 1, // VeniceFPSCamera / FPSCamera
+    VehicleOrTurret3D       = 2, // VehicleCamera / StaticCamera / ChaseCamera 等载具/固定武器 3D 镜头
+    ForcedCutsceneOrDeath3D = 3, // AnimatedSoldierCamera / CameraTrackCamera / SoldierCameraTrackCamera / 其他引擎强制运镜 Camera 子类
+};
+
+enum class WeaponHapticClass : uint8_t {
+    Unknown       = 0,
+    Pistol        = 1,
+    BoltRifle     = 2,
+    SMG           = 3,
+    LMG           = 4,
+    Shotgun       = 5,
+    MeleeOrGadget = 6,
+};
+
+struct CameraClassificationState {
+    ActiveCameraKind kind = ActiveCameraKind::NoneOrMenu;
+    uintptr_t activeCameraPtr = 0;
+    uintptr_t activeCameraVTableRva = 0;
+    uintptr_t activeCameraInfoDataRva = 0;
+    bool requiresComfortVignette = false;
+    float localEyeHeightMeters = 1.56f;
+    bool hasLocalEyeHeight = false;
+};
+
+struct BarrelJitterResult {
+    float pitchRad = 0.0f;             // 围绕手柄指向中心的零均值俯仰扰动（弧度，绝无单向向上爬升）
+    float yawRad = 0.0f;               // 围绕手柄指向中心的零均值偏航扰动（弧度）
+    float dispersionMultiplier = 1.0f; // 1.0 = 原版散布；>1.0 = 双手长枪单手握持增大散布
+    bool appliedPenalty = false;       // true = 处于双手长枪单手开火惩罚态
+};
+
+// 寒霜引擎原生 BorderInputNode / InputCache 离散动作位掩码（每次触发默认排队 4 个仿真帧脉冲）
+enum NativeActionBit : uint32_t {
+    kNativeActNone            = 0u,
+    kNativeActReload          = 1u << 0,
+    kNativeActToggleFireMode  = 1u << 1,
+    kNativeActSwitchPrimary   = 1u << 2,
+    kNativeActSwitchSecondary = 1u << 3,
+    kNativeActGadget1         = 1u << 4,
+    kNativeActGadget2         = 1u << 5,
+    kNativeActGrenade         = 1u << 6,
+    kNativeActGasMask         = 1u << 7,
+    kNativeActInteract        = 1u << 8,
+    kNativeActExitVehicle     = 1u << 9,
+    kNativeActMelee           = 1u << 10,
+    kNativeActEquipMelee      = 1u << 11,
+    kNativeActSpot            = 1u << 12,
+    kNativeActToggleProne     = 1u << 13,
+    kNativeActToggleBigMap    = 1u << 14,
+    kNativeActCycleVehicleSeat = 1u << 15,
+};
+
+struct NativeActionInput {
+    bool active = false;               // true 时由 BorderInputNode 影子虚表直接注入 InputCache::flValues
+    float moveFB = 0.0f;               // [-1..1] +1 前进, -1 后退
+    float moveLR = 0.0f;               // [-1..1] +1 右移, -1 左移
+    bool moveAlreadyInBodySpace = false; // true = 调用方已做 TransformHmdStickToSoldierBody，防止 BorderInputNode 二次旋转
+    bool fire = false;
+    bool zoom = false;
+    bool sprint = false;
+    bool crouch = false;
+    bool jump = false;
+    uint32_t discreteTriggerMask = 0;  // 本帧边沿触发的 NativeActionBit 位掩码（自动维持 4 仿真 Tick）
+};
+
+struct TwoBoneArmIKResult {
+    DirectX::XMFLOAT3 shoulderPos{ 0.0f, 0.0f, 0.0f };
+    DirectX::XMFLOAT3 elbowPos{ 0.0f, 0.0f, 0.0f };
+    DirectX::XMFLOAT3 wristPos{ 0.0f, 0.0f, 0.0f };
+    DirectX::XMFLOAT3 upperArmDir{ 0.0f, -1.0f, 0.0f };
+    DirectX::XMFLOAT3 forearmDir{ 0.0f, 0.0f, -1.0f };
+    float targetDistance = 0.0f;
+    float clampedDistance = 0.0f;
+    bool reachedFullExtension = false;
+    bool valid = false;
+};
+
+struct BoneTelemetrySnapshot {
+    bool valid = false;
+    uint32_t skeletonBoneCount = 0;
+    uint32_t hiddenTorsoBoneCount = 0;
+    uint32_t overriddenWeaponBoneCount = 0;
+    DirectX::XMFLOAT3 head{ 0.0f, 0.0f, 0.0f };
+    DirectX::XMFLOAT3 leftShoulder{ 0.0f, 0.0f, 0.0f };
+    DirectX::XMFLOAT3 leftElbow{ 0.0f, 0.0f, 0.0f };
+    DirectX::XMFLOAT3 leftHand{ 0.0f, 0.0f, 0.0f };
+    DirectX::XMFLOAT3 rightShoulder{ 0.0f, 0.0f, 0.0f };
+    DirectX::XMFLOAT3 rightElbow{ 0.0f, 0.0f, 0.0f };
+    DirectX::XMFLOAT3 rightHand{ 0.0f, 0.0f, 0.0f };
+    DirectX::XMFLOAT3 weaponRoot{ 0.0f, 0.0f, 0.0f };
+    DirectX::XMFLOAT3 muzzle{ 0.0f, 0.0f, 0.0f };
+};
+
+inline DirectX::XMFLOAT4X4 MakeIdentityFloat4x4() noexcept {
+    DirectX::XMFLOAT4X4 m{};
+    DirectX::XMStoreFloat4x4(&m, DirectX::XMMatrixIdentity());
+    return m;
+}
+
+struct WeaponBridgeInput {
+    bool vrActive = false;
+    ActiveCameraKind cameraKind = ActiveCameraKind::NoneOrMenu;
+    float deltaTimeSeconds = 0.0111f;
+
+    bool isFiring = false;
+    bool isTwoHandedGripping = false;
+    bool isRightHandTracked = false;
+    bool isLeftHandTracked = false;
+
+    // true 时允许显示原版 2D HUD（如按住左手 X 键临时查看、暂停菜单、或非战斗界面）
+    bool allowVanillaHudPeek = false;
+    bool isPhysicalCrouching = false;
+
+    // Wave 2: 1P 躯干领口隐藏、解析双骨手臂 IK、以及寒霜原生 BorderInputNode 动作注入
+    bool hide1pTorsoMesh = true;
+    bool enable1pArmIk = true;
+    NativeActionInput nativeInput{};
+
+    // 寒霜右手世界空间矩阵（row0=Right, row1=Up, row2=Back/-Forward, row3=WorldPos）
+    DirectX::XMFLOAT4X4 hmdWorldMatrix = MakeIdentityFloat4x4();
+    DirectX::XMFLOAT4X4 rightHandWorldMatrix = MakeIdentityFloat4x4();
+    DirectX::XMFLOAT4X4 leftHandWorldMatrix = MakeIdentityFloat4x4();
+
+    // Wave 2.3: 引擎原生未覆写相机世界矩阵（供 AimAssist 首次无损校准与 HMD->士兵本体移动投影）
+    DirectX::XMFLOAT4X4 incomingCameraWorldMatrix = MakeIdentityFloat4x4();
+    bool hasIncomingCameraWorldMatrix = false;
+
+    // Wave 3: 1P 前景相机世界原点（供 FgQuat32 / FgLinear64 / FgSkin64 骨骼空间与世界空间无损互转）
+    DirectX::XMFLOAT3 fgOriginWorld{ 0.0f, 0.0f, 0.0f };
+    bool hasFgOriginWorld = false;
+
+    // 若 VRInputMapper 已计算好双手协同武器基矩阵，可置 true 直接传入；否则由 Bridge 自动从左右手位置计算
+    bool hasPrecomputedTwoHandedMatrix = false;
+    DirectX::XMFLOAT4X4 twoHandedWeaponWorldMatrix = MakeIdentityFloat4x4();
+
+    DirectX::XMFLOAT3 soldierBaseWorldPos{ 0.0f, 0.0f, 0.0f };
+    float liveLocalEyeHeightMeters = 1.56f;
+    float barrelLengthMeters = 0.65f; // 双手长枪默认枪管检测长度（单手手枪自动缩减至 0.26m）
+    uint32_t frameTickCounter = 0;
+
+    // Wave 4: 固定武器与载具非驾驶炮手位输入
+    DirectX::XMFLOAT2 turretAimStick{ 0.0f, 0.0f }; // 阻尼重炮（野战炮/重型炮塔）右摇杆持续瞄准输入 [-1..1]
+    bool stabilizeAimHeld = false;                  // 左扳机精细瞄准平滑开关
+    bool opticalScopeActive = false;                // 光学瞄具/潜望镜开镜状态
+
+    // Wave 5: 固定三脚架机枪“按住握持键 + 手与支点杠杆”输入 + 胸口投雷视线同步请求
+    bool mountedLeftGripHeld = false;
+    bool mountedRightGripHeld = false;
+    float tripodTwoHandSmoothHz = 8.5f;
+    bool grenadeQuickThrowTriggered = false; // 本帧触发胸口拉雷：开启 ~0.65s 视线中心投掷方向锁定窗口
+
+    // Wave 5.1: 伸手/低头长按握持键 (>=0.25s) 拾取地面掉落武器时置 true，临时将士兵瞄准俯仰同步至头显视线以确保寒霜拾取射线命中地面武器
+    bool worldPickupHoldActive = false;
+    // Wave 5.2: 0.00s 立即预对准地面拾取手 (0=None, 1=Right, 2=Left)，在按下握持键首帧即锁定 AimingSimulation 偏航与俯仰！
+    uint8_t worldPickupPreAlignHand = 0;
+};
+
+struct WeaponBridgeState {
+    bool validSoldier = false;
+    bool validWeapon = false;
+    bool isAlive = false;
+    bool isReloadingOrForcedAnim = false; // 换弹/拉栓/切枪/近战期间为 true，临时交还手臂给原版动画
+    bool isOneHandedWeapon = false;       // SoldierWeaponData::IsOneHanded (+0x0216)
+    WeaponHapticClass weaponClass = WeaponHapticClass::Unknown;
+    int32_t rawWeaponClass = -1;          // WeaponEntityData::WeaponClass (+0x0080): 17=Shotgun, 18=SMG, 19=LMG, 20=Sniper...
+    int32_t animBaseSet = -1;             // SoldierWeaponData::AnimBaseSet (+0x01B8): 2=Hgr(Grenade), 6=Bag/Gadget...
+    bool isFirearmWeapon = true;          // true = 枪械（左扳机走 VR 虚拟枪托并抑制原版 RMB ADS）；false = 手雷/道具包/炸药/近战
+
+    float health = 100.0f;
+    float maxHealth = 100.0f;
+    int32_t ammoInMag = 0;
+    int32_t ammoMagCapacity = 0;
+    int32_t ammoReserve = 0;
+    bool firedShotThisTick = false;       // 实弹发射边沿脉冲（供 VRGamePresenter 驱动 OpenXR 分类震动）
+
+    // 原版武器护木握点（供左手护木吸附）
+    bool hasForegripAnchor = false;
+    DirectX::XMFLOAT3 foregripAnchorWorld{ 0.0f, 0.0f, 0.0f };
+    DirectX::XMFLOAT3 foregripOffsetLocal{ 0.0f, 0.02f, -0.28f };
+
+    // 真实 6DoF 枪口射线与 3D 深度动态准星落点
+    DirectX::XMFLOAT3 muzzleOriginWorld{ 0.0f, 0.0f, 0.0f };
+    DirectX::XMFLOAT3 muzzleDirectionWorld{ 0.0f, 0.0f, -1.0f };
+    bool hasReticleHit = false;
+    float reticleHitDistance = 50.0f;
+    DirectX::XMFLOAT3 reticleWorldPoint{ 0.0f, 0.0f, -50.0f };
+
+    // 战壕近墙防穿模（A08 枪管刚体阻挡 + A11 头部探身入墙渐黑遮罩）
+    bool barrelBlockedByWall = false;
+    float barrelWallPushbackMeters = 0.0f;
+    bool wallBumpHapticTriggered = false;
+    float headWallFadeAlpha = 0.0f; // [0.0 .. 1.0]
+
+    // 叠加防穿模后缩与单手散布抖动后的最终武器世界矩阵
+    DirectX::XMFLOAT4X4 effectiveWeaponWorldMatrix = MakeIdentityFloat4x4();
+    float currentDispersionMultiplier = 1.0f;
+    float appliedJitterPitchRad = 0.0f;
+    float appliedJitterYawRad = 0.0f;
+
+    // 相机与 HUD 状态镜像
+    ActiveCameraKind cameraKind = ActiveCameraKind::NoneOrMenu;
+    float localEyeHeightMeters = 1.56f;
+    bool vanillaHudHidden = false;
+
+    // Wave 2.3: HMD 与士兵原生本体水平基底（供 TransformHmdStickToSoldierBody 做精确 2D 点积投影，彻底消除移动偏航错位）
+    DirectX::XMFLOAT2 hmdRightXZ{ 1.0f, 0.0f };
+    DirectX::XMFLOAT2 hmdFwdXZ{ 0.0f, -1.0f };
+    DirectX::XMFLOAT2 bodyRightXZ{ 1.0f, 0.0f };
+    DirectX::XMFLOAT2 bodyFwdXZ{ 0.0f, -1.0f };
+    DirectX::XMFLOAT2 hmdToBodyForwardXZ{ 0.0f, 1.0f };
+    float bodyToHmdYawDeltaRad = 0.0f;
+    bool hasBodyBasisXZ = false;
+
+    // 仅用于诊断日志，外部禁止直接解引用
+    uintptr_t localSoldierPtr = 0;
+    uintptr_t activeWeaponPtr = 0;
+
+    // Wave 2: 子系统实时运行状态、原生输入遥测与 1P 骨骼世界坐标快照
+    bool torsoHiddenActive = false;
+    bool armIkActive = false;
+    bool weaponBoneOverrideActive = false;
+    bool nativeBorderInputActive = false;
+    bool rayCasterActive = false;
+    float ikCrossfadeAlpha = 0.0f;      // [0.0=原版Ant动画 .. 1.0=完全6DoF+双骨IK]
+    uint64_t nativeInputTicks = 0;
+    uint64_t nativePulseCount = 0;
+    uint64_t skeletonHookTicks = 0;
+    uint64_t ant1Sub50HookHits = 0;
+    uint64_t skin48WriteTicks = 0;
+    uint64_t solFovHookHits = 0;
+    uint64_t swcHookTicks = 0;
+    BoneTelemetrySnapshot boneTelemetry{};
+
+    // Wave 4: 固定武器与载具非驾驶炮手位状态（零代码补丁）
+    bool inMountedWeapon = false;
+    bool isMountedWeaponDamped = false;
+    bool mountedWeaponHasOpticalScope = false;
+    bool mountedOpticalScopeActive = false;
+    bool mountedUsesOverheat = false;
+    float mountedOverheat = 0.0f;                   // [0.0 .. 1.0] 实时过热进度 (WeaponFiring +0x230)
+    bool mountedIsOverheated = false;               // true=过热锁枪 (WeaponFiring +0x22E)
+    bool mountedWeaponMeshVisible = false;
+    bool hasMountedSightAnchor = false;
+    DirectX::XMFLOAT3 mountedSightWorldPos{ 0.0f, 0.0f, 0.0f };
+
+    // Wave 4: 炮座/载具车体水平参考基底（供 FrostbiteGameRendererHook 实现地平线锁定+不随枪管晃动的炮手相机）
+    bool hasMountHullTransform = false;
+    bool isStationaryMount = false;
+    float mountHullYawRad = 0.0f;
+    DirectX::XMFLOAT3 mountAnchorWorldPos{ 0.0f, 0.0f, 0.0f };
+    uint64_t mountedCwcHookTicks = 0;
+    uint64_t mountedMouseHookTicks = 0;             // Wave 4.1: Shadow VTable #6 (IMouse::vt[3]) 闭环伺服心跳计数
+    bool mountedBodyHiddenActive = false;           // Wave 4.2: 固定武器炮手躯干/头/腿隐藏激活态
+    bool mountedArmsWalkedAwayHidden = false;       // Wave 4.2: 真人走离炮位 (>0.48m / <0.40m) 自动隐藏手臂态
+    bool mountedHasMultipleWeapons = false;         // Wave 4.3: 当前炮手位是否含多武器（如 Mark V 侧炮 HE Shell + LMG）
+    int32_t mountedActiveWeaponSlot = 0;            // Wave 4.3: 当前激活武器槽位 (0 = slot '1', 1 = slot '2')
+    uintptr_t mountedEntryPtr = 0;                  // Wave 5.2: 当前炮手席位 EntryComponent 地址（供 VRGamePresenter 判定换座与防切枪卡死）
+    uint64_t inProcessKeyboardTicks = 0;            // Wave 4.4: Shadow VTable #8 (IKeyboard::vt[3]) 心跳计数
+    bool inProcessKeyboardActive = false;           // Wave 4.4: Shadow VTable #8 就绪且已执行至少 1 次 preFrameUpdate
+    char mountedFireTypeLabel[12]{ "" };            // Wave 4.4: 当前激活载具/固定武器火力简标 ("HE", "CASE", "AT", "FLAK", "SHELL", "HMG", "MG")
+
+    // Wave 5: 步兵武器实时散布角（弧度，含姿态/移动/连发扩散，供纯白圆圈准星实时缩放）与原版后坐力偏移
+    float liveDispersionAngleRad = 0.030f;          // 当前实时散布半角（弧度，腰射约 1.5°..5°，双手/开镜约 0.25°..1.5°，连发实时增大）
+    float liveHipMinDispersionRad = 0.025f;         // 当前武器静态基础散布半角（弧度）
+    float appliedRecoilPitchRad = 0.0f;             // 原版自然后坐力上跳俯仰角（弧度，停火平滑回弹归零）
+    float appliedRecoilYawRad = 0.0f;               // 原版自然后坐力横向微摆角（弧度，停火平滑回弹归零）
+    float appliedRecoilKickBackMeters = 0.0f;       // 原版自然后坐力枪身后缩位移（米，停火平滑回弹归零）
+    bool mountedHasRealOpticalMask = false;         // Wave 5: 仅当载具瞄具拥有真实 Mesh/Mask 分划板时为 true
+
+    // Wave 5.1: 多弹丸霰弹枪独立物理弹丸散布锥（ShotConfigData::NumberOfBulletsPerShell > 1）
+    bool isMultiPelletShotgun = false;              // true = 多弹丸鹿弹霰弹枪 (NumberOfBulletsPerShell > 1)；false = 步枪/冲锋枪/手枪/独头弹
+    uint32_t bulletsPerShell = 1;                   // ShotConfigData::NumberOfBulletsPerShell (FiringFunctionData + 0x104)
+    float shotgunPelletConeRad = 0.0f;              // 物理弹丸散布锥半角（弧度，来自 FiringFunctionData::WeaponDispersion，上眼瞄准不收缩此物理底值）
+};
+
+struct WeaponBridgeDiagnostics {
+    uintptr_t clientGameContextPtr = 0;
+    uintptr_t clientPlayerManagerPtr = 0;
+    uintptr_t localPlayerPtr = 0;
+    uintptr_t localSoldierPtr = 0;
+    uintptr_t healthComponentPtr = 0;
+    uintptr_t weaponsComponentPtr = 0;
+    uintptr_t activeWeaponPtr = 0;
+    uintptr_t weaponFiringPtr = 0;
+    uintptr_t weaponFiringDataPtr = 0;
+    uintptr_t firingFunctionDataPtr = 0;
+    uintptr_t soldierWeaponDataPtr = 0;
+    uintptr_t aimingSimulationPtr = 0;
+    uintptr_t aimingSimulationDataPtr = 0;
+    uintptr_t ikComponentPtr = 0;
+    uintptr_t physicsRayCasterPtr = 0;
+    uintptr_t uiSettingsPtr = 0;
+    uint8_t uiDrawEnableByte = 1;
+    float health = 0.0f;
+    float maxHealth = 0.0f;
+    int32_t ammoInMag = 0;
+    int32_t ammoReserve = 0;
+    bool isOneHanded = false;
+    CameraClassificationState camera{};
+};
+
+/**
+ * 寒霜 3 (Battlefield 1 Build 3779779) 零代码补丁武器/士兵/HUD/相机桥接器。
+ *
+ * 严格约束：
+ *   - 绝不修改 bf1.exe 任何 .link / .xcode / .rdata 字节；
+ *   - 每帧通过 SEH 保护的 SafeReadMem + vtable[0] getType() TypeInfoData 校验重验证全部堆指针，
+ *     彻底免疫《钢铁风暴》阵亡切人、读档与关卡切换期间的悬空指针崩溃（A10）；
+ *   - OnSimulationOrRenderTick 运行于 TID_Client 主线程，GetLastState() 通过互斥锁提供给 TID_Dx 渲染线程消费。
+ */
+class FrostbiteWeaponBridge {
+public:
+    static FrostbiteWeaponBridge& Instance();
+
+    FrostbiteWeaponBridge() = default;
+    ~FrostbiteWeaponBridge();
+
+    FrostbiteWeaponBridge(const FrostbiteWeaponBridge&) = delete;
+    FrostbiteWeaponBridge& operator=(const FrostbiteWeaponBridge&) = delete;
+
+    void Initialize();
+    void Shutdown();
+
+    // 每仿真/渲染 Tick 调用（TID_Client）：更新相机分类、士兵/武器状态、6DoF 姿态、弹道解耦、近墙射线与 HUD 开关
+    void OnSimulationOrRenderTick(const WeaponBridgeInput& input, WeaponBridgeState& outState);
+
+    // 线程安全读取最新一帧桥接状态快照（供 TID_Dx 的 VRHudOverlay 与 VRGamePresenter 消费）
+    WeaponBridgeState GetLastState() const;
+
+    // 通过实时校验后的 UISettings::DrawEnable (+0x0048) 控制原版 2D 全屏 HUD 可见性
+    bool SetVanillaHudDrawEnable(bool enable);
+    void RestoreVanillaHudDrawEnable();
+    bool IsVanillaHudDrawEnabled() const;
+
+    // Wave 2: 查询 BorderInputNode 原生输入钩子是否就绪，及线程安全排队原生离散脉冲（供 VRGamePresenter / 遥测 CLI 远程测试）
+    bool IsNativeInputHookActive() const noexcept;
+    void QueueNativeActionPulse(uint32_t actionMask, uint32_t pulseTicks = 4);
+
+    // Wave 4.4: 进程内 IKeyboard::vt[3] 零补丁按键注入、XInput 单一炮塔控制权闸门与 8-Tick 切弹种看门狗
+    bool IsInProcessKeyboardActive() const noexcept;
+    void SetInProcessKeyHold(uint8_t idkScanCode, bool held) noexcept;
+    void QueueInProcessKeyPulse(uint8_t idkScanCode, uint32_t minSimTicks = 4, float minDurationSeconds = 0.070f) noexcept;
+    void ReleaseAllInProcessKeys() noexcept;
+    void SetXInputTurretAuthorityActive(bool active) noexcept;
+    void RequestMountedFireTypeSwitch() noexcept;
+
+    // Wave 2.1: 供 FrostbiteGameRendererHook 在 Render / WorldRenderModule 提交 GPU 蒙皮前幂等刷新 Post-Ant 1P 骨骼覆写
+    void RefreshPostAntSkeletonBeforeRender() noexcept;
+
+    // Wave 3: 1P 深度骨架/蒙皮/子对象诊断转储 (供 VRTelemetryServer / bf1vr_probe.py 1p-dump 使用)
+    std::string Capture1pDeepDumpJson();
+
+    // 实时查询并分类当前活动寒霜 Camera（零代码补丁，基于 ClientCameraViewManager +0x208 与 getType() 继承链）
+    static ActiveCameraKind ClassifyActiveCamera(CameraClassificationState* outDetails = nullptr);
+
+    // 读取 fb::RenderView::localTransform.y (+0x034) 实时士兵眼高（站 ~1.56m / 蹲 ~1.10m / 趴 ~0.40m）
+    static float ReadLiveLocalEyeHeightMeters(uintptr_t renderViewVa, float fallbackMeters = 1.56f);
+
+    static constexpr bool IsRealtime3DCamera(ActiveCameraKind kind) noexcept {
+        return kind != ActiveCameraKind::NoneOrMenu;
+    }
+
+    static constexpr bool RequiresComfortVignette(ActiveCameraKind kind) noexcept {
+        return kind == ActiveCameraKind::ForcedCutsceneOrDeath3D;
+    }
+
+    // 纯函数：按 Build 3779779 TypeInfoData RVA 精确分类活动相机
+    // 铁律：前端主菜单哑相机基类 Camera (+0x3E2CF38) 与 TargetCamera (+0x3E2CFE0) 及未列明子类一律归为 NoneOrMenu，
+    // 仅显式确认的关卡内实时 3D 相机子类允许进入真双目 DirectHMD 渲染！
+    static constexpr ActiveCameraKind ClassifyCameraByInfoDataRva(uintptr_t infoDataRva) noexcept {
+        switch (infoDataRva) {
+        case 0x3EAF0A0: // VeniceFPSCamera
+        case 0x3E23BB8: // FPSCamera
+            return ActiveCameraKind::InfantryFirstPerson;
+
+        case 0x3E29AB0: // VehicleCamera
+        case 0x3E29D88: // StaticCamera
+        case 0x3E23790: // ChaseCamera
+        case 0x3EAEF50: // UavCamera
+            return ActiveCameraKind::VehicleOrTurret3D;
+
+        case 0x3EAF298: // AnimatedSoldierCamera
+        case 0x3E239C0: // CameraTrackWithSceneCamera::CameraTrackCamera
+        case 0x3E8C980: // ClientSoldierCameraTrack::SoldierCameraTrackCamera
+            return ActiveCameraKind::ForcedCutsceneOrDeath3D;
+
+        case 0x3E2CF38: // Camera (FrontEnd 主菜单哑基类相机)
+        case 0x3E2CFE0: // TargetCamera
+        default:
+            return ActiveCameraKind::NoneOrMenu;
+        }
+    }
+
+    // 菜单安全 UISettings::DrawEnable 策略（纯函数，供运行时与单元测试共用）：
+    // 仅当 VR 激活 + (步兵第一人称存活 或 非光学开镜态的固定武器/炮手位) + 未按 X 键查看 HUD + Win32 鼠标光标隐藏时，才隐藏原版全屏 2D HUD；
+    // 主菜单、ESC 暂停菜单（光标可见）、大地图、过场/阵亡引言、以及光学瞄具/潜望镜开镜期间一律保持/恢复 UISettings::DrawEnable = 1！
+    static constexpr bool ShouldHideVanillaHud(
+        bool vrActive,
+        ActiveCameraKind effectiveCamKind,
+        bool hasAliveSoldier,
+        bool allowVanillaHudPeek,
+        bool isWin32CursorVisible,
+        bool inMountedWeapon = false,
+        bool mountedOpticalScopeActive = false) noexcept
+    {
+        const bool infantryCombat =
+            (effectiveCamKind == ActiveCameraKind::InfantryFirstPerson) && hasAliveSoldier;
+        const bool openSightMountedCombat =
+            (effectiveCamKind == ActiveCameraKind::VehicleOrTurret3D) &&
+            inMountedWeapon &&
+            !mountedOpticalScopeActive;
+        return vrActive &&
+               (infantryCombat || openSightMountedCombat) &&
+               !allowVanillaHudPeek &&
+               !isWin32CursorVisible;
+    }
+
+    // F8 只读诊断快照（供 FrostbiteTypeProbe 调用）
+    static bool CaptureReadOnlyDiagnostics(WeaponBridgeDiagnostics& outDiag);
+
+    // =========================================================================
+    // 纯数学辅助函数（无引擎内存依赖，供运行时与 tests/test_math.cpp 单元测试共用）
+    // =========================================================================
+
+    // 单/双手枪口零均值各向同性随机抖动与散布倍率：
+    //   - 单手武器 (IsOneHanded) 或双手吸附握持护木时：零额外抖动，dispersionMultiplier = 1.0f（保持原版）；
+    //   - 双手长枪单手握持时：dispersionMultiplier = 2.25f，开火时在半径 maxRadiusRad 的圆盘内做均匀零均值随机采样，
+    //     E[pitch] = 0、E[yaw] = 0，绝不产生单向向上爬升！
+    static inline BarrelJitterResult ComputeSingleHandedBarrelJitter(
+        bool isOneHandedWeapon,
+        bool isTwoHandedGripping,
+        bool isFiring,
+        float maxRadiusRad,
+        uint32_t sampleIndex) noexcept
+    {
+        BarrelJitterResult res{};
+        if (isOneHandedWeapon || isTwoHandedGripping) {
+            res.dispersionMultiplier = 1.0f;
+            res.appliedPenalty = false;
+            return res;
+        }
+
+        res.dispersionMultiplier = 2.25f;
+        if (!isFiring || !(maxRadiusRad > 0.0f)) {
+            res.appliedPenalty = false;
+            return res;
+        }
+
+        // SplitMix32 独立双路无偏哈希 -> 圆盘均匀各向同性零均值采样 (r = R*sqrt(u1), theta = 2*pi*u2)
+        auto splitmix32 = [](uint32_t x) noexcept -> uint32_t {
+            x += 0x9E3779B9u;
+            x = (x ^ (x >> 16)) * 0x85EBCA6Bu;
+            x = (x ^ (x >> 13)) * 0xC2B2AE35u;
+            return x ^ (x >> 16);
+        };
+
+        const uint32_t h1 = splitmix32(sampleIndex * 2u + 1u);
+        const uint32_t h2 = splitmix32(sampleIndex * 2u + 2u);
+        constexpr float kInv24 = 1.0f / 16777216.0f;
+        const float u1 = static_cast<float>(h1 >> 8) * kInv24;
+        const float u2 = static_cast<float>(h2 >> 8) * kInv24;
+
+        const float radius = maxRadiusRad * std::sqrt(std::clamp(u1, 0.0f, 1.0f));
+        const float theta = DirectX::XM_2PI * u2;
+
+        res.pitchRad = radius * std::sin(theta);
+        res.yawRad = radius * std::cos(theta);
+        res.appliedPenalty = true;
+        return res;
+    }
+
+    // 枪管碰墙弹性后缩距离计算（A08）：仅当射线命中距离 < barrelLengthMeters + clearance 时后缩
+    static inline float ComputeBarrelWallPushback(
+        float barrelLengthMeters,
+        float wallHitDistanceMeters,
+        bool hasWallHit,
+        float clearanceMeters = 0.04f) noexcept
+    {
+        if (!hasWallHit || !(barrelLengthMeters > 0.0f) || !(wallHitDistanceMeters >= 0.0f)) {
+            return 0.0f;
+        }
+        const float effectiveLen = barrelLengthMeters + (clearanceMeters > 0.0f ? clearanceMeters : 0.0f);
+        if (wallHitDistanceMeters >= effectiveLen) {
+            return 0.0f;
+        }
+        return std::clamp(effectiveLen - wallHitDistanceMeters, 0.0f, barrelLengthMeters);
+    }
+
+    // 头部探身入墙平滑渐黑遮罩（A11）：沿士兵胸口到 HMD 射线检测墙体，返回 [0.0 .. 1.0]
+    static inline float ComputeHeadWallFadeAlpha(
+        float chestToHmdDistMeters,
+        float wallHitDistanceMeters,
+        bool hasWallHit,
+        float fadeStartMarginMeters = 0.14f,
+        float fullBlackMarginMeters = 0.03f) noexcept
+    {
+        if (!hasWallHit || !(chestToHmdDistMeters > 1e-4f) || !(wallHitDistanceMeters >= 0.0f)) {
+            return 0.0f;
+        }
+        const float startDist = (std::max)(0.0f, chestToHmdDistMeters - fadeStartMarginMeters);
+        const float fullDist = (std::max)(0.0f, chestToHmdDistMeters - fullBlackMarginMeters);
+        if (wallHitDistanceMeters >= chestToHmdDistMeters + fadeStartMarginMeters) {
+            return 0.0f;
+        }
+        // 当墙体位于胸口到头显连线上，且距离头显小于 fadeStartMarginMeters（或已穿过墙面）时平滑渐黑
+        const float signedClearance = wallHitDistanceMeters - chestToHmdDistMeters;
+        if (signedClearance >= fadeStartMarginMeters) {
+            return 0.0f;
+        }
+        if (signedClearance <= fullBlackMarginMeters) {
+            return 1.0f;
+        }
+        (void)startDist;
+        (void)fullDist;
+        const float denom = fadeStartMarginMeters - fullBlackMarginMeters;
+        if (denom <= 1e-5f) return 1.0f;
+        const float t = (fadeStartMarginMeters - signedClearance) / denom;
+        return std::clamp(t * t * (3.0f - 2.0f * t), 0.0f, 1.0f); // smoothstep
+    }
+
+    // 由右手主握把矩阵 + 左手护木世界位置构造双手协同武器基矩阵（右手系 -Z 为枪口前向，保留右手滚转）
+    static inline DirectX::XMMATRIX ComputeTwoHandedWeaponMatrix(
+        const DirectX::XMMATRIX& rightHandWorld,
+        const DirectX::XMFLOAT3& leftGripWorldPos) noexcept
+    {
+        using namespace DirectX;
+        const XMVECTOR rightPos = XMVectorSetW(rightHandWorld.r[3], 0.0f);
+        const XMVECTOR leftPos = XMVectorSet(leftGripWorldPos.x, leftGripWorldPos.y, leftGripWorldPos.z, 0.0f);
+        const XMVECTOR diff = XMVectorSubtract(leftPos, rightPos);
+        const float distSq = XMVectorGetX(XMVector3LengthSq(diff));
+        if (!(distSq > 1e-5f)) {
+            return rightHandWorld;
+        }
+
+        const XMVECTOR forward = XMVector3Normalize(diff);
+        const XMVECTOR back = XMVectorNegate(forward); // 寒霜/OpenXR 右手系：+Z = Back, -Z = Forward
+
+        // 使用右手原 Up 作为滚转参考，避免直上直下奇点
+        XMVECTOR refUp = XMVector3Normalize(XMVectorSetW(rightHandWorld.r[1], 0.0f));
+        if (std::fabs(XMVectorGetX(XMVector3Dot(refUp, back))) > 0.985f) {
+            refUp = XMVector3Normalize(XMVectorSetW(rightHandWorld.r[0], 0.0f));
+        }
+
+        const XMVECTOR rightAxis = XMVector3Normalize(XMVector3Cross(refUp, back));
+        const XMVECTOR upAxis = XMVector3Normalize(XMVector3Cross(back, rightAxis));
+
+        return XMMATRIX(
+            XMVectorSetW(rightAxis, 0.0f),
+            XMVectorSetW(upAxis, 0.0f),
+            XMVectorSetW(back, 0.0f),
+            XMVectorSetW(rightPos, 1.0f));
+    }
+
+    // Wave 2.3 纯数学函数：将 HMD 相对摇杆 (stickX=Right, stickY=Forward) 经精确 2D 点积投影到士兵原生本体水平轴
+    //   desiredWorldXZ = stickX * hmdRightXZ + stickY * hmdFwdXZ
+    //   outBodyRightX  = dot(desiredWorldXZ, bodyRightXZ)
+    //   outBodyFwdY    = dot(desiredWorldXZ, bodyFwdXZ)
+    // 零 atan2 符号歧义，确保任意 360° 转头 + Snap Turn 下推摇杆永远朝头显注视方向移动！
+    static inline void TransformHmdStickToSoldierBody(
+        float stickX,
+        float stickY,
+        const WeaponBridgeState& st,
+        float& outBodyRightX,
+        float& outBodyFwdY) noexcept
+    {
+        if (!st.hasBodyBasisXZ) {
+            outBodyRightX = std::clamp(stickX, -1.0f, 1.0f);
+            outBodyFwdY   = std::clamp(stickY, -1.0f, 1.0f);
+            return;
+        }
+        const float worldX = stickX * st.hmdRightXZ.x + stickY * st.hmdFwdXZ.x;
+        const float worldZ = stickX * st.hmdRightXZ.y + stickY * st.hmdFwdXZ.y;
+        const float bodyX  = worldX * st.bodyRightXZ.x + worldZ * st.bodyRightXZ.y;
+        const float bodyY  = worldX * st.bodyFwdXZ.x   + worldZ * st.bodyFwdXZ.y;
+        outBodyRightX = std::clamp(bodyX, -1.0f, 1.0f);
+        outBodyFwdY   = std::clamp(bodyY, -1.0f, 1.0f);
+    }
+
+    // Wave 2 纯数学函数：根据实时 HMD 世界矩阵（仅取水平偏航）计算左右虚拟肩关节世界坐标
+    // 偏移量对齐人体工学：hmdPos + hmdHorizYaw * (±0.18m Right, -0.23m Up, +0.03m Back)
+    static inline DirectX::XMFLOAT3 ComputeVirtualShoulderPos(
+        const DirectX::XMFLOAT4X4& hmdWorldMatrix,
+        bool isRightArm) noexcept
+    {
+        const float hmdX = hmdWorldMatrix._41;
+        const float hmdY = hmdWorldMatrix._42;
+        const float hmdZ = hmdWorldMatrix._43;
+
+        // OpenXR / 寒霜相机矩阵：row2 = +Back (-Forward), row0 = +Right
+        float backX = hmdWorldMatrix._31;
+        float backZ = hmdWorldMatrix._33;
+        float backLen = std::sqrt(backX * backX + backZ * backZ);
+        if (backLen > 1e-4f) {
+            backX /= backLen;
+            backZ /= backLen;
+        } else {
+            backX = 0.0f;
+            backZ = 1.0f;
+        }
+        // 右手系水平右向量：Right = cross(Up(0,1,0), Back(backX,0,backZ)) = (backZ, 0, -backX)
+        const float rightX = backZ;
+        const float rightZ = -backX;
+
+        const float sideSign = isRightArm ? 1.0f : -1.0f;
+        constexpr float kShoulderHalfWidth = 0.18f;
+        constexpr float kShoulderDropY     = -0.23f;
+        constexpr float kShoulderBackZ     = 0.03f;
+
+        return DirectX::XMFLOAT3(
+            hmdX + rightX * (sideSign * kShoulderHalfWidth) + backX * kShoulderBackZ,
+            hmdY + kShoulderDropY,
+            hmdZ + rightZ * (sideSign * kShoulderHalfWidth) + backZ * kShoulderBackZ);
+    }
+
+    // Wave 2 纯数学函数：解析双骨手臂 IK（肩 -> 肘 -> 腕，精确余弦定理 + 肘部极向量 + 最大臂展防奇点钳制）
+    static inline TwoBoneArmIKResult SolveTwoBoneArmIK(
+        const DirectX::XMFLOAT3& shoulderPos,
+        const DirectX::XMFLOAT3& wristTargetPos,
+        const DirectX::XMFLOAT3& elbowPoleDir,
+        float upperArmLength,
+        float forearmLength) noexcept
+    {
+        using namespace DirectX;
+        TwoBoneArmIKResult res{};
+        res.shoulderPos = shoulderPos;
+
+        if (!(upperArmLength > 1e-4f) || !(forearmLength > 1e-4f) ||
+            !std::isfinite(upperArmLength) || !std::isfinite(forearmLength))
+        {
+            return res;
+        }
+
+        const XMVECTOR s = XMLoadFloat3(&shoulderPos);
+        const XMVECTOR t = XMLoadFloat3(&wristTargetPos);
+        const XMVECTOR toTarget = XMVectorSubtract(t, s);
+        const float dist = XMVectorGetX(XMVector3Length(toTarget));
+        res.targetDistance = dist;
+
+        const float minReach = std::fabs(upperArmLength - forearmLength) + 1e-3f;
+        const float maxReach = (upperArmLength + forearmLength) * 0.999f;
+        const float clampedD = std::clamp(dist, minReach, maxReach);
+        res.clampedDistance = clampedD;
+        res.reachedFullExtension = (dist >= maxReach);
+
+        XMVECTOR aimDir = (dist > 1e-5f)
+            ? XMVectorScale(toTarget, 1.0f / dist)
+            : XMVectorSet(0.0f, -1.0f, 0.0f, 0.0f);
+
+        const XMVECTOR clampedWrist = XMVectorAdd(s, XMVectorScale(aimDir, clampedD));
+        XMStoreFloat3(&res.wristPos, clampedWrist);
+
+        // 余弦定理求上臂与肩-腕连线夹角 alpha
+        const float l1 = upperArmLength;
+        const float l2 = forearmLength;
+        const float cosAlpha = std::clamp(
+            (l1 * l1 + clampedD * clampedD - l2 * l2) / (2.0f * l1 * clampedD),
+            -1.0f, 1.0f);
+        const float sinAlpha = std::sqrt((std::max)(0.0f, 1.0f - cosAlpha * cosAlpha));
+
+        // 将肘部极向量正交投影到垂直于 aimDir 的平面上
+        XMVECTOR pole = XMLoadFloat3(&elbowPoleDir);
+        const float poleDot = XMVectorGetX(XMVector3Dot(pole, aimDir));
+        XMVECTOR bendDir = XMVectorSubtract(pole, XMVectorScale(aimDir, poleDot));
+        float bendLenSq = XMVectorGetX(XMVector3LengthSq(bendDir));
+        if (!(bendLenSq > 1e-6f)) {
+            XMVECTOR fallback = (std::fabs(XMVectorGetY(aimDir)) < 0.9f)
+                ? XMVectorSet(0.0f, -1.0f, 0.0f, 0.0f)
+                : XMVectorSet(1.0f, 0.0f, 0.0f, 0.0f);
+            bendDir = XMVectorSubtract(fallback, XMVectorScale(aimDir, XMVectorGetX(XMVector3Dot(fallback, aimDir))));
+            bendLenSq = XMVectorGetX(XMVector3LengthSq(bendDir));
+        }
+        bendDir = XMVectorScale(bendDir, 1.0f / std::sqrt((std::max)(bendLenSq, 1e-8f)));
+
+        const XMVECTOR elbow = XMVectorAdd(
+            s,
+            XMVectorAdd(
+                XMVectorScale(aimDir, l1 * cosAlpha),
+                XMVectorScale(bendDir, l1 * sinAlpha)));
+        XMStoreFloat3(&res.elbowPos, elbow);
+
+        const XMVECTOR uDir = XMVector3Normalize(XMVectorSubtract(elbow, s));
+        const XMVECTOR fDir = XMVector3Normalize(XMVectorSubtract(clampedWrist, elbow));
+        XMStoreFloat3(&res.upperArmDir, uDir);
+        XMStoreFloat3(&res.forearmDir, fDir);
+        res.valid = true;
+        return res;
+    }
+
+    // Wave 3.2 纯数学函数：识别纯单手手枪（兼容 M1911 等 IsOneHanded==0 但 AnimBaseSet==1 (wabsPstl) 的副武器）
+    static constexpr bool IsPureOneHandedWeapon(bool swdIsOneHanded, int32_t animBaseSet) noexcept {
+        return swdIsOneHanded || (animBaseSet == 1 /*wabsPstl*/);
+    }
+
+    // Wave 3.2 纯数学函数：武器锁定手臂肩部前伸（Shoulder Protraction），
+    // 当目标腕部距离超出 0.995*(L1+L2) 时沿肩->腕连线前移虚拟肩，保证 SolveTwoBoneArmIK 腕部误差 < 0.01mm 绝不脱枪！
+    static inline DirectX::XMFLOAT3 ComputeProtractedShoulderPos(
+        const DirectX::XMFLOAT3& shoulderPos,
+        const DirectX::XMFLOAT3& wristTargetPos,
+        float upperArmLength,
+        float forearmLength,
+        float maxReachRatio = 0.995f) noexcept
+    {
+        if (!(upperArmLength > 1e-4f) || !(forearmLength > 1e-4f)) return shoulderPos;
+        const float dx = wristTargetPos.x - shoulderPos.x;
+        const float dy = wristTargetPos.y - shoulderPos.y;
+        const float dz = wristTargetPos.z - shoulderPos.z;
+        const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        const float maxReach = maxReachRatio * (upperArmLength + forearmLength);
+        if (!(dist > maxReach) || !(dist > 1e-4f)) {
+            return shoulderPos;
+        }
+        const float shift = dist - maxReach;
+        const float invD = 1.0f / dist;
+        return DirectX::XMFLOAT3(
+            shoulderPos.x + dx * invD * shift,
+            shoulderPos.y + dy * invD * shift,
+            shoulderPos.z + dz * invD * shift);
+    }
+
+    // Wave 3.2 纯数学函数：将行向量 4x4 蒙皮矩阵 S = InvModelPose[i] * BoneRel[i] 打包为寒霜 48B 转置 3x4 GPU 蒙皮矩阵
+    //   实机 PID 5960 验证 ant1_1A0+0x48 (FillArmsMeshCmd +0x606CE00 1P 手臂调色板) 误差 == 0.000000！
+    static inline void PackTransposedSkin48(const DirectX::XMFLOAT4X4& skinMatRowMajor, float out12[12]) noexcept {
+        out12[0]  = skinMatRowMajor._11; out12[1]  = skinMatRowMajor._21; out12[2]  = skinMatRowMajor._31; out12[3]  = skinMatRowMajor._41;
+        out12[4]  = skinMatRowMajor._12; out12[5]  = skinMatRowMajor._22; out12[6]  = skinMatRowMajor._32; out12[7]  = skinMatRowMajor._42;
+        out12[8]  = skinMatRowMajor._13; out12[9]  = skinMatRowMajor._23; out12[10] = skinMatRowMajor._33; out12[11] = skinMatRowMajor._43;
+    }
+
+    // Wave 3.4 纯数学常量与辅助函数：1P 躯干/骨盆/下肢/全身体感知微缩放隐藏（正非奇异 det = 8e-9 > 0，严禁 0.0f 退化矩阵！）
+    static constexpr float kTorsoHideMicroScale = 0.002f;
+    static constexpr float kMinSkin48Scale      = 0.0005f;
+    static constexpr float kNativeZeroScaleEps  = 1.0e-4f;
+
+    // 区分引擎原生零缩放隐藏骨 (如 WepRootOffset(6)/HeadProp(77), w == 0.0f) 与 Wave 3.4 非奇异微缩躯干骨 (w == 0.002f)
+    static constexpr bool IsNativeZeroScaleBone(float w) noexcept {
+        return (w <= kNativeZeroScaleEps);
+    }
+
+    // 将 QuatTransform.w 安全钳位至合法正缩放区间 [kMinSkin48Scale, 4.0f] 供 m_48 (Skin48) 写入
+    static constexpr float ClampSkin48Scale(float w) noexcept {
+        return (w > kNativeZeroScaleEps)
+            ? ((w < kMinSkin48Scale) ? kMinSkin48Scale : ((w > 4.0f) ? 4.0f : w))
+            : 1.0f;
+    }
+
+    // Wave 3.4 纯数学函数：构造含正非奇异微缩放的 48B 转置 3x4 GPU 蒙皮矩阵 S = InvModelPose * (Scale(s) * Rot(q) * Trans(relPos))
+    static inline void BuildScaledSkin48(
+        const DirectX::XMFLOAT4X4& invModelPoseRowMajor,
+        const DirectX::XMFLOAT4& quatRot,
+        const DirectX::XMFLOAT3& relPosFromChunk,
+        float scale,
+        float out12[12]) noexcept
+    {
+        using namespace DirectX;
+        const float scVal = ClampSkin48Scale(std::isfinite(scale) ? scale : 1.0f);
+        XMMATRIX boneRelM = XMMatrixRotationQuaternion(XMQuaternionNormalize(XMLoadFloat4(&quatRot)));
+        if (std::fabs(scVal - 1.0f) > 1e-4f) {
+            boneRelM.r[0] = XMVectorScale(boneRelM.r[0], scVal);
+            boneRelM.r[1] = XMVectorScale(boneRelM.r[1], scVal);
+            boneRelM.r[2] = XMVectorScale(boneRelM.r[2], scVal);
+        }
+        boneRelM.r[3] = XMVectorSet(relPosFromChunk.x, relPosFromChunk.y, relPosFromChunk.z, 1.0f);
+
+        XMMATRIX invM = XMLoadFloat4x4(&invModelPoseRowMajor);
+        invM.r[0] = XMVectorSetW(invM.r[0], 0.0f);
+        invM.r[1] = XMVectorSetW(invM.r[1], 0.0f);
+        invM.r[2] = XMVectorSetW(invM.r[2], 0.0f);
+        invM.r[3] = XMVectorSetW(invM.r[3], 1.0f);
+
+        const XMMATRIX skinM = XMMatrixMultiply(invM, boneRelM);
+        XMFLOAT4X4 sMat{};
+        XMStoreFloat4x4(&sMat, skinM);
+        PackTransposedSkin48(sMat, out12);
+    }
+
+    // =========================================================================
+    // Wave 4 纯数学与分类辅助函数（固定武器 & 载具非驾驶炮手位，无引擎内存依赖）
+    // =========================================================================
+
+    // 判断固定武器/炮手位是否自带原生光学瞄具/潜望镜（维克斯/马克沁机械开放照门 Mesh==0 && Mask==0 && FadeToBlack==0 -> false）
+    static constexpr bool ClassifyMountedWeaponOpticalScope(
+        uintptr_t altViewMeshPtr,
+        uintptr_t altViewMaskBlueprintPtr,
+        bool altViewFadeToBlack,
+        bool altViewLockMeshToRenderView) noexcept
+    {
+        return (altViewMeshPtr != 0) ||
+               (altViewMaskBlueprintPtr != 0) ||
+               altViewFadeToBlack ||
+               altViewLockMeshToRenderView;
+    }
+
+    // 自动区分无阻尼快枪（维克斯/马克沁/AA/副机枪 -> false，走手柄指向）与阻尼重炮（FK96野战炮/重型炮塔 -> true，走右摇杆）
+    static constexpr bool ClassifyMountedWeaponDamped(
+        bool hasDampedRotationBody,
+        float rateOfFireRpm,
+        int32_t magCapacity,
+        bool nameIndicatesHeavyCannon) noexcept
+    {
+        if (hasDampedRotationBody || nameIndicatesHeavyCannon) {
+            return true;
+        }
+        // 低射速火炮/单发装填重炮（< 90 RPM 且非无限弹链快射机枪）归为阻尼重炮
+        if (rateOfFireRpm > 0.1f && rateOfFireRpm < 90.0f) {
+            return true;
+        }
+        if (magCapacity == 1) {
+            return true;
+        }
+        return false;
+    }
+
+    // 将期望世界前向单位向量投影到炮座基底 (ClientAimEntity::m_baseTransform: row0=+Left, row1=+Up, row2=+Fwd)，
+    // 计算并钳位至炮座原生方向/俯仰射界 [minYaw, maxYaw] x [minPitch, maxPitch]（弧度，+yaw=左转CCW, +pitch=仰角）
+    static inline bool ComputeMountedTurretTargetYawPitch(
+        const DirectX::XMFLOAT4X4& mountBaseFbMat,
+        const DirectX::XMFLOAT3& desiredWorldFwd,
+        float minYawRad,
+        float maxYawRad,
+        float minPitchRad,
+        float maxPitchRad,
+        float& outLocalYawRad,
+        float& outLocalPitchRad) noexcept
+    {
+        const float dLen = std::sqrt(
+            desiredWorldFwd.x * desiredWorldFwd.x +
+            desiredWorldFwd.y * desiredWorldFwd.y +
+            desiredWorldFwd.z * desiredWorldFwd.z);
+        if (!std::isfinite(dLen) || dLen < 1e-4f) {
+            return false;
+        }
+        const float dx = desiredWorldFwd.x / dLen;
+        const float dy = desiredWorldFwd.y / dLen;
+        const float dz = desiredWorldFwd.z / dLen;
+
+        const float localLeft = dx * mountBaseFbMat._11 + dy * mountBaseFbMat._12 + dz * mountBaseFbMat._13;
+        const float localUp   = dx * mountBaseFbMat._21 + dy * mountBaseFbMat._22 + dz * mountBaseFbMat._23;
+        const float localFwd  = dx * mountBaseFbMat._31 + dy * mountBaseFbMat._32 + dz * mountBaseFbMat._33;
+        if (!std::isfinite(localLeft) || !std::isfinite(localUp) || !std::isfinite(localFwd)) {
+            return false;
+        }
+
+        const float rawYaw   = std::atan2(localLeft, localFwd);
+        const float rawPitch = std::asin(std::clamp(localUp, -0.995f, 0.995f));
+        outLocalYawRad   = std::clamp(rawYaw,   minYawRad,   maxYawRad);
+        outLocalPitchRad = std::clamp(rawPitch, minPitchRad, maxPitchRad);
+        return true;
+    }
+
+    // 阻尼重炮（野战炮/重型炮塔）右摇杆限速角积分（+stickX 右转降低 localYaw，+stickY 上推增加 localPitch）
+    static inline void IntegrateDampedTurretAngles(
+        float curYawRad,
+        float curPitchRad,
+        float stickX,
+        float stickY,
+        float dtSeconds,
+        float maxYawRateRadPerSec,
+        float maxPitchRateRadPerSec,
+        float minYawRad,
+        float maxYawRad,
+        float minPitchRad,
+        float maxPitchRad,
+        float& outYawRad,
+        float& outPitchRad) noexcept
+    {
+        const float dt = std::clamp(dtSeconds, 0.0f, 0.1f);
+        const float sx = std::clamp(stickX, -1.0f, 1.0f);
+        const float sy = std::clamp(stickY, -1.0f, 1.0f);
+        const float nextYaw   = curYawRad   - sx * maxYawRateRadPerSec   * dt;
+        const float nextPitch = curPitchRad + sy * maxPitchRateRadPerSec * dt;
+        outYawRad   = std::clamp(nextYaw,   minYawRad,   maxYawRad);
+        outPitchRad = std::clamp(nextPitch, minPitchRad, maxPitchRad);
+    }
+
+    // 由炮座基底 (row0=+Left, row1=+Up, row2=+Fwd) 与钳位后的炮座局部 (localYawRad, localPitchRad)
+    // 重建标准寒霜正交发射矩阵 ClientWeapon::m_shootSpace (row0=+Left, row1=+Up, row2=+Fwd, row3=muzzlePivotWorld)
+    static inline DirectX::XMFLOAT4X4 ComposeMountedShootSpaceFromAngles(
+        const DirectX::XMFLOAT4X4& mountBaseFbMat,
+        const DirectX::XMFLOAT3& muzzlePivotWorld,
+        float localYawRad,
+        float localPitchRad) noexcept
+    {
+        using namespace DirectX;
+        const XMVECTOR bLeft = XMVector3Normalize(XMVectorSet(mountBaseFbMat._11, mountBaseFbMat._12, mountBaseFbMat._13, 0.0f));
+        const XMVECTOR bUp   = XMVector3Normalize(XMVectorSet(mountBaseFbMat._21, mountBaseFbMat._22, mountBaseFbMat._23, 0.0f));
+        const XMVECTOR bFwd  = XMVector3Normalize(XMVectorSet(mountBaseFbMat._31, mountBaseFbMat._32, mountBaseFbMat._33, 0.0f));
+
+        const float cy = std::cos(localYawRad);
+        const float sy = std::sin(localYawRad);
+        const float cp = std::cos(localPitchRad);
+        const float sp = std::sin(localPitchRad);
+
+        // 先绕 bUp 偏航，再绕新左轴俯仰
+        const XMVECTOR horizFwd  = XMVectorAdd(XMVectorScale(bFwd, cy),  XMVectorScale(bLeft, sy));
+        const XMVECTOR aimLeft   = XMVector3Normalize(XMVectorSubtract(XMVectorScale(bLeft, cy), XMVectorScale(bFwd, sy)));
+        const XMVECTOR aimFwd    = XMVector3Normalize(XMVectorAdd(XMVectorScale(horizFwd, cp), XMVectorScale(bUp, sp)));
+        const XMVECTOR aimUp     = XMVector3Normalize(XMVector3Cross(aimFwd, aimLeft));
+
+        XMFLOAT3 lF{}, uF{}, fF{};
+        XMStoreFloat3(&lF, aimLeft);
+        XMStoreFloat3(&uF, aimUp);
+        XMStoreFloat3(&fF, aimFwd);
+
+        DirectX::XMFLOAT4X4 out{};
+        out._11 = lF.x; out._12 = lF.y; out._13 = lF.z; out._14 = 0.0f;
+        out._21 = uF.x; out._22 = uF.y; out._23 = uF.z; out._24 = 0.0f;
+        out._31 = fF.x; out._32 = fF.y; out._33 = fF.z; out._34 = 0.0f;
+        out._41 = muzzlePivotWorld.x;
+        out._42 = muzzlePivotWorld.y;
+        out._43 = muzzlePivotWorld.z;
+        out._44 = 0.0f;
+        return out;
+    }
+
+    // 计算固定武器/炮手位照门/炮尾侧方 3D 浮动过热条/弹药锚点世界坐标 (shootSpaceFbMat: row0=+Left, row1=+Up, row2=+Fwd)
+    static inline DirectX::XMFLOAT3 ComputeMountedSightAnchorPos(
+        const DirectX::XMFLOAT4X4& shootSpaceFbMat,
+        float sideRightOffsetMeters = 0.16f,
+        float upOffsetMeters = 0.06f,
+        float backOffsetMeters = 0.12f) noexcept
+    {
+        // +Right = -row0, +Up = +row1, +Back = -row2
+        return DirectX::XMFLOAT3(
+            shootSpaceFbMat._41 - shootSpaceFbMat._11 * sideRightOffsetMeters + shootSpaceFbMat._21 * upOffsetMeters - shootSpaceFbMat._31 * backOffsetMeters,
+            shootSpaceFbMat._42 - shootSpaceFbMat._12 * sideRightOffsetMeters + shootSpaceFbMat._22 * upOffsetMeters - shootSpaceFbMat._32 * backOffsetMeters,
+            shootSpaceFbMat._43 - shootSpaceFbMat._13 * sideRightOffsetMeters + shootSpaceFbMat._23 * upOffsetMeters - shootSpaceFbMat._33 * backOffsetMeters);
+    }
+
+    // Wave 4.1 活体实锤 (PID 28892): 将期望世界前向向量投影至 ClientAimEntity::m_baseTransform (+0x100)，
+    // 严格对齐寒霜 ClientSoldierAimingSimulation (+0x30 m_yaw / +0x34 m_pitch) 实机符号约定：
+    //   - simYaw   = -atan2(localLeft, localFwd)  （+yaw = 向右转 CW, -yaw = 向左转 CCW，PID 28892 实测 4 位小数完全吻合）
+    //   - simPitch = +asin(clamp(localUp, -0.995, +0.995)) （+pitch = 上仰, -pitch = 下俯）
+    static inline bool ComputeClientAimEntityLocalYawPitch(
+        const DirectX::XMFLOAT4X4& mountBaseFbMat,
+        const DirectX::XMFLOAT3& desiredWorldFwd,
+        float minYawRad,
+        float maxYawRad,
+        float minPitchRad,
+        float maxPitchRad,
+        float& outSimYawRad,
+        float& outSimPitchRad) noexcept
+    {
+        const float dLen = std::sqrt(
+            desiredWorldFwd.x * desiredWorldFwd.x +
+            desiredWorldFwd.y * desiredWorldFwd.y +
+            desiredWorldFwd.z * desiredWorldFwd.z);
+        if (!std::isfinite(dLen) || dLen < 1e-4f) {
+            return false;
+        }
+        const float dx = desiredWorldFwd.x / dLen;
+        const float dy = desiredWorldFwd.y / dLen;
+        const float dz = desiredWorldFwd.z / dLen;
+
+        const float localLeft = dx * mountBaseFbMat._11 + dy * mountBaseFbMat._12 + dz * mountBaseFbMat._13;
+        const float localUp   = dx * mountBaseFbMat._21 + dy * mountBaseFbMat._22 + dz * mountBaseFbMat._23;
+        const float localFwd  = dx * mountBaseFbMat._31 + dy * mountBaseFbMat._32 + dz * mountBaseFbMat._33;
+        if (!std::isfinite(localLeft) || !std::isfinite(localUp) || !std::isfinite(localFwd)) {
+            return false;
+        }
+
+        const float rawSimYaw   = -std::atan2(localLeft, localFwd);
+        const float rawSimPitch =  std::asin(std::clamp(localUp, -0.995f, 0.995f));
+        outSimYawRad   = std::clamp(rawSimYaw,   minYawRad,   maxYawRad);
+        outSimPitchRad = std::clamp(rawSimPitch, minPitchRad, maxPitchRad);
+        return true;
+    }
+
+    // Wave 4.2 纯数学函数：将任意弧度角（含寒霜 [0, 2π) 偏航角如 5.235988 rad = -60°）无损归一化至 (-π, +π]
+    static inline float WrapAngleSignedPi(float angleRad) noexcept {
+        if (!std::isfinite(angleRad)) return 0.0f;
+        float a = std::fmod(angleRad, DirectX::XM_2PI);
+        if (a >  DirectX::XM_PI) a -= DirectX::XM_2PI;
+        if (a <= -DirectX::XM_PI) a += DirectX::XM_2PI;
+        return a;
+    }
+
+    // Wave 4.1 / 4.2 活体实锤零阻尼闭环伺服：将 (curSimYaw/Pitch -> targetSimYaw/Pitch) 误差换算为
+    // RawInputMouseDevice (+0xB0 deltaX, +0xB4 deltaY) 整数增量，驱动 Client + 本地 Server 炮塔 1:1 瞬时同步！
+    //   - Wave 4.2 核心修复 (PID 57744 实锤):
+    //       1) 先将 curSimYawRad 与 targetSimYawRad 统一归一化至 (-π, +π] (解决寒霜 [0, 2π) 负角 5.236 rad 锁死最左侧 bug!)；
+    //       2) 仅 wrapYaw360==true 时才对 errYaw 做跨 ±π 最短弧绕回，受限三脚架绝不穿越后方 180° 死区，跨越 0° 零跳变；
+    //       3) 基于实机反汇编解析缩放 (IMouse+0x18 * 0.1 * ZoomLevel[0]=0.4 -> countsPerRad = 25.0 / sens * onlineScale) +
+    //          无阻尼单帧无差拍比例增益 propGain = 1.0f + 上限 3200 counts/tick，实现常态 100% 零阻尼 1:1 瞬时跟随！
+    static inline void ComputeMountedTurretServoMouseDelta(
+        float curSimYawRad,
+        float curSimPitchRad,
+        float targetSimYawRad,
+        float targetSimPitchRad,
+        float mouseSensitivity,
+        float& inOutFracX,
+        float& inOutFracY,
+        int32_t& outDeltaX,
+        int32_t& outDeltaY,
+        bool wrapYaw360 = false,
+        float onlineCountsScale = 1.0f) noexcept
+    {
+        outDeltaX = 0;
+        outDeltaY = 0;
+        if (!std::isfinite(curSimYawRad) || !std::isfinite(curSimPitchRad) ||
+            !std::isfinite(targetSimYawRad) || !std::isfinite(targetSimPitchRad))
+        {
+            inOutFracX = 0.0f;
+            inOutFracY = 0.0f;
+            return;
+        }
+
+        const float curYawSigned    = WrapAngleSignedPi(curSimYawRad);
+        const float targetYawSigned = WrapAngleSignedPi(targetSimYawRad);
+        float errYaw = targetYawSigned - curYawSigned;
+        if (wrapYaw360) {
+            errYaw = WrapAngleSignedPi(errYaw);
+        }
+        const float errPitch = targetSimPitchRad - curSimPitchRad;
+
+        constexpr float kDeadzoneRad   = 0.0012f; // ~0.069° 防微振死区
+        constexpr float kPropGain      = 1.0f;    // Wave 4.2: 100% 零阻尼单帧无差拍 1:1 跟随
+        constexpr float kMaxCountsStep = 3200.0f;
+        const float sens = std::clamp(std::isfinite(mouseSensitivity) ? mouseSensitivity : 0.07f, 0.01f, 2.0f);
+        const float scaleMult = std::clamp(std::isfinite(onlineCountsScale) ? onlineCountsScale : 1.0f, 0.65f, 1.55f);
+        const float countsPerRad = (25.0f / sens) * scaleMult; // sens=0.07 时 357.14 counts/rad (1/(0.07*0.1*0.4))
+
+        if (std::fabs(errYaw) <= kDeadzoneRad) {
+            inOutFracX = 0.0f;
+        } else {
+            const float rawDx = std::clamp(+errYaw * kPropGain * countsPerRad, -kMaxCountsStep, kMaxCountsStep);
+            const float totalX = inOutFracX + rawDx;
+            const int32_t intX = static_cast<int32_t>(std::trunc(totalX));
+            outDeltaX = intX;
+            inOutFracX = std::clamp(totalX - static_cast<float>(intX), -0.99f, 0.99f);
+        }
+
+        if (std::fabs(errPitch) <= kDeadzoneRad) {
+            inOutFracY = 0.0f;
+        } else {
+            const float rawDy = std::clamp(-errPitch * kPropGain * countsPerRad, -kMaxCountsStep, kMaxCountsStep);
+            const float totalY = inOutFracY + rawDy;
+            const int32_t intY = static_cast<int32_t>(std::trunc(totalY));
+            outDeltaY = intY;
+            inOutFracY = std::clamp(totalY - static_cast<float>(intY), -0.99f, 0.99f);
+        }
+    }
+
+    // Wave 4.2 纯数学函数：固定机枪并排双握把（Spade-Grip）2H 瞄准方向计算
+    //   - 严禁使用步枪前后托 rightPos->leftPos 向量（并排握持维克斯双握把时会突变 90° 向左）！
+    //   - 算法：取左右手手柄前向单位向量平均 normalize(fwdR + fwdL)，并叠加双手横杆相对推拉偏航增量
+    //     (curBarYaw - latchedBarYaw) * pushPullWeight（按住 Left Grip 首帧锁存 latchedBarYaw，实现零跳变无缝切入，
+    //     左推右拉横杆即可像真实维克斯/马克沁双握把一样顺滑转枪！）。
+    static inline DirectX::XMFLOAT3 ComputeMountedSpadeGripAimDirection(
+        const DirectX::XMFLOAT4X4& rightHandWorldMat,
+        const DirectX::XMFLOAT4X4& leftHandWorldMat,
+        bool& inOutHasLatchedBarYaw,
+        float& inOutLatchedBarYawRad,
+        float pushPullWeight = 0.50f) noexcept
+    {
+        auto norm3 = [](float x, float y, float z, DirectX::XMFLOAT3 fallback) noexcept -> DirectX::XMFLOAT3 {
+            const float len = std::sqrt(x * x + y * y + z * z);
+            if (!std::isfinite(len) || len < 1e-4f) return fallback;
+            return DirectX::XMFLOAT3(x / len, y / len, z / len);
+        };
+
+        // OpenXR 矩阵 row2 = Back = -Forward
+        const DirectX::XMFLOAT3 fwdR = norm3(-rightHandWorldMat._31, -rightHandWorldMat._32, -rightHandWorldMat._33, { 0.0f, 0.0f, -1.0f });
+        const DirectX::XMFLOAT3 fwdL = norm3(-leftHandWorldMat._31,  -leftHandWorldMat._32,  -leftHandWorldMat._33,  fwdR);
+        DirectX::XMFLOAT3 avgFwd = norm3(fwdR.x + fwdL.x, fwdR.y + fwdL.y, fwdR.z + fwdL.z, fwdR);
+
+        // 计算双手横杆水平法向偏航（左手->右手连线顺时针转 90° 即横杆朝向）
+        const float spanX = rightHandWorldMat._41 - leftHandWorldMat._41;
+        const float spanZ = rightHandWorldMat._43 - leftHandWorldMat._43;
+        const float spanLen = std::sqrt(spanX * spanX + spanZ * spanZ);
+        if (std::isfinite(spanLen) && spanLen >= 0.08f) {
+            // 右手系 +Y 朝上：span=(+1,0) 时横杆前向 barFwdXZ = (spanZ, -spanX) = (0, -1)
+            const float barFwdX =  spanZ / spanLen;
+            const float barFwdZ = -spanX / spanLen;
+            const float barYaw  = std::atan2(barFwdX, -barFwdZ);
+            if (!inOutHasLatchedBarYaw) {
+                inOutLatchedBarYawRad = barYaw;
+                inOutHasLatchedBarYaw = true;
+            } else if (pushPullWeight > 1e-4f) {
+                const float deltaYaw = std::clamp(
+                    WrapAngleSignedPi(barYaw - inOutLatchedBarYawRad) * pushPullWeight,
+                    -0.65f, 0.65f);
+                // 绕世界 +Y 旋转 avgFwd（+deltaYaw 向右 CW: x' = x*cos - z*sin, z' = x*sin + z*cos，匹配 barYaw = atan2(x, -z)）
+                const float c = std::cos(deltaYaw);
+                const float s = std::sin(deltaYaw);
+                const float rx = avgFwd.x * c - avgFwd.z * s;
+                const float rz = avgFwd.x * s + avgFwd.z * c;
+                avgFwd = norm3(rx, avgFwd.y, rz, avgFwd);
+            }
+        }
+        return avgFwd;
+    }
+
+    // Wave 4.2 纯数学函数：固定武器炮手位 Roomscale 走离检测滞回器（标称 0.45m：>0.48m 自动隐藏手臂，<0.40m 恢复握把手臂）
+    static inline bool ComputeMountedWalkAwayHideArms(
+        const DirectX::XMFLOAT3& hmdWorldPos,
+        const DirectX::XMFLOAT3& seatAnchorWorldPos,
+        bool currentlyHidden,
+        float hideThresholdMeters = 0.48f,
+        float restoreThresholdMeters = 0.40f) noexcept
+    {
+        const float dx = hmdWorldPos.x - seatAnchorWorldPos.x;
+        const float dz = hmdWorldPos.z - seatAnchorWorldPos.z;
+        const float distXZ = std::sqrt(dx * dx + dz * dz);
+        if (!std::isfinite(distXZ)) return currentlyHidden;
+        if (currentlyHidden) {
+            return distXZ >= restoreThresholdMeters;
+        }
+        return distXZ > hideThresholdMeters;
+    }
+
+    // Wave 4.3 纯数学函数：逐武器判定是否为火炮/炮弹/重炮类（用于全席位扫描：只要本席位含任一火炮武器，
+    // 整个席位锁定右摇杆模式，按 A 在 HE Shell / 同轴 LMG 之间切换绝不跳回手柄模式！）
+    static inline bool ClassifyMountedSeatWeaponIsCannon(
+        const char* damageGiverName,
+        float rateOfFireRpm,
+        int32_t magCapacity) noexcept
+    {
+        if (damageGiverName && damageGiverName[0] != '\0') {
+            auto hasSubCi = [](const char* hay, const char* needle) noexcept -> bool {
+                const size_t nLen = std::strlen(needle);
+                for (const char* p = hay; *p; ++p) {
+                    size_t k = 0;
+                    while (k < nLen && p[k]) {
+                        char a = p[k];
+                        char b = needle[k];
+                        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a + ('a' - 'A'));
+                        if (b >= 'A' && b <= 'Z') b = static_cast<char>(b + ('a' - 'A'));
+                        if (a != b) break;
+                        ++k;
+                    }
+                    if (k == nLen) return true;
+                }
+                return false;
+            };
+            if (hasSubCi(damageGiverName, "shell") ||
+                hasSubCi(damageGiverName, "cannon") ||
+                hasSubCi(damageGiverName, "howitzer") ||
+                hasSubCi(damageGiverName, "mortar") ||
+                hasSubCi(damageGiverName, "artillery") ||
+                hasSubCi(damageGiverName, "flak") ||
+                hasSubCi(damageGiverName, "fieldgun") ||
+                hasSubCi(damageGiverName, "fk96") ||
+                hasSubCi(damageGiverName, "torpedo") ||
+                hasSubCi(damageGiverName, "rocket") ||
+                hasSubCi(damageGiverName, "bomb"))
+            {
+                return true;
+            }
+        }
+        // 单发后膛装填炮弹（如 Mark V HE Shell: mag=1, rof=550 由装填计时器控速）或低射速小弹容重炮
+        if (magCapacity == 1) return true;
+        if (magCapacity >= 1 && magCapacity <= 6 && rateOfFireRpm > 0.0f && rateOfFireRpm <= 260.0f) {
+            return true;
+        }
+        return false;
+    }
+
+    // Wave 4.3 纯数学函数：无 ClientAimEntity 载具纯机枪位（如 Mark V 3/4 号舱侧机枪）直接相对实时枪管矩阵求局部偏航/俯仰误差
+    //   - curBarrelFbMat 为寒霜 ClientWeapon::m_shootSpace (row0=+Left, row1=+Up, row2=+Fwd)
+    //   - 返回与 ClientAimEntity 完全一致的符号约定：
+    //       outErrSimYawRad   = -atan2(dot(desired, curLeft), dot(desired, curFwd))  (+右转CW / -左转CCW)
+    //       outErrSimPitchRad = +asin(clamp(dot(desired, curUp), -0.995, +0.995))    (+上仰 / -下俯)
+    static inline bool ComputeDirectBarrelLocalErrorYawPitch(
+        const DirectX::XMFLOAT4X4& curBarrelFbMat,
+        const DirectX::XMFLOAT3& desiredWorldFwd,
+        float& outErrSimYawRad,
+        float& outErrSimPitchRad) noexcept
+    {
+        outErrSimYawRad = 0.0f;
+        outErrSimPitchRad = 0.0f;
+        const float dLen = std::sqrt(
+            desiredWorldFwd.x * desiredWorldFwd.x +
+            desiredWorldFwd.y * desiredWorldFwd.y +
+            desiredWorldFwd.z * desiredWorldFwd.z);
+        if (!std::isfinite(dLen) || dLen < 1e-4f) return false;
+        const float dx = desiredWorldFwd.x / dLen;
+        const float dy = desiredWorldFwd.y / dLen;
+        const float dz = desiredWorldFwd.z / dLen;
+
+        auto normRow = [](float x, float y, float z, float& ox, float& oy, float& oz) noexcept -> bool {
+            const float l = std::sqrt(x * x + y * y + z * z);
+            if (!std::isfinite(l) || l < 1e-4f) return false;
+            ox = x / l; oy = y / l; oz = z / l;
+            return true;
+        };
+        float lx, ly, lz, ux, uy, uz, fx, fy, fz;
+        if (!normRow(curBarrelFbMat._11, curBarrelFbMat._12, curBarrelFbMat._13, lx, ly, lz) ||
+            !normRow(curBarrelFbMat._21, curBarrelFbMat._22, curBarrelFbMat._23, ux, uy, uz) ||
+            !normRow(curBarrelFbMat._31, curBarrelFbMat._32, curBarrelFbMat._33, fx, fy, fz))
+        {
+            return false;
+        }
+
+        const float localLeft = dx * lx + dy * ly + dz * lz;
+        const float localUp   = dx * ux + dy * uy + dz * uz;
+        const float localFwd  = dx * fx + dy * fy + dz * fz;
+
+        const float errYaw   = -std::atan2(localLeft, localFwd);
+        const float errPitch = std::asin(std::clamp(localUp, -0.995f, 0.995f));
+        if (!std::isfinite(errYaw) || !std::isfinite(errPitch)) return false;
+
+        outErrSimYawRad   = errYaw;
+        outErrSimPitchRad = errPitch;
+        return true;
+    }
+
+    // Wave 4.4 纯数学函数：修复 Mark V HE Shell (magCapacity=1, rawUsesOverheat=true) 误判过热表盘 Bug
+    //   凡火炮或有限弹匣/炮弹武器 (magCapacity >= 1) 一律按炮弹计数+装填进度显示，绝不显示过热表盘！
+    static constexpr bool ResolveMountedWeaponUsesOverheat(
+        bool rawUsesOverheatFlag,
+        bool activeWeaponIsCannon,
+        int32_t magCapacity) noexcept
+    {
+        if (activeWeaponIsCannon || magCapacity >= 1) {
+            return false;
+        }
+        return rawUsesOverheatFlag;
+    }
+
+    // Wave 4.4 纯数学函数：生成紧凑大写 2-6 字符载具/固定武器火力简标 ("HE", "CASE", "AT", "FLAK", "SHELL", "HMG", "MG")
+    static inline void FormatMountedFireTypeLabel(
+        const char* damageGiverName,
+        bool activeWeaponIsCannon,
+        bool isStationaryMount,
+        char outLabel[12]) noexcept
+    {
+        if (!outLabel) return;
+        const char* chosen = nullptr;
+        if (damageGiverName && damageGiverName[0] != '\0') {
+            auto hasSubCi = [](const char* hay, const char* needle) noexcept -> bool {
+                const size_t nLen = std::strlen(needle);
+                for (const char* p = hay; *p; ++p) {
+                    size_t k = 0;
+                    while (k < nLen && p[k]) {
+                        char a = p[k];
+                        char b = needle[k];
+                        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a + ('a' - 'A'));
+                        if (b >= 'A' && b <= 'Z') b = static_cast<char>(b + ('a' - 'A'));
+                        if (a != b) break;
+                        ++k;
+                    }
+                    if (k == nLen) return true;
+                }
+                return false;
+            };
+            if (hasSubCi(damageGiverName, "case") || hasSubCi(damageGiverName, "canister")) {
+                chosen = "CASE";
+            } else if (hasSubCi(damageGiverName, "flak") || hasSubCi(damageGiverName, "aa_") || hasSubCi(damageGiverName, "aa ")) {
+                chosen = "FLAK";
+            } else if (hasSubCi(damageGiverName, "at ") || hasSubCi(damageGiverName, "at_") ||
+                       hasSubCi(damageGiverName, "anti-tank") || hasSubCi(damageGiverName, "armor") ||
+                       hasSubCi(damageGiverName, "ap ") || hasSubCi(damageGiverName, "ap_"))
+            {
+                chosen = "AT";
+            } else if (hasSubCi(damageGiverName, "he ") || hasSubCi(damageGiverName, "he_") ||
+                       hasSubCi(damageGiverName, "high explosive") || hasSubCi(damageGiverName, "howitzer") ||
+                       hasSubCi(damageGiverName, "mortar") || hasSubCi(damageGiverName, "fieldgun") ||
+                       hasSubCi(damageGiverName, "fk96"))
+            {
+                chosen = "HE";
+            } else if (hasSubCi(damageGiverName, "shell") || hasSubCi(damageGiverName, "cannon") ||
+                       hasSubCi(damageGiverName, "artillery"))
+            {
+                chosen = "SHELL";
+            } else if (hasSubCi(damageGiverName, "hmg") || hasSubCi(damageGiverName, "vickers") ||
+                       hasSubCi(damageGiverName, "maxim"))
+            {
+                chosen = "HMG";
+            } else if (hasSubCi(damageGiverName, "lmg") || hasSubCi(damageGiverName, "mg")) {
+                chosen = "MG";
+            }
+        }
+        if (!chosen) {
+            chosen = activeWeaponIsCannon ? "SHELL" : (isStationaryMount ? "HMG" : "MG");
+        }
+        size_t i = 0;
+        for (; i < 11 && chosen[i] != '\0'; ++i) {
+            outLabel[i] = chosen[i];
+        }
+        outLabel[i] = '\0';
+    }
+
+    // Wave 4.1 / 4.4 阻尼重炮（Mark V 侧炮 / 野战炮 FK96 / 重型炮塔）右摇杆 -> RawInputMouseDevice (+0xB0/+0xB4)
+    //   实机 PID 30244 IMouse::vt[8] (+0x5D87930 -> +0xB54CD0) 解析公式:
+    //     axis = dx * ([IMouse+0x1C] / [IMouse+0x44]) * [IMouse+0x18] * 0.1f
+    //   故满偏 1.0 所需单 Tick 计数 countsPerTickFull = effDtScale / (vehSens * sens * 0.1f) (~54 counts/tick @ dtScale=0.075, vehSens=0.20, sens=0.07)!
+    static inline void ComputeDampedTurretStickMouseDelta(
+        float stickX,
+        float stickY,
+        float dtSeconds,
+        float mouseSensitivity,
+        float& inOutFracX,
+        float& inOutFracY,
+        int32_t& outDeltaX,
+        int32_t& outDeltaY,
+        float imouseDtScale44 = 0.0f,
+        float vehicleMouseSensitivity = 0.20f) noexcept
+    {
+        outDeltaX = 0;
+        outDeltaY = 0;
+        const float dt = std::clamp(std::isfinite(dtSeconds) ? dtSeconds : 0.0111f, 0.001f, 0.05f);
+        const float sx = std::clamp(std::isfinite(stickX) ? stickX : 0.0f, -1.0f, 1.0f);
+        const float sy = std::clamp(std::isfinite(stickY) ? stickY : 0.0f, -1.0f, 1.0f);
+        const float sens = std::clamp(std::isfinite(mouseSensitivity) ? mouseSensitivity : 0.07f, 0.01f, 2.0f);
+        const float effDtScale = (std::isfinite(imouseDtScale44) && imouseDtScale44 > 1e-4f)
+            ? imouseDtScale44
+            : (dt * 3.3333333f);
+        const float vehSens = std::clamp(
+            std::isfinite(vehicleMouseSensitivity) ? vehicleMouseSensitivity : 0.20f, 0.02f, 2.0f);
+        const float countsPerTickFull = std::clamp(effDtScale / (vehSens * sens * 0.1f), 12.0f, 900.0f);
+
+        if (std::fabs(sx) <= 0.01f) {
+            inOutFracX = 0.0f;
+        } else {
+            const float totalX = inOutFracX + (sx * countsPerTickFull);
+            const int32_t intX = static_cast<int32_t>(std::trunc(totalX));
+            outDeltaX = intX;
+            inOutFracX = std::clamp(totalX - static_cast<float>(intX), -0.99f, 0.99f);
+        }
+
+        if (std::fabs(sy) <= 0.01f) {
+            inOutFracY = 0.0f;
+        } else {
+            const float totalY = inOutFracY + (-sy * countsPerTickFull);
+            const int32_t intY = static_cast<int32_t>(std::trunc(totalY));
+            outDeltaY = intY;
+            inOutFracY = std::clamp(totalY - static_cast<float>(intY), -0.99f, 0.99f);
+        }
+    }
+
+    // =========================================================================
+    // Wave 5 纯数学函数：三脚架“握把 + 支点”杠杆瞄准 & 二阶临界阻尼后坐力回弹
+    // =========================================================================
+
+    // Wave 5 纯数学函数：固定三脚架机枪“握把 + 支点”真实枪尾杠杆瞄准（彻底解耦手柄手腕俯仰旋转！）
+    //   - 仅使用左右手握把世界平移坐标 (rightHandWorldPos / leftHandWorldPos) 与三脚架支点 (pivotWorld)，完全忽略手柄旋转！
+    //   - 零跳变离合锁存 (Clutch Re-Index):
+    //       * 当抓握状态 gripMask (bit0=rightGripHeld, bit1=leftGripHeld) 发生改变（如首次按下握持键、或单手<->双手切换）时，
+    //         按当前握把点 activeGripPos 与支点距离 L = clamp(|pivotWorld - activeGripPos|, 0.30f, 0.75f)
+    //         锁存虚拟支点 inOutVirtualPivot = activeGripPos + L * inOutParkedAimDir，实现按下瞬间 0.00° 零跳变！
+    //       * 按住期间：rawDir = normalize(inOutVirtualPivot - activeGripPos)（真实枪尾杠杆：抬手=枪尾升->枪口下压，手左移=枪口右摆！）；
+    //       * 双手同握 (rightGripHeld && leftGripHeld)：activeGripPos = 0.5*(L+R)，并以 twoHandSmoothHz (默认 8.5Hz) 做重机枪指数低通平滑；
+    //       * 单手握持：activeGripPos = 当前按住的手，高响应 (~28Hz) 跟随；
+    //       * 双手均松开 (!rightGripHeld && !leftGripHeld)：100% 保持并返回 inOutParkedAimDir，机枪稳稳停在松手角度！
+    static inline DirectX::XMFLOAT3 ComputeTripodPivotLeverAimDirection(
+        const DirectX::XMFLOAT3& pivotWorld,
+        const DirectX::XMFLOAT3& rightHandWorldPos,
+        const DirectX::XMFLOAT3& leftHandWorldPos,
+        bool rightGripHeld,
+        bool leftGripHeld,
+        float dtSeconds,
+        float twoHandSmoothHz,
+        DirectX::XMFLOAT3& inOutParkedAimDir,
+        bool& inOutHasParkedAimDir,
+        DirectX::XMFLOAT3& inOutVirtualPivot,
+        uint8_t& inOutPrevGripMask) noexcept
+    {
+        auto norm3 = [](float x, float y, float z, DirectX::XMFLOAT3 fallback) noexcept -> DirectX::XMFLOAT3 {
+            const float len = std::sqrt(x * x + y * y + z * z);
+            if (!std::isfinite(len) || len < 1e-4f) return fallback;
+            return DirectX::XMFLOAT3(x / len, y / len, z / len);
+        };
+
+        if (!inOutHasParkedAimDir) {
+            inOutParkedAimDir = norm3(
+                pivotWorld.x - rightHandWorldPos.x,
+                pivotWorld.y - rightHandWorldPos.y,
+                pivotWorld.z - rightHandWorldPos.z,
+                { 0.0f, 0.0f, -1.0f });
+            inOutHasParkedAimDir = true;
+        } else {
+            inOutParkedAimDir = norm3(
+                inOutParkedAimDir.x, inOutParkedAimDir.y, inOutParkedAimDir.z,
+                { 0.0f, 0.0f, -1.0f });
+        }
+
+        const uint8_t gripMask = static_cast<uint8_t>(
+            (rightGripHeld ? 1u : 0u) | (leftGripHeld ? 2u : 0u));
+
+        // 双手均松开：100% 锁定在松手角度，零漂移
+        if (gripMask == 0u) {
+            inOutPrevGripMask = 0u;
+            return inOutParkedAimDir;
+        }
+
+        DirectX::XMFLOAT3 activeGripPos{};
+        if (gripMask == 3u) {
+            activeGripPos = DirectX::XMFLOAT3(
+                0.5f * (rightHandWorldPos.x + leftHandWorldPos.x),
+                0.5f * (rightHandWorldPos.y + leftHandWorldPos.y),
+                0.5f * (rightHandWorldPos.z + leftHandWorldPos.z));
+        } else if (gripMask == 1u) {
+            activeGripPos = rightHandWorldPos;
+        } else {
+            activeGripPos = leftHandWorldPos;
+        }
+
+        // 抓握状态变化（首次按下 / 单双手切换）：零跳变离合锁存虚拟支点
+        if (gripMask != inOutPrevGripMask) {
+            const float pdx = pivotWorld.x - activeGripPos.x;
+            const float pdy = pivotWorld.y - activeGripPos.y;
+            const float pdz = pivotWorld.z - activeGripPos.z;
+            const float rawDist = std::sqrt(pdx * pdx + pdy * pdy + pdz * pdz);
+            const float leverLen = std::clamp(std::isfinite(rawDist) ? rawDist : 0.45f, 0.30f, 0.75f);
+            inOutVirtualPivot = DirectX::XMFLOAT3(
+                activeGripPos.x + inOutParkedAimDir.x * leverLen,
+                activeGripPos.y + inOutParkedAimDir.y * leverLen,
+                activeGripPos.z + inOutParkedAimDir.z * leverLen);
+            inOutPrevGripMask = gripMask;
+            return inOutParkedAimDir;
+        }
+
+        // 持续按住期间：真实枪尾杠杆向量 (virtualPivot - activeGripPos)
+        const float vx = inOutVirtualPivot.x - activeGripPos.x;
+        const float vy = inOutVirtualPivot.y - activeGripPos.y;
+        const float vz = inOutVirtualPivot.z - activeGripPos.z;
+        const float vLen = std::sqrt(vx * vx + vy * vy + vz * vz);
+        DirectX::XMFLOAT3 rawDir = inOutParkedAimDir;
+        if (std::isfinite(vLen) && vLen >= 0.08f) {
+            rawDir = DirectX::XMFLOAT3(vx / vLen, vy / vLen, vz / vLen);
+        }
+
+        const float dt = std::clamp(std::isfinite(dtSeconds) ? dtSeconds : 0.0111f, 0.0f, 0.10f);
+        const float cutoffHz = (gripMask == 3u)
+            ? std::clamp(std::isfinite(twoHandSmoothHz) ? twoHandSmoothHz : 8.5f, 1.0f, 60.0f)
+            : 28.0f;
+        const float alpha = (dt > 1e-6f)
+            ? std::clamp(1.0f - std::exp(-DirectX::XM_2PI * cutoffHz * dt), 0.0f, 1.0f)
+            : 1.0f;
+
+        inOutParkedAimDir = norm3(
+            inOutParkedAimDir.x + (rawDir.x - inOutParkedAimDir.x) * alpha,
+            inOutParkedAimDir.y + (rawDir.y - inOutParkedAimDir.y) * alpha,
+            inOutParkedAimDir.z + (rawDir.z - inOutParkedAimDir.z) * alpha,
+            inOutParkedAimDir);
+        return inOutParkedAimDir;
+    }
+
+    // Wave 5 纯数学函数：二阶临界阻尼后坐力弹簧解析步进（绝对稳定、零高频抖动、停火丝滑归零）
+    static inline void StepCriticallyDampedRecoilAxis(
+        float& inOutPos,
+        float& inOutVel,
+        float omegaRadPerSec,
+        float dtSeconds) noexcept
+    {
+        if (!std::isfinite(inOutPos) || !std::isfinite(inOutVel)) {
+            inOutPos = 0.0f;
+            inOutVel = 0.0f;
+            return;
+        }
+        const float dt = std::clamp(std::isfinite(dtSeconds) ? dtSeconds : 0.0111f, 0.0f, 0.05f);
+        const float w  = std::clamp(std::isfinite(omegaRadPerSec) ? omegaRadPerSec : 15.0f, 2.0f, 40.0f);
+        if (dt <= 0.0f) return;
+
+        const float b = inOutVel + w * inOutPos;
+        const float e = std::exp(-w * dt);
+        const float nextPos = (inOutPos + b * dt) * e;
+        const float nextVel = (inOutVel - b * w * dt) * e;
+        if (std::fabs(nextPos) < 1e-5f && std::fabs(nextVel) < 1e-4f) {
+            inOutPos = 0.0f;
+            inOutVel = 0.0f;
+        } else {
+            inOutPos = nextPos;
+            inOutVel = nextVel;
+        }
+    }
+
+    // Wave 5.1 纯数学函数：区分多弹丸霰弹枪物理散布锥与普通单弹头枪械散布，计算最终纯白无点圆圈准星半角（弧度）
+    //   - 普通武器 / 独头弹 (!isMultiPelletShotgun)：从 max(liveGunSwayDispRad, minIronSightRad) 随 smoothstep(ironSightEyeAlignment) 平滑收束至 minIronSightRad (~0.0072 rad)
+    //   - 多弹丸霰弹枪 (isMultiPelletShotgun)：总半角 = max(shotgunPelletConeRad, minIronSightRad) + (1 - smoothstep(ironSightEyeAlignment)) * max(0, liveGunSwayDispRad)，
+    //     腰射与连发时进一步扩散，举枪上眼时仅收掉中心腰射偏移，最低保留真实的大号物理弹丸散布白圈 shotgunPelletConeRad！
+    static inline float ComputeEffectiveReticleHalfAngleRad(
+        bool isMultiPelletShotgun,
+        float shotgunPelletConeRad,
+        float liveGunSwayDispRad,
+        float ironSightEyeAlignment,
+        float minIronSightRad = 0.0072f) noexcept
+    {
+        const float minRad  = (std::isfinite(minIronSightRad) && minIronSightRad > 0.0f) ? minIronSightRad : 0.0072f;
+        const float swayRad = (std::isfinite(liveGunSwayDispRad) && liveGunSwayDispRad > 0.0f) ? liveGunSwayDispRad : 0.0f;
+        const float a       = std::clamp(std::isfinite(ironSightEyeAlignment) ? ironSightEyeAlignment : 0.0f, 0.0f, 1.0f);
+        const float smoothA = a * a * (3.0f - 2.0f * a);
+
+        if (isMultiPelletShotgun) {
+            const float coneRad = (std::isfinite(shotgunPelletConeRad) && shotgunPelletConeRad > 0.0f) ? shotgunPelletConeRad : 0.0f;
+            const float basePellet = (std::max)(coneRad, minRad);
+            return basePellet + (1.0f - smoothA) * swayRad;
+        }
+
+        const float hipRad = (std::max)(swayRad, minRad);
+        return hipRad + (minRad - hipRad) * smoothA;
+    }
+
+    // Wave 6 零延迟坦克切弹种 UI 槽位选择器与仿真心跳驱动的 vt[44] 存活看门狗数据结构（纯逻辑，供运行时与 tests/test_math.cpp 共用）
+    struct MountedSeatSlotCandidate {
+        uintptr_t cwc = 0;
+        bool hasStanceFilter = false;
+        bool stanceActive = false;
+        bool cwcActiveFlag = false;
+        bool hasShootSpace = false;
+        bool shootSpaceNearCam = false;
+        bool cwcEcActive = false;
+        bool hasWeaponFiring = false;
+    };
+
+    struct MountedSeatLivenessState {
+        uintptr_t entryPtr = 0;
+        uint64_t  prevSeatStateSig = 0;
+        bool      hasPrevSeatStateSig = false;
+        uintptr_t watchedCwc = 0;
+        uint64_t  lastCwcTicks = 0;
+        uint64_t  lastSimHeartbeatTicks = 0;
+        uint32_t  stallSimTicks = 0;
+        uintptr_t demotedCwc = 0;
+        uintptr_t provenCwc = 0;
+    };
+
+    // Wave 6 纯函数：计算同席位所有武器槽位（entryPtr + 各槽位 cwc / StanceFilter / cwcActiveFlag / cwcEcActive）的 64 位 FNV-1a 状态签名。
+    // 任意底层状态标志翻转即刻触发签名变化，用于在评分前零延迟清空历史降权锁存，彻底消除切回旧槽位时的 0.2s–0.4s UI 滞后！
+    static inline uint64_t ComputeMountedSeatStateSignature(
+        uintptr_t entryPtr,
+        const MountedSeatSlotCandidate* candidates,
+        size_t count) noexcept
+    {
+        uint64_t hash = 14695981039346656037ull;
+        auto mix64 = [&](uint64_t v) noexcept {
+            hash ^= v;
+            hash *= 1099511628211ull;
+        };
+        mix64(static_cast<uint64_t>(entryPtr));
+        mix64(static_cast<uint64_t>(count));
+        if (candidates != nullptr) {
+            for (size_t i = 0; i < count; ++i) {
+                const MountedSeatSlotCandidate& c = candidates[i];
+                mix64(static_cast<uint64_t>(c.cwc));
+                const uint64_t flags =
+                    (c.hasStanceFilter ? 1ull : 0ull) |
+                    (c.stanceActive    ? 2ull : 0ull) |
+                    (c.cwcActiveFlag   ? 4ull : 0ull) |
+                    (c.cwcEcActive     ? 8ull : 0ull);
+                mix64(flags);
+            }
+        }
+        return hash;
+    }
+
+    // Wave 6 纯函数：零延迟载具多武器槽位选择器：
+    //   1) 更换席位 (entryPtr 变化) 时彻底重置 liveness 状态；
+    //   2) 席位武器状态签名变化（StanceFilter / cwcActiveFlag / cwcEcActive 任一翻转）时，
+    //      在评分前立即清空历史 demotedCwc / provenCwc / stallSimTicks，确保切回已降权武器在第 0 帧即刻生效；
+    //   3) 当多武器席位中恰好有唯一一个槽位满足 cwcActiveFlag ([cwc + 0x28] & 0x04) 时，
+    //      赋予 +220 / -120 的权威权重，即便 StanceFilter 偶发晚 1 tick 也能在 Frame 0 零延迟切对武器；
+    //   4) 仅当签名未变且多武器底层标志未能区分时，才启用后台 vt[44] 存活看门狗的 demotedCwc (-500) / provenCwc (+40) 兜底。
+    static inline size_t SelectMountedWeaponSlotZeroLatency(
+        uintptr_t entryPtr,
+        const MountedSeatSlotCandidate* candidates,
+        size_t count,
+        MountedSeatLivenessState& inOutLiveness) noexcept
+    {
+        if (candidates == nullptr || count == 0) {
+            return 0;
+        }
+
+        if (entryPtr != inOutLiveness.entryPtr) {
+            inOutLiveness = MountedSeatLivenessState{};
+            inOutLiveness.entryPtr = entryPtr;
+        }
+
+        const uint64_t sig = ComputeMountedSeatStateSignature(entryPtr, candidates, count);
+        if (!inOutLiveness.hasPrevSeatStateSig || sig != inOutLiveness.prevSeatStateSig) {
+            inOutLiveness.prevSeatStateSig = sig;
+            inOutLiveness.hasPrevSeatStateSig = true;
+            inOutLiveness.demotedCwc = 0;
+            inOutLiveness.provenCwc = 0;
+            inOutLiveness.stallSimTicks = 0;
+        }
+
+        size_t activeFlagCount = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (candidates[i].cwcActiveFlag) {
+                ++activeFlagCount;
+            }
+        }
+        const bool uniqueActiveFlag = (count >= 2u && activeFlagCount == 1u);
+
+        size_t bestIdx = 0;
+        int bestScore = -10000;
+        for (size_t i = 0; i < count; ++i) {
+            const MountedSeatSlotCandidate& c = candidates[i];
+            int score = 0;
+            if (c.hasStanceFilter) {
+                score += c.stanceActive ? 150 : -150;
+            }
+            if (c.hasShootSpace) {
+                if (!c.hasStanceFilter) {
+                    score += c.shootSpaceNearCam ? 45 : -20;
+                } else {
+                    score += c.shootSpaceNearCam ? 10 : -5;
+                }
+            }
+            if (uniqueActiveFlag) {
+                // 唯一置位的 CWC 激活标志位（vt[44] 首条指令 test [rcx+0x28], 4）具有最高实时权威性
+                score += c.cwcActiveFlag ? 220 : -120;
+            } else {
+                score += c.cwcActiveFlag ? 80 : -80;
+            }
+            if (c.cwcEcActive) {
+                score += 12;
+            }
+            if (c.hasWeaponFiring) {
+                score += 5;
+            }
+            if (count >= 2u) {
+                if (inOutLiveness.demotedCwc != 0 && c.cwc == inOutLiveness.demotedCwc) {
+                    score -= 500;
+                }
+                if (inOutLiveness.provenCwc != 0 && c.cwc == inOutLiveness.provenCwc &&
+                    c.cwc != inOutLiveness.demotedCwc)
+                {
+                    score += 40;
+                }
+            }
+            if (score > bestScore) {
+                bestScore = score;
+                bestIdx = i;
+            }
+        }
+        return bestIdx;
+    }
+
+    // Wave 6 纯函数：仿真心跳驱动的 vt[44] 存活看门狗（替代旧版 18 渲染帧计数器）：
+    //   - 仅当 TID_Sim 仿真心跳 (curSimHeartbeatTicks) 实际推进且当前 CWC 的 vt[44] 未推进时才累计停跳计数，
+    //     彻底免疫暂停菜单 / Alt-Tab / 渲染掉帧引起的误降权；
+    //   - 连续 stallSimTicksThreshold (默认 4 次仿真步进，~0.08–0.10s) 停跳后立即降权 activeCwc，返回 true。
+    static inline bool UpdateMountedCwcLivenessWatchdog(
+        uintptr_t activeCwc,
+        bool hasMultipleWeapons,
+        uint64_t curCwcTicks,
+        uint64_t curSimHeartbeatTicks,
+        MountedSeatLivenessState& inOutLiveness,
+        uint32_t stallSimTicksThreshold = 4u) noexcept
+    {
+        if (!hasMultipleWeapons || activeCwc == 0) {
+            inOutLiveness.watchedCwc = 0;
+            inOutLiveness.lastCwcTicks = curCwcTicks;
+            inOutLiveness.lastSimHeartbeatTicks = curSimHeartbeatTicks;
+            inOutLiveness.stallSimTicks = 0;
+            inOutLiveness.demotedCwc = 0;
+            inOutLiveness.provenCwc = 0;
+            return false;
+        }
+
+        if (activeCwc != inOutLiveness.watchedCwc) {
+            inOutLiveness.watchedCwc = activeCwc;
+            inOutLiveness.lastCwcTicks = curCwcTicks;
+            inOutLiveness.lastSimHeartbeatTicks = curSimHeartbeatTicks;
+            inOutLiveness.stallSimTicks = 0;
+            return false;
+        }
+
+        if (curCwcTicks != inOutLiveness.lastCwcTicks) {
+            inOutLiveness.lastCwcTicks = curCwcTicks;
+            inOutLiveness.lastSimHeartbeatTicks = curSimHeartbeatTicks;
+            inOutLiveness.stallSimTicks = 0;
+            inOutLiveness.provenCwc = activeCwc;
+            if (inOutLiveness.demotedCwc == activeCwc) {
+                inOutLiveness.demotedCwc = 0;
+            }
+            return false;
+        }
+
+        if (curSimHeartbeatTicks < inOutLiveness.lastSimHeartbeatTicks) {
+            inOutLiveness.lastSimHeartbeatTicks = curSimHeartbeatTicks;
+            inOutLiveness.stallSimTicks = 0;
+            return false;
+        }
+
+        if (curSimHeartbeatTicks > inOutLiveness.lastSimHeartbeatTicks) {
+            inOutLiveness.lastSimHeartbeatTicks = curSimHeartbeatTicks;
+            const uint32_t threshold = (stallSimTicksThreshold >= 1u) ? stallSimTicksThreshold : 4u;
+            if (++inOutLiveness.stallSimTicks >= threshold) {
+                inOutLiveness.demotedCwc = activeCwc;
+                if (inOutLiveness.provenCwc == activeCwc) {
+                    inOutLiveness.provenCwc = 0;
+                }
+                inOutLiveness.stallSimTicks = 0;
+                return true;
+            }
+        }
+        return false;
+    }
+
+private:
+    struct SavedWeaponOverrides {
+        uintptr_t aimingDataPtr = 0;
+        uint8_t origUpdateCameraFov = 1;
+        bool aimingDataPatched = false;
+
+        uintptr_t firingFuncDataPtr = 0;
+        uint8_t origForceSpawnToCamera = 1;
+        uint8_t origActiveForceSpawnToCamera = 1;
+        DirectX::XMFLOAT4 origInitialPosition{ 0.0f, 0.0f, 0.0f, 0.0f };
+        DirectX::XMFLOAT4 origInitialDirection{ 0.0f, 0.0f, 1.0f, 0.0f };
+        bool firingDataPatched = false;
+
+        uintptr_t soldierEntityDataPtr = 0;
+        uint8_t origAimFollowEye = 1;
+        bool soldierDataPatched = false;
+
+        // Wave 4: 固定武器开放照门 FOV 锁存还原（退出固定武器或切入光学瞄具时 100% 恢复）
+        uintptr_t mountedCamCompDataPtr = 0;
+        uint8_t origMountedAltViewEnabled = 1;
+        bool mountedCamDataPatched = false;
+    };
+
+    void RestoreWeaponOverrides();
+
+    mutable std::mutex m_stateMutex;
+    WeaponBridgeState m_lastState{};
+    SavedWeaponOverrides m_savedOverrides{};
+
+    bool m_initialized = false;
+    bool m_hudOverridden = false;
+    uint8_t m_savedHudDrawEnable = 1;
+    uintptr_t m_lastUiSettingsPtr = 0;
+
+    int32_t m_prevAmmoInMag = -1;
+    uintptr_t m_prevWeaponPtr = 0;
+    float m_prevMountedOverheat = 0.0f;
+    uintptr_t m_prevMountedWeaponPtr = 0;
+    bool m_wasBarrelBlocked = false;
+    uint32_t m_jitterSampleCounter = 0;
+};
+
+} // namespace bf1vr::bf1

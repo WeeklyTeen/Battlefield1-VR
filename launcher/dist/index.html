@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>战地风云 1 VR 启动器</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <h1 class="brand-title">战地风云 1 VR</h1>
+        <span class="brand-version" id="launcher-version">0.0.1</span>
+      </div>
+      <nav class="tabs" role="tablist" aria-label="功能切换">
+        <button
+          type="button"
+          class="tab-btn is-active"
+          id="tab-launch"
+          role="tab"
+          aria-selected="true"
+          aria-controls="panel-launch"
+          data-tab="launch"
+        >启动</button>
+        <button
+          type="button"
+          class="tab-btn"
+          id="tab-settings"
+          role="tab"
+          aria-selected="false"
+          aria-controls="panel-settings"
+          data-tab="settings"
+        >设置</button>
+      </nav>
+    </header>
+
+    <main class="workspace">
+      <section
+        id="panel-launch"
+        class="tab-panel is-active"
+        role="tabpanel"
+        aria-labelledby="tab-launch"
+      >
+        <section class="card" aria-labelledby="heading-dir">
+          <div class="card-header">
+            <div class="card-title-group">
+              <h2 class="card-title" id="heading-dir">游戏目录</h2>
+              <span class="tag tag-neutral" id="platform-tag">检测中</span>
+            </div>
+            <button type="button" class="text-btn" id="btn-refresh">刷新状态</button>
+          </div>
+          <div class="path-row">
+            <div class="path-box" id="game-dir-text" title="">正在检测本地游戏安装目录…</div>
+            <button type="button" class="btn btn-secondary" id="btn-pick-dir">更改目录</button>
+          </div>
+        </section>
+
+        <section class="card card-env" aria-labelledby="heading-env">
+          <div class="card-header">
+            <h2 class="card-title" id="heading-env">运行环境</h2>
+          </div>
+          <dl class="env-list">
+            <div class="env-row">
+              <dt class="env-label">当前状态</dt>
+              <dd class="env-value">
+                <span class="tag tag-neutral" id="env-install-status">检测中</span>
+              </dd>
+            </div>
+            <div class="env-row">
+              <dt class="env-label">图形接口</dt>
+              <dd class="env-value">
+                <span class="env-text" id="env-dx11-status">检测中</span>
+              </dd>
+            </div>
+            <div class="env-row">
+              <dt class="env-label">OpenXR 运行时</dt>
+              <dd class="env-value">
+                <span class="env-text" id="env-openxr-status">检测中</span>
+              </dd>
+            </div>
+          </dl>
+        </section>
+
+        <div class="notice-bar is-hidden" id="launch-notice" role="status" aria-live="polite"></div>
+      </section>
+
+      <section
+        id="panel-settings"
+        class="tab-panel"
+        role="tabpanel"
+        aria-labelledby="tab-settings"
+        hidden
+      >
+        <section class="card card-settings" aria-label="VR 参数配置">
+          <div class="settings-grid">
+            <div class="field">
+              <div class="field-head">
+                <span class="field-label">视角快转角度</span>
+                <span class="field-value" id="val-snap-turn">45°</span>
+              </div>
+              <div class="segmented" role="radiogroup" aria-label="视角快转角度" id="ctrl-snap-turn">
+                <button type="button" class="seg-btn" data-value="30" role="radio" aria-checked="false">30°</button>
+                <button type="button" class="seg-btn is-selected" data-value="45" role="radio" aria-checked="true">45°</button>
+                <button type="button" class="seg-btn" data-value="60" role="radio" aria-checked="false">60°</button>
+                <button type="button" class="seg-btn" data-value="90" role="radio" aria-checked="false">90°</button>
+              </div>
+            </div>
+
+            <div class="field">
+              <div class="field-head">
+                <label class="field-label" for="ctrl-turret-sens">坦克炮塔摇杆灵敏度</label>
+                <span class="field-value" id="val-turret-sens">1.00</span>
+              </div>
+              <input
+                type="range"
+                class="range-input"
+                id="ctrl-turret-sens"
+                min="0.50"
+                max="2.50"
+                step="0.05"
+                value="1.00"
+              >
+              <div class="range-scale">
+                <span>0.50</span>
+                <span>2.50</span>
+              </div>
+            </div>
+
+            <div class="field">
+              <div class="field-head">
+                <label class="field-label" for="ctrl-weight-damp">单手持枪惯性阻尼</label>
+                <span class="field-value" id="val-weight-damp">1.00</span>
+              </div>
+              <input
+                type="range"
+                class="range-input"
+                id="ctrl-weight-damp"
+                min="0.00"
+                max="2.00"
+                step="0.05"
+                value="1.00"
+              >
+              <div class="range-scale">
+                <span>0.00</span>
+                <span>2.00</span>
+              </div>
+            </div>
+
+            <div class="field">
+              <div class="field-head">
+                <label class="field-label" for="ctrl-pitch-offset">枪口俯仰角微调（度）</label>
+                <span class="field-value" id="val-pitch-offset">0.0°</span>
+              </div>
+              <input
+                type="range"
+                class="range-input"
+                id="ctrl-pitch-offset"
+                min="-15.0"
+                max="15.0"
+                step="0.5"
+                value="0.0"
+              >
+              <div class="range-scale">
+                <span>-15.0°</span>
+                <span>+15.0°</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="settings-divider"></div>
+
+          <div class="toggle-list">
+            <label class="toggle-row" for="ctrl-reticle">
+              <span class="toggle-copy">
+                <span class="field-label">显示 3D 动态准星</span>
+                <span class="field-desc">在世界空间实时投射武器散布圆环，并随开火后坐力同步偏移</span>
+              </span>
+              <span class="switch">
+                <input type="checkbox" id="ctrl-reticle" checked>
+                <span class="switch-track"></span>
+              </span>
+            </label>
+
+            <label class="toggle-row" for="ctrl-vignette">
+              <span class="toggle-copy">
+                <span class="field-label">过场与阵亡防晕暗角</span>
+                <span class="field-desc">在游戏内过场镜头与阵亡视角切换时柔和收窄边缘视野</span>
+              </span>
+              <span class="switch">
+                <input type="checkbox" id="ctrl-vignette" checked>
+                <span class="switch-track"></span>
+              </span>
+            </label>
+          </div>
+        </section>
+
+        <div class="notice-bar is-hidden" id="settings-notice" role="status" aria-live="polite"></div>
+      </section>
+    </main>
+
+    <footer class="action-footer" id="footer-launch">
+      <p class="footer-hint" id="launch-footer-hint">采用目录隔离方案，不修改原版游戏资产文件。</p>
+      <div class="footer-actions">
+        <button type="button" class="btn btn-secondary" id="btn-secondary-action">安装并启动游戏</button>
+        <button type="button" class="btn btn-primary" id="btn-primary-action">安装 VR 模式</button>
+      </div>
+    </footer>
+
+    <footer class="action-footer" id="footer-settings" hidden>
+      <p class="footer-hint">参数将写入 bf1vr.ini，游戏运行期间可热重载生效。</p>
+      <div class="footer-actions">
+        <button type="button" class="btn btn-secondary" id="btn-reset-config">恢复默认</button>
+        <button type="button" class="btn btn-primary" id="btn-save-config">保存设置</button>
+      </div>
+    </footer>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

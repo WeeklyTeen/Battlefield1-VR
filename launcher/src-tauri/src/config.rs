@@ -1,0 +1,442 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LauncherSettings {
+    pub game_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VrUserConfig {
+    pub snap_turn_degrees: f64,
+    #[serde(rename = "enableDynamic3DReticle")]
+    pub enable_dynamic_3d_reticle: bool,
+    pub enable_comfort_vignette: bool,
+    pub turret_stick_sensitivity: f64,
+    pub one_handed_weight_damping: f64,
+    pub weapon_aim_pitch_offset_deg: f64,
+}
+
+impl Default for VrUserConfig {
+    fn default() -> Self {
+        Self {
+            snap_turn_degrees: 45.0,
+            enable_dynamic_3d_reticle: true,
+            enable_comfort_vignette: true,
+            turret_stick_sensitivity: 1.0,
+            one_handed_weight_damping: 1.0,
+            weapon_aim_pitch_offset_deg: 0.0,
+        }
+    }
+}
+
+fn sanitize_f64(val: f64, fallback: f64, min_v: f64, max_v: f64) -> f64 {
+    if !val.is_finite() {
+        fallback
+    } else {
+        val.clamp(min_v, max_v)
+    }
+}
+
+impl VrUserConfig {
+    pub fn sanitized(&self) -> Self {
+        Self {
+            snap_turn_degrees: sanitize_f64(self.snap_turn_degrees, 45.0, 15.0, 90.0),
+            enable_dynamic_3d_reticle: self.enable_dynamic_3d_reticle,
+            enable_comfort_vignette: self.enable_comfort_vignette,
+            turret_stick_sensitivity: sanitize_f64(self.turret_stick_sensitivity, 1.0, 0.15, 4.0),
+            one_handed_weight_damping: sanitize_f64(self.one_handed_weight_damping, 1.0, 0.0, 2.5),
+            weapon_aim_pitch_offset_deg: sanitize_f64(
+                self.weapon_aim_pitch_offset_deg,
+                0.0,
+                -60.0,
+                60.0,
+            ),
+        }
+    }
+}
+
+pub fn launcher_data_dir() -> PathBuf {
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local_app_data.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("BF1VRLauncher");
+        }
+    }
+    std::env::temp_dir().join("BF1VRLauncher")
+}
+
+pub fn launcher_settings_path() -> PathBuf {
+    launcher_data_dir().join("launcher_settings.json")
+}
+
+pub fn load_launcher_settings() -> LauncherSettings {
+    let path = launcher_settings_path();
+    let Ok(content) = fs::read_to_string(&path) else {
+        return LauncherSettings::default();
+    };
+    serde_json::from_str(&content).unwrap_or_default()
+}
+
+pub fn save_launcher_settings(settings: &LauncherSettings) -> Result<(), String> {
+    let path = launcher_settings_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("无法创建配置目录: {e}"))?;
+    }
+    let json = serde_json::to_string_pretty(settings)
+        .map_err(|e| format!("序列化启动器配置失败: {e}"))?;
+    fs::write(&path, json).map_err(|e| format!("写入启动器配置失败: {e}"))
+}
+
+fn parse_bool_ini(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+pub fn parse_bf1vr_ini(content: &str) -> VrUserConfig {
+    let mut cfg = VrUserConfig::default();
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') || line.starts_with('[')
+        {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        match key.as_str() {
+            "snapturndegrees" => {
+                if let Ok(n) = val.parse::<f64>() {
+                    cfg.snap_turn_degrees = n;
+                }
+            }
+            "enabledynamic3dreticle" => {
+                if let Some(b) = parse_bool_ini(val) {
+                    cfg.enable_dynamic_3d_reticle = b;
+                }
+            }
+            "enablecomfortvignette" => {
+                if let Some(b) = parse_bool_ini(val) {
+                    cfg.enable_comfort_vignette = b;
+                }
+            }
+            "turretsticksensitivity" => {
+                if let Ok(n) = val.parse::<f64>() {
+                    cfg.turret_stick_sensitivity = n;
+                }
+            }
+            "onehandedweightdamping" => {
+                if let Ok(n) = val.parse::<f64>() {
+                    cfg.one_handed_weight_damping = n;
+                }
+            }
+            "weaponaimpitchoffsetdeg" => {
+                if let Ok(n) = val.parse::<f64>() {
+                    cfg.weapon_aim_pitch_offset_deg = n;
+                }
+            }
+            _ => {}
+        }
+    }
+    cfg.sanitized()
+}
+
+pub fn default_bf1vr_ini_content(config: &VrUserConfig) -> String {
+    let c = config.sanitized();
+    format!(
+        "# Battlefield 1 VR Mod Configuration (bf1vr.ini)\n\
+# Changes saved to this file are hot-reloaded automatically at runtime.\n\
+\n\
+[ComfortAndVisuals]\n\
+# Smooth peripheral black vignette during forced 3D cameras (cutscenes/death/melee takedowns)\n\
+enableComfortVignette = {}\n\
+# Vignette normalized inner/outer fade radii around optical center [0.05..1.00]\n\
+comfortVignetteInnerRadius = 0.380\n\
+comfortVignetteOuterRadius = 0.780\n\
+# Toggle 3D hit-depth dynamic reticle (false = pure hardcore iron sights)\n\
+enableDynamic3DReticle = {}\n\
+# Multiplier on SteamVR recommended per-eye square resolution [0.50..2.00]\n\
+resolutionScale = 1.000\n\
+# Cinema screen horizontal gaze deadzone (degrees) before lazy-follow recentering [10.0..60.0]\n\
+cinemaFollowYawThresholdDeg = 28.000\n\
+# Cinema screen vertical gaze deadzone (degrees) before lazy-follow recentering [8.0..45.0]\n\
+cinemaFollowPitchThresholdDeg = 20.000\n\
+\n\
+[LocomotionAndStance]\n\
+# Right-stick horizontal snap turn angle in degrees [15.0..90.0]\n\
+snapTurnDegrees = {:.3}\n\
+# Left-stick outer-ring radial threshold for auto-sprint when not aiming down sights [0.50..0.99]\n\
+autoSprintStickThreshold = 0.850\n\
+# Physical HMD height drop from calibrated standing eye height to trigger crouch (meters) [0.15..0.65]\n\
+physicalCrouchDropMeters = 0.350\n\
+\n\
+[ForegripAndHaptics]\n\
+# Left-hand proximity radius to snap onto weapon foregrip (meters) [0.08..0.60]\n\
+foregripSnapRadiusMeters = 0.350\n\
+# Legacy foregrip release radius (meters) [0.12..0.80] (two-handed grip now stays locked until Left Grip is released)\n\
+foregripReleaseRadiusMeters = 0.420\n\
+# Left-hand proximity radius to display subtle 3D foregrip snap hint ring (meters) [0.10..0.60]\n\
+foregripHintRadiusMeters = 0.380\n\
+# Simulated one-handed long-gun weight inertia multiplier (0 = off, 1 = default, 2.5 = heavy) [0.00..2.50]\n\
+oneHandedWeightDamping = {:.3}\n\
+# Left-Trigger pure VR virtual gunstock micro-tremor stabilization strength [0.00..1.00]\n\
+virtualGunstockStrength = 0.650\n\
+# Global OpenXR haptic feedback strength multiplier [0.00..2.00]\n\
+hapticsStrength = 1.000\n\
+\n\
+[WeaponErgonomics]\n\
+# Local controller Aim-pose angular offsets in degrees (Pitch [-60..60], Yaw/Roll [-45..45])\n\
+weaponAimPitchOffsetDeg = {:.3}\n\
+weaponAimYawOffsetDeg = 0.000\n\
+weaponAimRollOffsetDeg = 0.000\n\
+# Local weapon translation offsets in meters (Right/Up [-0.25..0.25], Forward [-0.35..0.35])\n\
+weaponPosOffsetRight = 0.000\n\
+weaponPosOffsetUp = 0.000\n\
+weaponPosOffsetForward = 0.000\n\
+\n\
+# ---- Mounted Weapons & Vehicle Turrets ----\n\
+[MountedWeaponsAndTurrets]\n\
+# Extra local +X pitch offset (degrees) added on top of -45 deg for controller-pointed mounted MGs [-60.0..45.0]\n\
+mountedWeaponPitchOffsetDeg = 0.000\n\
+# Right-stick sensitivity multiplier for damped tank/cannon turret seats [0.15..4.00]\n\
+turretStickSensitivity = {:.3}\n\
+# Pull distance from chest grab point (body-local meters) to quick-throw grenade [0.10..0.45]\n\
+chestGrenadePullDistanceMeters = 0.240\n\
+# Low-pass smoothing cutoff (Hz) when holding BOTH spade grips on a tripod MG [2.00..30.00]\n\
+tripodTwoHandSmoothHz = 8.500\n\
+\n\
+[FirstPersonBodyAndDebug]\n\
+# Hide headless 1P soldier torso/collar mesh to prevent near-plane HMD clipping\n\
+hide1pTorsoMesh = true\n\
+# Enable post-Ant analytical 2-bone 1P arm IK driven by VR controllers\n\
+enable1pArmIk = true\n\
+# Show compact 3D in-HMD input/profile/IK debug card above Left-Wrist HUD (Left Grip + X toggles)\n\
+showInHmdDebugPanel = false\n",
+        if c.enable_comfort_vignette { "true" } else { "false" },
+        if c.enable_dynamic_3d_reticle { "true" } else { "false" },
+        c.snap_turn_degrees,
+        c.one_handed_weight_damping,
+        c.weapon_aim_pitch_offset_deg,
+        c.turret_stick_sensitivity,
+    )
+}
+
+pub fn update_bf1vr_ini_preserving_all(existing: Option<&str>, config: &VrUserConfig) -> String {
+    let c = config.sanitized();
+    let Some(raw) = existing else {
+        return default_bf1vr_ini_content(&c);
+    };
+    if raw.trim().is_empty() {
+        return default_bf1vr_ini_content(&c);
+    }
+
+    let line_ending = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+
+    let entries: [(&str, &str, &str, String); 6] = [
+        (
+            "enablecomfortvignette",
+            "enableComfortVignette",
+            "ComfortAndVisuals",
+            if c.enable_comfort_vignette { "true" } else { "false" }.to_string(),
+        ),
+        (
+            "enabledynamic3dreticle",
+            "enableDynamic3DReticle",
+            "ComfortAndVisuals",
+            if c.enable_dynamic_3d_reticle { "true" } else { "false" }.to_string(),
+        ),
+        (
+            "snapturndegrees",
+            "snapTurnDegrees",
+            "LocomotionAndStance",
+            format!("{:.3}", c.snap_turn_degrees),
+        ),
+        (
+            "onehandedweightdamping",
+            "oneHandedWeightDamping",
+            "ForegripAndHaptics",
+            format!("{:.3}", c.one_handed_weight_damping),
+        ),
+        (
+            "weaponaimpitchoffsetdeg",
+            "weaponAimPitchOffsetDeg",
+            "WeaponErgonomics",
+            format!("{:.3}", c.weapon_aim_pitch_offset_deg),
+        ),
+        (
+            "turretsticksensitivity",
+            "turretStickSensitivity",
+            "MountedWeaponsAndTurrets",
+            format!("{:.3}", c.turret_stick_sensitivity),
+        ),
+    ];
+
+    let mut seen = [false; 6];
+    let mut lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
+
+    for line in &mut lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with(';')
+            || trimmed.starts_with('[')
+        {
+            continue;
+        }
+        let Some((k, _)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key_lower = k.trim().to_ascii_lowercase();
+        for (idx, (match_key, canon_key, _, new_val)) in entries.iter().enumerate() {
+            if key_lower == *match_key {
+                *line = format!("{canon_key} = {new_val}");
+                seen[idx] = true;
+                break;
+            }
+        }
+    }
+
+    // Insert any missing keys under their canonical section (or append the section if absent)
+    for (idx, (_, canon_key, section, new_val)) in entries.iter().enumerate() {
+        if seen[idx] {
+            continue;
+        }
+        let target_header = format!("[{}]", section.to_ascii_lowercase());
+        let mut insert_pos: Option<usize> = None;
+        for (i, line) in lines.iter().enumerate() {
+            if line.trim().to_ascii_lowercase() == target_header {
+                let mut end = i + 1;
+                while end < lines.len() && !lines[end].trim().starts_with('[') {
+                    end += 1;
+                }
+                while end > i + 1 && lines[end - 1].trim().is_empty() {
+                    end -= 1;
+                }
+                insert_pos = Some(end);
+                break;
+            }
+        }
+        let kv_line = format!("{canon_key} = {new_val}");
+        if let Some(pos) = insert_pos {
+            lines.insert(pos, kv_line);
+        } else {
+            if !lines.is_empty() && !lines.last().unwrap().trim().is_empty() {
+                lines.push(String::new());
+            }
+            lines.push(format!("[{section}]"));
+            lines.push(kv_line);
+        }
+    }
+
+    let mut out = lines.join(line_ending);
+    out.push_str(line_ending);
+    out
+}
+
+pub fn load_vr_config_from_path(ini_path: &Path) -> VrUserConfig {
+    match fs::read_to_string(ini_path) {
+        Ok(content) => parse_bf1vr_ini(&content),
+        Err(_) => VrUserConfig::default(),
+    }
+}
+
+pub fn save_vr_config_to_path(ini_path: &Path, config: &VrUserConfig) -> Result<VrUserConfig, String> {
+    let clean = config.sanitized();
+    let existing = fs::read_to_string(ini_path).ok();
+    let updated = update_bf1vr_ini_preserving_all(existing.as_deref(), &clean);
+    if let Some(parent) = ini_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("无法创建配置文件目录: {e}"))?;
+    }
+    fs::write(ini_path, updated).map_err(|e| format!("写入 bf1vr.ini 失败: {e}"))?;
+    Ok(clean)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vr_user_config_json_keys_match_contract() {
+        let cfg = VrUserConfig::default();
+        let val = serde_json::to_value(&cfg).unwrap();
+        let obj = val.as_object().unwrap();
+        assert_eq!(obj.get("snapTurnDegrees").and_then(|v| v.as_f64()), Some(45.0));
+        assert_eq!(
+            obj.get("enableDynamic3DReticle").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            obj.get("enableComfortVignette").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            obj.get("turretStickSensitivity").and_then(|v| v.as_f64()),
+            Some(1.0)
+        );
+        assert_eq!(
+            obj.get("oneHandedWeightDamping").and_then(|v| v.as_f64()),
+            Some(1.0)
+        );
+        assert_eq!(
+            obj.get("weaponAimPitchOffsetDeg").and_then(|v| v.as_f64()),
+            Some(0.0)
+        );
+        assert!(obj.get("enableDynamic3dReticle").is_none());
+    }
+
+    #[test]
+    fn bf1vr_ini_roundtrip_preserves_comments_and_other_23_keys() {
+        let initial = default_bf1vr_ini_content(&VrUserConfig::default());
+        let custom = VrUserConfig {
+            snap_turn_degrees: 60.0,
+            enable_dynamic_3d_reticle: false,
+            enable_comfort_vignette: false,
+            turret_stick_sensitivity: 1.75,
+            one_handed_weight_damping: 0.45,
+            weapon_aim_pitch_offset_deg: -6.5,
+        };
+
+        let updated = update_bf1vr_ini_preserving_all(Some(&initial), &custom);
+
+        // Comments and untouched keys must remain intact verbatim
+        assert!(updated.contains("# Battlefield 1 VR Mod Configuration (bf1vr.ini)"));
+        assert!(updated.contains("comfortVignetteInnerRadius = 0.380"));
+        assert!(updated.contains("autoSprintStickThreshold = 0.850"));
+        assert!(updated.contains("foregripSnapRadiusMeters = 0.350"));
+        assert!(updated.contains("virtualGunstockStrength = 0.650"));
+        assert!(updated.contains("chestGrenadePullDistanceMeters = 0.240"));
+        assert!(updated.contains("tripodTwoHandSmoothHz = 8.500"));
+        assert!(updated.contains("hide1pTorsoMesh = true"));
+        assert!(updated.contains("enable1pArmIk = true"));
+        assert!(updated.contains("showInHmdDebugPanel = false"));
+
+        // Updated 6 keys must round-trip cleanly
+        let parsed = parse_bf1vr_ini(&updated);
+        assert_eq!(parsed, custom);
+    }
+
+    #[test]
+    fn bf1vr_ini_inserts_missing_keys_into_existing_partial_file() {
+        let partial = "# user custom file\n[ComfortAndVisuals]\nresolutionScale = 1.000\n";
+        let cfg = VrUserConfig {
+            snap_turn_degrees: 30.0,
+            enable_dynamic_3d_reticle: true,
+            enable_comfort_vignette: false,
+            turret_stick_sensitivity: 1.25,
+            one_handed_weight_damping: 1.5,
+            weapon_aim_pitch_offset_deg: 3.5,
+        };
+        let out = update_bf1vr_ini_preserving_all(Some(partial), &cfg);
+        assert!(out.contains("# user custom file"));
+        assert!(out.contains("resolutionScale = 1.000"));
+        assert_eq!(parse_bf1vr_ini(&out), cfg);
+    }
+}
