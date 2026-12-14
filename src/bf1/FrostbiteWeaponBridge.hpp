@@ -450,6 +450,17 @@ public:
         }
     }
 
+    // Wave 8 纯函数：区分多人部署大地图/未重生俯视 StaticCamera (NoneOrMenu -> CinemaFlat 激光指针可点选)
+    // 与已坐入固定武器/炮塔/载具驾驶位的 StaticCamera (VehicleOrTurret3D -> 真双目 3D)！
+    static constexpr ActiveCameraKind ClassifyStaticCameraWithSpawnContext(
+        bool hasLiveVehicleOrEntryMount,
+        bool hasLiveSoldierCallback) noexcept
+    {
+        return (hasLiveVehicleOrEntryMount || hasLiveSoldierCallback)
+            ? ActiveCameraKind::VehicleOrTurret3D
+            : ActiveCameraKind::NoneOrMenu;
+    }
+
     // 菜单安全 UISettings::DrawEnable 策略（纯函数，供运行时与单元测试共用）：
     // 仅当 VR 激活 + (步兵第一人称存活 或 非光学开镜态的固定武器/炮手位) + 未按 X 键查看 HUD + Win32 鼠标光标隐藏时，才隐藏原版全屏 2D HUD；
     // 主菜单、ESC 暂停菜单（光标可见）、大地图、过场/阵亡引言、以及光学瞄具/潜望镜开镜期间一律保持/恢复 UISettings::DrawEnable = 1！

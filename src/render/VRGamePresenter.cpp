@@ -1,4 +1,5 @@
 #include "VRGamePresenter.hpp"
+#include <d3d11_4.h>
 #include "../bf1/FrostbiteRenderView.hpp"
 #include "../bf1/FrostbiteTypeProbe.hpp"
 #include "../module/Logger.hpp"
@@ -11,6 +12,7 @@
 #include <iomanip>
 #include <sstream>
 
+#pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "imm32.lib")
 
 using namespace DirectX;
@@ -386,6 +388,9 @@ VRGamePresenter::~VRGamePresenter() {
 }
 
 bool VRGamePresenter::IsOpenXRRunning() const {
+    if (m_asyncXrPipelineActive) {
+        return m_xrActive && m_xrSessionRunningAtomic.load(std::memory_order_acquire);
+    }
     return m_xrActive && m_xrContext && m_xrContext->IsSessionRunning();
 }
 
@@ -420,16 +425,22 @@ void VRGamePresenter::UninstallVrWindowSubclass() {
 }
 
 void VRGamePresenter::UpdateDesiredVrResolutionFromOpenXR() {
-    if (!m_xrActive || !m_xrContext || m_xrContext->GetEyeCount() == 0) {
+    if (!m_xrActive) {
         return;
     }
-    const auto& eye0 = m_xrContext->GetEyeResources(0);
-    if (eye0.width == 0 || eye0.height == 0) return;
+    uint32_t recW = m_xrEyeRecommendedW.load(std::memory_order_acquire);
+    uint32_t recH = m_xrEyeRecommendedH.load(std::memory_order_acquire);
+    if ((recW == 0 || recH == 0) && m_xrContext && m_xrContext->GetEyeCount() > 0) {
+        const auto& eye0 = m_xrContext->GetEyeResources(0);
+        recW = eye0.width;
+        recH = eye0.height;
+    }
+    if (recW == 0 || recH == 0) return;
 
     // Wave 6: Strict 1:1 SteamVR authority — recommendedImageRectWidth x Height IS the exact render target,
     // and Frostbite GameRenderSettings::ResolutionScale (+0x14) is locked to 1.000f (zero double-scaling!).
-    const UINT targetW = ComputeTargetEyeDimension(eye0.width, 1.0f);
-    const UINT targetH = ComputeTargetEyeDimension(eye0.height, 1.0f);
+    const UINT targetW = ComputeTargetEyeDimension(recW, 1.0f);
+    const UINT targetH = ComputeTargetEyeDimension(recH, 1.0f);
 
     if (m_desiredVrWidth != targetW || m_desiredVrHeight != targetH) {
         m_desiredVrWidth = targetW;
@@ -437,7 +448,7 @@ void VRGamePresenter::UpdateDesiredVrResolutionFromOpenXR() {
         m_resizeTriggerAttempts = 0;
         bf1vr::Log("[VR Resolution] Target SteamVR 1:1 per-eye resolution updated: " +
                    std::to_string(targetW) + "x" + std::to_string(targetH) +
-                   " (OpenXR recommended=" + std::to_string(eye0.width) + "x" + std::to_string(eye0.height) +
+                   " (OpenXR recommended=" + std::to_string(recW) + "x" + std::to_string(recH) +
                    ", engineResolutionScale=1.000)");
     }
 
@@ -562,7 +573,11 @@ void VRGamePresenter::RestoreDesktopWindowRect(const char* reason) {
     }
 }
 
-bool VRGamePresenter::GetClientScreenRectAndCenter(RECT& outScreenRect, POINT& outCenter) const {
+bool VRGamePresenter::GetRawAndVisibleClientScreenRect(
+    RECT& outRawRc,
+    RECT& outVisibleRc,
+    POINT& outCenter) const
+{
     if (!m_hWnd || !IsWindow(m_hWnd) || IsIconic(m_hWnd)) {
         return false;
     }
@@ -579,18 +594,47 @@ bool VRGamePresenter::GetClientScreenRectAndCenter(RECT& outScreenRect, POINT& o
         return false;
     }
     const RECT rawScreenRc{ tl.x, tl.y, br.x, br.y };
+    outRawRc = rawScreenRc;
     HMONITOR hMon = MonitorFromWindow(m_hWnd, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
     if (hMon && GetMonitorInfoW(hMon, &mi)) {
-        return ComputeVisibleClipRectAndCenter(rawScreenRc, mi.rcWork, outScreenRect, outCenter);
+        return ComputeVisibleClipRectAndCenter(rawScreenRc, mi.rcWork, outVisibleRc, outCenter);
     }
     if ((br.x - tl.x) < 32 || (br.y - tl.y) < 32) {
         return false;
     }
-    outScreenRect = rawScreenRc;
+    outVisibleRc = rawScreenRc;
     outCenter = POINT{ (tl.x + br.x) / 2, (tl.y + br.y) / 2 };
     return true;
+}
+
+bool VRGamePresenter::GetClientScreenRectAndCenter(RECT& outScreenRect, POINT& outCenter) const {
+    RECT rawRc{};
+    return GetRawAndVisibleClientScreenRect(rawRc, outScreenRect, outCenter);
+}
+
+void VRGamePresenter::ResetCinemaInteractionState(bool releaseMouseLeftUp) {
+    if (releaseMouseLeftUp && m_prevTriggerDown) {
+        mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+    }
+    m_prevTriggerDown = false;
+    m_laserHit = false;
+    m_wasInCinemaMode = false;
+    m_cinemaTriggerWaitRelease = false;
+    m_cinemaWheelAccum = 0.0f;
+    m_prevCinemaWheelActive = false;
+    m_prevCinemaLeftGrip = false;
+    m_prevCinemaRightGrip = false;
+    m_prevCinemaLeftX = false;
+    m_cinemaLeftXHoldSec = 0.0f;
+    m_cinemaLeftXSuppressed = false;
+    m_prevAButton = false;
+    m_prevBButton = false;
+    m_prevStickUp = false;
+    m_prevStickDown = false;
+    m_prevStickLeft = false;
+    m_prevStickRight = false;
 }
 
 void VRGamePresenter::ReleaseVrCursorClip() {
@@ -655,7 +699,9 @@ void VRGamePresenter::EnsureGameWindowFocusedAndCursorLocked() {
         DisableWin32ImeOnGameWindow();
     }
 
-    const bool xrFocused = (m_xrContext && m_xrContext->IsSessionFocused());
+    const bool xrFocused = m_asyncXrPipelineActive
+        ? m_xrSessionFocusedAtomic.load(std::memory_order_acquire)
+        : (m_xrContext && m_xrContext->IsSessionFocused());
     if (m_viewMode != VRViewMode::DirectHMD || !xrFocused || !m_hWnd || !IsWindow(m_hWnd) || IsIconic(m_hWnd)) {
         ReleaseVrCursorClip();
         return;
@@ -694,7 +740,9 @@ void VRGamePresenter::EnsureGameWindowFocusedAndCursorLocked() {
 }
 
 void VRGamePresenter::UpdateCinemaQuadAspect() {
-    if (!m_device || !m_screenVB || m_screenWidth == 0 || m_screenHeight == 0) return;
+    ID3D11Device* vrDev = GetVrDevice();
+    ID3D11DeviceContext* vrCtx = GetVrContext();
+    if (!vrDev || !m_screenVB || m_screenWidth == 0 || m_screenHeight == 0) return;
 
     const float aspect = std::clamp(
         static_cast<float>(m_screenWidth) / static_cast<float>(m_screenHeight),
@@ -712,11 +760,11 @@ void VRGamePresenter::UpdateCinemaQuadAspect() {
         { XMFLOAT3(-m_cinemaHalfW, centerY - m_cinemaHalfH, distZ), XMFLOAT2(0.0f, 1.0f) }
     };
 
-    if (m_context) {
+    if (vrCtx) {
         D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (SUCCEEDED(m_context->Map(m_screenVB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        if (SUCCEEDED(vrCtx->Map(m_screenVB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
             std::memcpy(mapped.pData, vertices, sizeof(vertices));
-            m_context->Unmap(m_screenVB.Get(), 0);
+            vrCtx->Unmap(m_screenVB.Get(), 0);
         }
     }
 }
@@ -732,7 +780,7 @@ XMMATRIX VRGamePresenter::GetCinemaScreenToStageMatrix() const noexcept {
                m_cinemaAnchorEyeStagePos.z);
 }
 
-void VRGamePresenter::UpdateCinemaLazyFollowPose(const std::vector<XrView>& views, float dtSeconds) {
+void VRGamePresenter::UpdateCinemaLazyFollowPose(const std::vector<XrView>& views, float dtSeconds, const VRConfig& cfg) {
     if (views.empty()) return;
 
     const float dt = std::clamp(dtSeconds, 0.001f, 0.1f);
@@ -766,8 +814,8 @@ void VRGamePresenter::UpdateCinemaLazyFollowPose(const std::vector<XrView>& view
 
     const float yawErr   = WrapSignedPi(targetYawRad - m_cinemaYawRad);
     const float pitchErr = targetPitchRad - m_cinemaPitchRad;
-    const float yawThreshRad   = XMConvertToRadians(m_activeConfig.cinemaFollowYawThresholdDeg);
-    const float pitchThreshRad = XMConvertToRadians(m_activeConfig.cinemaFollowPitchThresholdDeg);
+    const float yawThreshRad   = XMConvertToRadians(cfg.cinemaFollowYawThresholdDeg);
+    const float pitchThreshRad = XMConvertToRadians(cfg.cinemaFollowPitchThresholdDeg);
 
     if (std::fabs(yawErr) > yawThreshRad || std::fabs(pitchErr) > pitchThreshRad) {
         m_cinemaFollowLatched = true;
@@ -785,8 +833,242 @@ void VRGamePresenter::UpdateCinemaLazyFollowPose(const std::vector<XrView>& view
     }
 }
 
+bool VRGamePresenter::InitializeSecondaryXrDevice() {
+    ShutdownSecondaryXrDevice();
+    if (!m_device || !m_context) return false;
+
+    if (FAILED(m_device.As(&m_gameDevice5)) || !m_gameDevice5 ||
+        FAILED(m_context.As(&m_gameContext4)) || !m_gameContext4)
+    {
+        bf1vr::Log("[VR AsyncXR] ID3D11Device5 / ID3D11DeviceContext4 unavailable on Frostbite device -> using synchronous fallback.");
+        ShutdownSecondaryXrDevice();
+        return false;
+    }
+
+    ComPtr<IDXGIDevice> dxgiDev;
+    ComPtr<IDXGIAdapter> adapter;
+    if (FAILED(m_device.As(&dxgiDev)) || !dxgiDev ||
+        FAILED(dxgiDev->GetAdapter(&adapter)) || !adapter)
+    {
+        bf1vr::Log("[VR AsyncXR] Failed to query IDXGIAdapter from Frostbite D3D11 device -> using synchronous fallback.");
+        ShutdownSecondaryXrDevice();
+        return false;
+    }
+
+    D3D_FEATURE_LEVEL reqFl = m_device->GetFeatureLevel();
+    D3D_FEATURE_LEVEL createdFl = D3D_FEATURE_LEVEL_11_0;
+    HRESULT hr = D3D11CreateDevice(
+        adapter.Get(),
+        D3D_DRIVER_TYPE_UNKNOWN,
+        nullptr,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        &reqFl,
+        1,
+        D3D11_SDK_VERSION,
+        &m_xrDevice,
+        &createdFl,
+        &m_xrImmediateContext);
+    if (FAILED(hr) || !m_xrDevice || !m_xrImmediateContext) {
+        bf1vr::Log("[VR AsyncXR] Secondary D3D11CreateDevice failed -> using synchronous fallback.");
+        ShutdownSecondaryXrDevice();
+        return false;
+    }
+
+    if (FAILED(m_xrDevice.As(&m_xrDevice5)) || !m_xrDevice5 ||
+        FAILED(m_xrImmediateContext.As(&m_xrContext4)) || !m_xrContext4)
+    {
+        bf1vr::Log("[VR AsyncXR] Secondary ID3D11Device5 / ID3D11DeviceContext4 query failed -> using synchronous fallback.");
+        ShutdownSecondaryXrDevice();
+        return false;
+    }
+
+    if (FAILED(m_gameDevice5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&m_gameFence))) || !m_gameFence) {
+        bf1vr::Log("[VR AsyncXR] CreateFence(D3D11_FENCE_FLAG_SHARED) failed -> using synchronous fallback.");
+        ShutdownSecondaryXrDevice();
+        return false;
+    }
+
+    HANDLE fenceHandle = nullptr;
+    if (FAILED(m_gameFence->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &fenceHandle)) || !fenceHandle) {
+        bf1vr::Log("[VR AsyncXR] CreateSharedHandle on ID3D11Fence failed -> using synchronous fallback.");
+        ShutdownSecondaryXrDevice();
+        return false;
+    }
+
+    const HRESULT openFenceHr = m_xrDevice5->OpenSharedFence(fenceHandle, IID_PPV_ARGS(&m_xrFence));
+    CloseHandle(fenceHandle);
+    if (FAILED(openFenceHr) || !m_xrFence) {
+        bf1vr::Log("[VR AsyncXR] OpenSharedFence on secondary device failed -> using synchronous fallback.");
+        ShutdownSecondaryXrDevice();
+        return false;
+    }
+
+    // Wave 9.2: Cap secondary XR D3D11 device frame latency to 1 so WDDM never starves PICO Connect / AMF encoder
+    {
+        ComPtr<IDXGIDevice1> xrDxgiDev1;
+        if (SUCCEEDED(m_xrDevice.As(&xrDxgiDev1)) && xrDxgiDev1) {
+            xrDxgiDev1->SetMaximumFrameLatency(1);
+        }
+    }
+
+    m_gpuPaceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    m_sharedFenceValue = 0;
+    m_lastPacedFenceTarget = 0;
+    m_asyncXrPipelineActive = true;
+    bf1vr::Log("[VR AsyncXR] Initialized secondary D3D11.4 device + shared GPU fence (maxFrameLatency=1, 1-frame GPU pace) for cross-core TID_XrSubmit pipeline.");
+    return true;
+}
+
+void VRGamePresenter::ShutdownSecondaryXrDevice() {
+    for (auto& slot : m_asyncSlots) {
+        slot = AsyncSharedEyeSlot{};
+    }
+    if (m_gpuPaceEvent) {
+        CloseHandle(m_gpuPaceEvent);
+        m_gpuPaceEvent = nullptr;
+    }
+    m_xrFence.Reset();
+    m_xrContext4.Reset();
+    m_xrDevice5.Reset();
+    m_xrImmediateContext.Reset();
+    m_xrDevice.Reset();
+    m_gameFence.Reset();
+    m_gameContext4.Reset();
+    m_gameDevice5.Reset();
+    m_sharedFenceValue = 0;
+    m_lastPacedFenceTarget = 0;
+    m_asyncWriteSlot = 0;
+    m_capturedLeftSlot = 0;
+    m_asyncSlotInUse = { false, false };
+    m_asyncXrPipelineActive = false;
+}
+
+void VRGamePresenter::PaceGpuInFlightDepth() {
+    if (!m_asyncXrPipelineActive || !m_gameFence || !m_gpuPaceEvent) {
+        return;
+    }
+    if (m_sharedFenceValue < 2) {
+        return;
+    }
+    const uint64_t targetCompleted = m_sharedFenceValue - 1;
+    if (targetCompleted <= m_lastPacedFenceTarget) {
+        return;
+    }
+    m_lastPacedFenceTarget = targetCompleted;
+
+    double waitMs = 0.0;
+    if (m_gameFence->GetCompletedValue() < targetCompleted) {
+        LARGE_INTEGER t0{}, t1{};
+        QueryPerformanceCounter(&t0);
+        if (SUCCEEDED(m_gameFence->SetEventOnCompletion(targetCompleted, m_gpuPaceEvent))) {
+            WaitForSingleObject(m_gpuPaceEvent, 50);
+        }
+        QueryPerformanceCounter(&t1);
+        if (m_qpcFreq.QuadPart > 0 && t1.QuadPart > t0.QuadPart) {
+            waitMs = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
+                     static_cast<double>(m_qpcFreq.QuadPart);
+        }
+    }
+
+    std::lock_guard<std::mutex> perfLock(m_perfMutex);
+    m_perfGpuPaceWaitSumMs += waitMs;
+    ++m_perfGpuPaceWaitTicks;
+}
+
+bool VRGamePresenter::CreateSharedTexturePair(
+    const D3D11_TEXTURE2D_DESC& baseDesc,
+    DXGI_FORMAT unormFormat,
+    DXGI_FORMAT srgbFormat,
+    ComPtr<ID3D11Texture2D>& outGameTex,
+    ComPtr<ID3D11Texture2D>& outXrTex,
+    ComPtr<ID3D11ShaderResourceView>& outXrSrvUnorm,
+    ComPtr<ID3D11ShaderResourceView>& outXrSrvSrgb)
+{
+    outGameTex.Reset();
+    outXrTex.Reset();
+    outXrSrvUnorm.Reset();
+    outXrSrvSrgb.Reset();
+
+    if (!m_device || !m_xrDevice) return false;
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvUnormDesc{};
+    srvUnormDesc.Format = unormFormat;
+    srvUnormDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srvUnormDesc.Texture2D.MipLevels = 1;
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvSrgbDesc{};
+    srvSrgbDesc.Format = srgbFormat;
+    srvSrgbDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srvSrgbDesc.Texture2D.MipLevels = 1;
+
+    // Path 1: Modern D3D11.1+ NT shared handle (recommended for D3D11.4 + ID3D11Fence)
+    {
+        D3D11_TEXTURE2D_DESC td = baseDesc;
+        td.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
+        ComPtr<ID3D11Texture2D> gameTex;
+        if (SUCCEEDED(m_device->CreateTexture2D(&td, nullptr, &gameTex)) && gameTex) {
+            ComPtr<IDXGIResource1> res1;
+            HANDLE sharedHandle = nullptr;
+            if (SUCCEEDED(gameTex.As(&res1)) && res1 &&
+                SUCCEEDED(res1->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ, nullptr, &sharedHandle)) &&
+                sharedHandle)
+            {
+                ComPtr<ID3D11Texture2D> xrTex;
+                HRESULT openHr = m_xrDevice5
+                    ? m_xrDevice5->OpenSharedResource1(sharedHandle, IID_PPV_ARGS(&xrTex))
+                    : E_NOINTERFACE;
+                CloseHandle(sharedHandle);
+                if (SUCCEEDED(openHr) && xrTex) {
+                    ComPtr<ID3D11ShaderResourceView> srvU, srvS;
+                    if (SUCCEEDED(m_xrDevice->CreateShaderResourceView(xrTex.Get(), &srvUnormDesc, &srvU)) &&
+                        SUCCEEDED(m_xrDevice->CreateShaderResourceView(xrTex.Get(), &srvSrgbDesc, &srvS)))
+                    {
+                        outGameTex = gameTex;
+                        outXrTex = xrTex;
+                        outXrSrvUnorm = srvU;
+                        outXrSrvSrgb = srvS;
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Path 2: Legacy D3D11_RESOURCE_MISC_SHARED (KMT handle) fallback
+    {
+        D3D11_TEXTURE2D_DESC td = baseDesc;
+        td.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+        ComPtr<ID3D11Texture2D> gameTex;
+        if (SUCCEEDED(m_device->CreateTexture2D(&td, nullptr, &gameTex)) && gameTex) {
+            ComPtr<IDXGIResource> res;
+            HANDLE sharedHandle = nullptr;
+            if (SUCCEEDED(gameTex.As(&res)) && res &&
+                SUCCEEDED(res->GetSharedHandle(&sharedHandle)) && sharedHandle)
+            {
+                ComPtr<ID3D11Texture2D> xrTex;
+                if (SUCCEEDED(m_xrDevice->OpenSharedResource(sharedHandle, IID_PPV_ARGS(&xrTex))) && xrTex) {
+                    ComPtr<ID3D11ShaderResourceView> srvU, srvS;
+                    if (SUCCEEDED(m_xrDevice->CreateShaderResourceView(xrTex.Get(), &srvUnormDesc, &srvU)) &&
+                        SUCCEEDED(m_xrDevice->CreateShaderResourceView(xrTex.Get(), &srvSrgbDesc, &srvS)))
+                    {
+                        outGameTex = gameTex;
+                        outXrTex = xrTex;
+                        outXrSrvUnorm = srvU;
+                        outXrSrvSrgb = srvS;
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    return false;
+}
+
 bool VRGamePresenter::CreateScreenResources(UINT width, UINT height, DXGI_FORMAT backBufferFormat) {
     if (!m_device || width == 0 || height == 0) return false;
+
+    DrainAsyncXrWorker();
 
     m_screenWidth = width;
     m_screenHeight = height;
@@ -825,6 +1107,43 @@ bool VRGamePresenter::CreateScreenResources(UINT width, UINT height, DXGI_FORMAT
     td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    if (m_asyncXrPipelineActive) {
+        // Wave 9.2: Free any unused single-device sync textures (saves ~215 MB VRAM at 4232x4232)
+        // and allocate only 2 shared textures per slot (left + right; left doubles as CinemaFlat/Mono6DoF buffer, saving another ~143 MB VRAM).
+        m_copySRV_sRGB.Reset();
+        m_copySRV.Reset();
+        m_copyTexture.Reset();
+        m_leftSRV_sRGB.Reset();
+        m_leftSRV.Reset();
+        m_leftTexture.Reset();
+        m_rightSRV_sRGB.Reset();
+        m_rightSRV.Reset();
+        m_rightTexture.Reset();
+
+        for (uint32_t s = 0; s < kAsyncSlots; ++s) {
+            auto& slot = m_asyncSlots[s];
+            if (!CreateSharedTexturePair(td, unormFormat, srgbFormat, slot.gameLeftTex,  slot.xrLeftTex,  slot.xrLeftSRV,  slot.xrLeftSRV_sRGB) ||
+                !CreateSharedTexturePair(td, unormFormat, srgbFormat, slot.gameRightTex, slot.xrRightTex, slot.xrRightSRV, slot.xrRightSRV_sRGB))
+            {
+                bf1vr::Log("[VR AsyncXR ERROR] Failed to create shared double-buffered eye textures for slot " + std::to_string(s) + ".");
+                for (auto& sl : m_asyncSlots) sl = AsyncSharedEyeSlot{};
+                return false;
+            }
+        }
+        m_asyncWriteSlot = 0;
+        m_capturedLeftSlot = 0;
+        m_asyncSlotInUse = { false, false };
+
+        UpdateCinemaQuadAspect();
+
+        m_hasLeftEyeCapture = false;
+        m_hasStereoEyeFrames = false;
+        bf1vr::Log("[VR AsyncXR] Created deduplicated 2-slot shared per-eye textures (2/slot, zero unused sync VRAM): " +
+                   std::to_string(width) + "x" + std::to_string(height) +
+                   " (backBufferFmt=" + std::to_string(static_cast<int>(m_backBufferFormat)) + ")");
+        return true;
+    }
 
     D3D11_SHADER_RESOURCE_VIEW_DESC srvUnormDesc{};
     srvUnormDesc.Format = unormFormat;
@@ -893,6 +1212,48 @@ bool VRGamePresenter::InitializeD3D11Resources(IDXGISwapChain* swapChain) {
 
     m_device->GetImmediateContext(&m_context);
 
+    // Wave 9.2: Cap Frostbite's DXGI device maximum frame latency to 1 (restored cleanly in Shutdown())
+    // so the WDDM 3D/Compute queue never piles >1 4232x4232x2 frame ahead of PICO Connect's AMF encoder.
+    {
+        ComPtr<IDXGIDevice1> gameDxgiDev1;
+        if (SUCCEEDED(m_device.As(&gameDxgiDev1)) && gameDxgiDev1) {
+            UINT origLatency = 0;
+            if (SUCCEEDED(gameDxgiDev1->GetMaximumFrameLatency(&origLatency))) {
+                m_savedGameMaxFrameLatency = origLatency;
+                m_hasSavedGameMaxFrameLatency = true;
+            }
+            if (SUCCEEDED(gameDxgiDev1->SetMaximumFrameLatency(1))) {
+                bf1vr::Log("[VR Presenter] Set Frostbite IDXGIDevice1::SetMaximumFrameLatency(1) (saved orig=" +
+                           std::to_string(m_savedGameMaxFrameLatency) + ").");
+            }
+        }
+    }
+
+    DXGI_SWAP_CHAIN_DESC scd{};
+    swapChain->GetDesc(&scd);
+    m_hWnd = scd.OutputWindow;
+    DisableWin32ImeOnGameWindow();
+    EnsureVrWindowSubclassInstalled();
+    input::VirtualXInputHook::Instance().Initialize();
+
+    // Wave 9: Attempt dedicated secondary D3D11.4 device + shared GPU fence + 2-slot shared textures
+    // before compiling VR shaders/HUD so all VR submission resources live cleanly on m_xrDevice.
+    bool screenResOk = false;
+    if (m_activeConfig.enableAsyncXrSubmit && InitializeSecondaryXrDevice()) {
+        screenResOk = CreateScreenResources(scd.BufferDesc.Width, scd.BufferDesc.Height, scd.BufferDesc.Format);
+        if (!screenResOk) {
+            bf1vr::Log("[VR AsyncXR WARN] Shared texture allocation failed -> cleanly falling back to single-device synchronous OpenXR submit.");
+            ShutdownSecondaryXrDevice();
+        }
+    }
+    if (!screenResOk) {
+        if (!CreateScreenResources(scd.BufferDesc.Width, scd.BufferDesc.Height, scd.BufferDesc.Format)) {
+            return false;
+        }
+    }
+
+    ID3D11Device* vrDevice = GetVrDevice();
+
     UINT compileFlags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_PACK_MATRIX_ROW_MAJOR;
     ComPtr<ID3DBlob> vsBlob, psBlob, errBlob;
     hr = D3DCompile(g_screenShaderHLSL, std::strlen(g_screenShaderHLSL), nullptr, nullptr, nullptr,
@@ -909,14 +1270,14 @@ bool VRGamePresenter::InitializeD3D11Resources(IDXGISwapChain* swapChain) {
         return false;
     }
 
-    m_device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &m_vs);
-    m_device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &m_ps);
+    vrDevice->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &m_vs);
+    vrDevice->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &m_ps);
 
     D3D11_INPUT_ELEMENT_DESC layoutDesc[] = {
         { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(ScreenVertex, pos), D3D11_INPUT_PER_VERTEX_DATA, 0 },
         { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,    0, offsetof(ScreenVertex, uv),  D3D11_INPUT_PER_VERTEX_DATA, 0 }
     };
-    m_device->CreateInputLayout(layoutDesc, 2, vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), &m_layout);
+    vrDevice->CreateInputLayout(layoutDesc, 2, vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), &m_layout);
 
     ComPtr<ID3DBlob> colorVsBlob, colorPsBlob;
     hr = D3DCompile(g_colorShaderHLSL, std::strlen(g_colorShaderHLSL), nullptr, nullptr, nullptr,
@@ -932,28 +1293,28 @@ bool VRGamePresenter::InitializeD3D11Resources(IDXGISwapChain* swapChain) {
         return false;
     }
 
-    m_device->CreateVertexShader(colorVsBlob->GetBufferPointer(), colorVsBlob->GetBufferSize(), nullptr, &m_colorVS);
-    m_device->CreatePixelShader(colorPsBlob->GetBufferPointer(), colorPsBlob->GetBufferSize(), nullptr, &m_colorPS);
+    vrDevice->CreateVertexShader(colorVsBlob->GetBufferPointer(), colorVsBlob->GetBufferSize(), nullptr, &m_colorVS);
+    vrDevice->CreatePixelShader(colorPsBlob->GetBufferPointer(), colorPsBlob->GetBufferSize(), nullptr, &m_colorPS);
 
     D3D11_INPUT_ELEMENT_DESC colorLayoutDesc[] = {
         { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0, offsetof(ColorVertex, pos), D3D11_INPUT_PER_VERTEX_DATA, 0 },
         { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(ColorVertex, col), D3D11_INPUT_PER_VERTEX_DATA, 0 }
     };
-    m_device->CreateInputLayout(colorLayoutDesc, 2, colorVsBlob->GetBufferPointer(), colorVsBlob->GetBufferSize(), &m_colorLayout);
+    vrDevice->CreateInputLayout(colorLayoutDesc, 2, colorVsBlob->GetBufferPointer(), colorVsBlob->GetBufferSize(), &m_colorLayout);
 
     D3D11_BUFFER_DESC dynVbDesc{};
     dynVbDesc.ByteWidth = sizeof(ColorVertex) * m_dynamicLinesCapacity;
     dynVbDesc.Usage = D3D11_USAGE_DYNAMIC;
     dynVbDesc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
     dynVbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    m_device->CreateBuffer(&dynVbDesc, nullptr, &m_dynamicLinesVB);
+    vrDevice->CreateBuffer(&dynVbDesc, nullptr, &m_dynamicLinesVB);
 
     D3D11_BUFFER_DESC cbd{};
     cbd.ByteWidth = sizeof(ScreenConstantBufferData);
     cbd.Usage = D3D11_USAGE_DYNAMIC;
     cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    m_device->CreateBuffer(&cbd, nullptr, &m_constantBuffer);
+    vrDevice->CreateBuffer(&cbd, nullptr, &m_constantBuffer);
 
     D3D11_SAMPLER_DESC sampDesc{};
     sampDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
@@ -961,19 +1322,19 @@ bool VRGamePresenter::InitializeD3D11Resources(IDXGISwapChain* swapChain) {
     sampDesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
     sampDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     sampDesc.ComparisonFunc = D3D11_COMPARISON_ALWAYS;
-    m_device->CreateSamplerState(&sampDesc, &m_samplerState);
+    vrDevice->CreateSamplerState(&sampDesc, &m_samplerState);
 
     D3D11_RASTERIZER_DESC rd{};
     rd.FillMode = D3D11_FILL_SOLID;
     rd.CullMode = D3D11_CULL_NONE;
     rd.DepthClipEnable = FALSE;
-    m_device->CreateRasterizerState(&rd, &m_rasterizerState);
+    vrDevice->CreateRasterizerState(&rd, &m_rasterizerState);
 
     D3D11_DEPTH_STENCIL_DESC dsd{};
     dsd.DepthEnable = FALSE;
     dsd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
     dsd.DepthFunc = D3D11_COMPARISON_ALWAYS;
-    m_device->CreateDepthStencilState(&dsd, &m_depthStencilState);
+    vrDevice->CreateDepthStencilState(&dsd, &m_depthStencilState);
 
     const float halfW = m_cinemaHalfW;
     const float halfH = m_cinemaHalfH;
@@ -993,7 +1354,7 @@ bool VRGamePresenter::InitializeD3D11Resources(IDXGISwapChain* swapChain) {
     vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
     vbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     D3D11_SUBRESOURCE_DATA vd{ vertices };
-    m_device->CreateBuffer(&vbd, &vd, &m_screenVB);
+    vrDevice->CreateBuffer(&vbd, &vd, &m_screenVB);
 
     WORD indices[6] = { 0, 1, 2, 0, 2, 3 };
     D3D11_BUFFER_DESC ibd{};
@@ -1001,7 +1362,7 @@ bool VRGamePresenter::InitializeD3D11Resources(IDXGISwapChain* swapChain) {
     ibd.Usage = D3D11_USAGE_IMMUTABLE;
     ibd.BindFlags = D3D11_BIND_INDEX_BUFFER;
     D3D11_SUBRESOURCE_DATA id{ indices };
-    m_device->CreateBuffer(&ibd, &id, &m_screenIB);
+    vrDevice->CreateBuffer(&ibd, &id, &m_screenIB);
 
     ScreenVertex fsVertices[4] = {
         { XMFLOAT3(-1.0f,  1.0f, 0.0f), XMFLOAT2(0.0f, 0.0f) },
@@ -1015,35 +1376,28 @@ bool VRGamePresenter::InitializeD3D11Resources(IDXGISwapChain* swapChain) {
     fsVbd.Usage = D3D11_USAGE_IMMUTABLE;
     fsVbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
     D3D11_SUBRESOURCE_DATA fsVd{ fsVertices };
-    m_device->CreateBuffer(&fsVbd, &fsVd, &m_fullscreenVB);
+    vrDevice->CreateBuffer(&fsVbd, &fsVd, &m_fullscreenVB);
 
     D3D11_BUFFER_DESC fsIbd{};
     fsIbd.ByteWidth = sizeof(indices);
     fsIbd.Usage = D3D11_USAGE_IMMUTABLE;
     fsIbd.BindFlags = D3D11_BIND_INDEX_BUFFER;
     D3D11_SUBRESOURCE_DATA fsId{ indices };
-    m_device->CreateBuffer(&fsIbd, &fsId, &m_fullscreenIB);
+    vrDevice->CreateBuffer(&fsIbd, &fsId, &m_fullscreenIB);
 
-    DXGI_SWAP_CHAIN_DESC scd{};
-    swapChain->GetDesc(&scd);
-    m_hWnd = scd.OutputWindow;
-    DisableWin32ImeOnGameWindow();
-    EnsureVrWindowSubclassInstalled();
-    input::VirtualXInputHook::Instance().Initialize();
-    if (!CreateScreenResources(scd.BufferDesc.Width, scd.BufferDesc.Height, scd.BufferDesc.Format)) {
-        return false;
-    }
-
-    m_hudOverlay.Initialize(m_device.Get());
+    UpdateCinemaQuadAspect();
+    m_hudOverlay.Initialize(vrDevice);
 
     m_d3d11Initialized = true;
-    bf1vr::Log("[VR Presenter] D3D11 presenter resources & VRHudOverlay initialized successfully.");
+    bf1vr::Log(std::string("[VR Presenter] D3D11 presenter resources & VRHudOverlay initialized successfully (pipeline=") +
+               (m_asyncXrPipelineActive ? "AsyncD3D11.4_TID_XrSubmit" : "SyncSingleDevice") + ").");
     return true;
 }
 
 bool VRGamePresenter::InitializeOpenXR() {
     if (m_xrActive) return true;
-    if (!m_device) return false;
+    ID3D11Device* vrDevice = GetVrDevice();
+    if (!vrDevice) return false;
 
     bf1vr::Log("[VR Presenter] Attempting to connect to OpenXR Runtime...");
     m_xrContext = std::make_unique<xr::XrContext>();
@@ -1053,21 +1407,37 @@ bool VRGamePresenter::InitializeOpenXR() {
         return false;
     }
 
-    bf1vr::Log("[VR Presenter] Binding OpenXR Session to BF1 D3D11 Device...");
-    if (!m_xrContext->InitializeSessionAndSwapchains(m_device.Get())) {
+    bf1vr::Log(std::string("[VR Presenter] Binding OpenXR Session to ") +
+               (m_asyncXrPipelineActive ? "Secondary D3D11.4 XR Device..." : "BF1 D3D11 Device..."));
+    if (!m_xrContext->InitializeSessionAndSwapchains(vrDevice)) {
         bf1vr::Log("[VR Presenter ERROR] Failed to bind OpenXR session to D3D11 Device.");
         m_xrContext->Shutdown();
         m_xrContext.reset();
         return false;
     }
 
+    if (m_xrContext->GetEyeCount() > 0) {
+        const auto& eye0 = m_xrContext->GetEyeResources(0);
+        m_xrEyeRecommendedW.store(eye0.width, std::memory_order_release);
+        m_xrEyeRecommendedH.store(eye0.height, std::memory_order_release);
+    }
+
     m_xrActions = std::make_unique<xr::XrActions>();
     m_xrActions->Initialize(m_xrContext->GetInstance(), m_xrContext->GetSession(), m_xrContext->GetAppSpace());
     m_xrActions->RefreshActiveInteractionProfiles();
 
+    m_xrSessionRunningAtomic.store(m_xrContext->IsSessionRunning(), std::memory_order_release);
+    m_xrSessionFocusedAtomic.store(m_xrContext->IsSessionFocused(), std::memory_order_release);
+    m_asyncExitRequested.store(false, std::memory_order_release);
     m_xrActive = true;
     UpdateDesiredVrResolutionFromOpenXR();
-    bf1vr::Log("[VR Presenter SUCCESS] OpenXR stereo session bound to BF1 D3D11 Device.");
+
+    if (m_asyncXrPipelineActive) {
+        StartAsyncXrWorker();
+    }
+
+    bf1vr::Log(std::string("[VR Presenter SUCCESS] OpenXR stereo session bound (") +
+               (m_asyncXrPipelineActive ? "Async D3D11.4 TID_XrSubmit active" : "Sync single-device") + ").");
     return true;
 }
 
@@ -1082,7 +1452,7 @@ void VRGamePresenter::PerformHmdRecenter(const std::vector<XrView>& views, const
     m_gameplaySnapTurnYaw = 0.0f;
     ++m_recenterEpoch;
     m_hasHmdRecenter      = true;
-    m_pendingRecenter     = false;
+    m_pendingRecenter.store(false, std::memory_order_release);
     m_cinemaPoseInitialized = false;
     m_cinemaFollowLatched   = false;
 
@@ -1114,6 +1484,7 @@ void VRGamePresenter::SnapStagePositionToHmdPreservingYaw(const XrPosef& centerH
 }
 
 void VRGamePresenter::CyclePreferredStereoMode(const char* triggerSource) {
+    DrainAsyncXrWorker();
     switch (m_preferredStereoMode) {
     case bf1::VRStereoMode::StereoDualPass:
         m_preferredStereoMode = bf1::VRStereoMode::Mono6DoF;
@@ -1178,7 +1549,7 @@ void VRGamePresenter::PollDesktopHotkeys() {
     // F7: 重新校准 6DoF 头显原点、正前方与基准身高
     bool f7Down = (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
     if (f7Down && !m_prevF7Key) {
-        m_pendingRecenter = true;
+        m_pendingRecenter.store(true, std::memory_order_release);
         MessageBeep(MB_OK);
     }
     m_prevF7Key = f7Down;
@@ -1285,6 +1656,8 @@ bool VRGamePresenter::LatchStereoTickOnMainThread(
     m_sharedPendingGrenadeQuickThrow           = false;
     outSnapshot.worldPickupHoldActive          = m_sharedWorldPickupHoldActive;
     outSnapshot.worldPickupPreAlignHand        = m_sharedWorldPickupPreAlignHand;
+    outSnapshot.unlockEngineMultithreading     = m_sharedUnlockEngineMultithreading;
+    outSnapshot.reuseLeftEyeSunShadows         = m_sharedReuseLeftEyeSunShadows;
     return true;
 }
 
@@ -1360,7 +1733,9 @@ void VRGamePresenter::PublishPoseSnapshotToMainThread(
     const XrPosef& rightWeaponPose,
     bool rightWeaponTracked,
     const XrPosef& leftHandPose,
-    bool leftHandTracked)
+    bool leftHandTracked,
+    VRViewMode activeViewMode,
+    const VRConfig& cfg)
 {
     std::lock_guard<std::mutex> lock(m_syncMutex);
     m_sharedXrRunning              = (m_xrActive && m_xrContext && m_xrContext->IsSessionRunning());
@@ -1371,17 +1746,17 @@ void VRGamePresenter::PublishPoseSnapshotToMainThread(
     m_sharedRecenterEpoch          = m_recenterEpoch;
 
     m_sharedStanceHeightComp       = m_lastInputOutput.stanceHeightCompensationMeters;
-    m_sharedDesiredEngineResScale  = (m_viewMode == VRViewMode::DirectHMD) ? m_computedEngineResScale : 0.0f;
+    m_sharedDesiredEngineResScale  = (activeViewMode == VRViewMode::DirectHMD) ? m_computedEngineResScale : 0.0f;
     m_sharedIsFiring               = m_lastInputOutput.fireHeld || (m_remoteFirePulseFrames > 0);
     m_sharedIsTwoHandedGripping    = m_lastInputOutput.foregrip.isTwoHandedGripping;
     m_sharedIsRightHandTracked     = rightWeaponTracked;
     m_sharedIsLeftHandTracked      = leftHandTracked;
     m_sharedAllowVanillaHudPeek    = m_lastInputOutput.peekFullHudHeld ||
                                      m_lastInputOutput.opticalScopeActive ||
-                                     (m_viewMode == VRViewMode::Cinema);
+                                     (activeViewMode == VRViewMode::Cinema);
     m_sharedIsPhysicalCrouching    = m_lastInputOutput.isPhysicalCrouching;
-    m_sharedHide1pTorsoMesh        = m_activeConfig.hide1pTorsoMesh;
-    m_sharedEnable1pArmIk          = m_activeConfig.enable1pArmIk;
+    m_sharedHide1pTorsoMesh        = cfg.hide1pTorsoMesh;
+    m_sharedEnable1pArmIk          = cfg.enable1pArmIk;
     m_sharedRightHandStagePose     = rightWeaponPose;
     m_sharedLeftHandStagePose      = leftHandPose;
     m_sharedTurretAimStick         = m_lastShapedTurretStick;
@@ -1389,9 +1764,11 @@ void VRGamePresenter::PublishPoseSnapshotToMainThread(
     m_sharedOpticalScopeActive     = m_lastInputOutput.opticalScopeActive;
     m_sharedMountedLeftGripHeld    = m_lastInputOutput.mountedLeftGripHeld;
     m_sharedMountedRightGripHeld   = m_lastInputOutput.mountedRightGripHeld;
-    m_sharedTripodTwoHandSmoothHz  = m_activeConfig.tripodTwoHandSmoothHz;
-    m_sharedWorldPickupHoldActive  = (m_viewMode == VRViewMode::DirectHMD) && m_lastInputOutput.worldPickupHoldActive;
-    m_sharedWorldPickupPreAlignHand = (m_viewMode == VRViewMode::DirectHMD) ? m_lastInputOutput.worldPickupPreAlignHand : 0;
+    m_sharedTripodTwoHandSmoothHz  = cfg.tripodTwoHandSmoothHz;
+    m_sharedWorldPickupHoldActive  = (activeViewMode == VRViewMode::DirectHMD) && m_lastInputOutput.worldPickupHoldActive;
+    m_sharedWorldPickupPreAlignHand = (activeViewMode == VRViewMode::DirectHMD) ? m_lastInputOutput.worldPickupPreAlignHand : 0;
+    m_sharedUnlockEngineMultithreading = cfg.unlockEngineMultithreading;
+    m_sharedReuseLeftEyeSunShadows     = cfg.reuseLeftEyeSunShadows;
 
     if (m_lastInputOutput.foregrip.isTwoHandedGripping && rightWeaponTracked) {
         m_sharedHasTwoHandedPose = true;
@@ -1410,11 +1787,15 @@ void VRGamePresenter::PublishPoseSnapshotToMainThread(
     }
 }
 
-void VRGamePresenter::DispatchWeaponAndWallHaptics(const bf1::WeaponBridgeState& weaponState) {
-    if (!m_xrActions || m_activeConfig.hapticsStrength <= 0.001f) return;
+void VRGamePresenter::DispatchWeaponAndWallHaptics(
+    const bf1::WeaponBridgeState& weaponState,
+    VRViewMode activeViewMode,
+    const VRConfig& cfg)
+{
+    if (!m_xrActions || cfg.hapticsStrength <= 0.001f) return;
 
     const bool twoHanded = m_lastInputOutput.foregrip.isTwoHandedGripping;
-    const float strength = m_activeConfig.hapticsStrength;
+    const float strength = cfg.hapticsStrength;
 
     // 1. Trigger mapper interaction haptics (ForegripSnap, ForegripRelease, BodyZoneSelect)
     for (const auto kind : m_lastInputOutput.hapticEvents) {
@@ -1432,7 +1813,7 @@ void VRGamePresenter::DispatchWeaponAndWallHaptics(const bf1::WeaponBridgeState&
     if (weaponState.inMountedWeapon) {
         const bool shouldFireMounted =
             weaponState.firedShotThisTick ||
-            (!weaponState.validWeapon && m_lastInputOutput.fireJustPressed && m_viewMode == VRViewMode::DirectHMD);
+            (!weaponState.validWeapon && m_lastInputOutput.fireJustPressed && activeViewMode == VRViewMode::DirectHMD);
         if (shouldFireMounted) {
             const bool isHeavyCannon = weaponState.isMountedWeaponDamped && !weaponState.mountedUsesOverheat;
             const xr::WeaponHapticKind mountedKind = isHeavyCannon
@@ -1476,7 +1857,7 @@ void VRGamePresenter::DispatchWeaponAndWallHaptics(const bf1::WeaponBridgeState&
         if (weaponState.firedShotThisTick && !shouldFireWeaponHaptic) {
             shouldFireWeaponHaptic = true;
         }
-    } else if (m_lastInputOutput.fireJustPressed && m_viewMode == VRViewMode::DirectHMD) {
+    } else if (m_lastInputOutput.fireJustPressed && activeViewMode == VRViewMode::DirectHMD) {
         // Fallback pulse when fire is pressed before soldier/weapon pointer is resolved
         shouldFireWeaponHaptic = true;
     }
@@ -1492,7 +1873,8 @@ void VRGamePresenter::DispatchDiscreteAction(
     bool nativeInputActive,
     uint32_t& ioNativeTriggerMask,
     const std::vector<XrView>& views,
-    const bf1::WeaponBridgeState& weaponState)
+    const bf1::WeaponBridgeState& weaponState,
+    VRConfig& cfg)
 {
     if (action == input::GameplayAction::None) return;
 
@@ -1503,10 +1885,10 @@ void VRGamePresenter::DispatchDiscreteAction(
         return;
     }
     if (action == input::GameplayAction::ToggleDebugHud) {
-        m_activeConfig.showInHmdDebugPanel = !m_activeConfig.showInHmdDebugPanel;
-        m_configStore.Update(m_activeConfig, false);
+        cfg.showInHmdDebugPanel = !cfg.showInHmdDebugPanel;
+        m_configStore.Update(cfg, false);
         bf1vr::Log(std::string("[VR DebugHUD] Toggled In-HMD Micro Debug Panel -> ") +
-                   (m_activeConfig.showInHmdDebugPanel ? "ON" : "OFF"));
+                   (cfg.showInHmdDebugPanel ? "ON" : "OFF"));
         return;
     }
     auto& xinput = input::VirtualXInputHook::Instance();
@@ -1514,7 +1896,9 @@ void VRGamePresenter::DispatchDiscreteAction(
     const bool xinputPolled = xinput.IsInstalled() && xinput.IsActivelyPolledByEngine();
     const bool ikbActive = bridge.IsInProcessKeyboardActive();
 
-    const bool xrFocused = (m_xrContext && m_xrContext->IsSessionFocused());
+    const bool xrFocused = m_asyncXrPipelineActive
+        ? m_xrSessionFocusedAtomic.load(std::memory_order_acquire)
+        : (m_xrContext && m_xrContext->IsSessionFocused());
     auto allowWin32KeyDown = [&](bool reclaimFirst) -> bool {
         if (!xrFocused || !m_hWnd || !IsWindow(m_hWnd)) return false;
         if (reclaimFirst && GetForegroundWindow() != m_hWnd) {
@@ -1700,7 +2084,9 @@ void VRGamePresenter::UpdateInteraction(
     const XMMATRIX& worldFromTracking,
     const std::vector<XrView>& views,
     float dtSeconds,
-    const bf1::WeaponBridgeState& weaponState)
+    const bf1::WeaponBridgeState& weaponState,
+    VRViewMode activeViewMode,
+    VRConfig& cfg)
 {
     if (!m_xrActions) return;
 
@@ -1723,8 +2109,8 @@ void VRGamePresenter::UpdateInteraction(
     const bool l3r3Down = leftInput.thumbstickClick && rightInput.thumbstickClick;
     if (l3r3Down && !m_prevL3R3Chord) {
         m_telemetryServer.RequestBlackboxCapture("l3r3");
-        if (m_activeConfig.hapticsStrength > 0.001f) {
-            m_xrActions->TriggerWeaponHaptic(xr::WeaponHapticKind::BodyZoneSelect, true, m_activeConfig.hapticsStrength);
+        if (cfg.hapticsStrength > 0.001f) {
+            m_xrActions->TriggerWeaponHaptic(xr::WeaponHapticKind::BodyZoneSelect, true, cfg.hapticsStrength);
         }
     }
     m_prevL3R3Chord = l3r3Down;
@@ -1747,7 +2133,7 @@ void VRGamePresenter::UpdateInteraction(
     const bool rightGripValid = rightGrip.isActive && rightGrip.isPoseValid;
     const bool rightAimValid  = rightAim.isActive && rightAim.isPoseValid;
     if ((rightGripValid || rightAimValid) && weaponState.hasForegripAnchor) {
-        const XrPosef ergPose = input::VRInputMapper::BuildBaseRightWeaponPose(rightGrip, rightAim, m_activeConfig);
+        const XrPosef ergPose = input::VRInputMapper::BuildBaseRightWeaponPose(rightGrip, rightAim, cfg);
         const XMMATRIX rightMat = math::PoseToMatrix(ergPose);
         const XMVECTOR localOff = XMVectorSet(
             weaponState.foregripOffsetLocal.x,
@@ -1760,7 +2146,7 @@ void VRGamePresenter::UpdateInteraction(
     }
 
     mapperIn.allowTwoHandedForegrip =
-        (m_viewMode == VRViewMode::DirectHMD) &&
+        (activeViewMode == VRViewMode::DirectHMD) &&
         ((m_activeCameraKind == bf1::ActiveCameraKind::InfantryFirstPerson && !weaponState.isOneHandedWeapon) ||
          (weaponState.inMountedWeapon && !weaponState.isMountedWeaponDamped));
     mapperIn.isOneHandedWeapon            = weaponState.isOneHandedWeapon;
@@ -1782,11 +2168,11 @@ void VRGamePresenter::UpdateInteraction(
     }
     mapperIn.isIronSightAiming   = raisedToEye || (leftInput.trigger > 0.45f);
     mapperIn.inVehicleOrTurret   = (m_activeCameraKind == bf1::ActiveCameraKind::VehicleOrTurret3D) || weaponState.inMountedWeapon;
-    mapperIn.inPauseMenu         = (m_viewMode == VRViewMode::Cinema);
+    mapperIn.inPauseMenu         = (activeViewMode == VRViewMode::Cinema);
     mapperIn.hasGameEyeHeight    = true;
     mapperIn.gameEyeHeightMeters = m_lastLiveLocalEyeHeight;
 
-    m_lastInputOutput = m_inputMapper.Update(mapperIn, m_activeConfig);
+    m_lastInputOutput = m_inputMapper.Update(mapperIn, cfg);
 
     const bool xrFocused = (m_xrContext && m_xrContext->IsSessionFocused());
     auto& xinput = input::VirtualXInputHook::Instance();
@@ -1831,7 +2217,7 @@ void VRGamePresenter::UpdateInteraction(
             m_remoteFirePulseFrames = 4;
             m_lastTriggeredActionName = "FIRE";
         } else if (ra.action != input::GameplayAction::None) {
-            DispatchDiscreteAction(ra.action, nativeInputActive, frameNativeTriggerMask, views, weaponState);
+            DispatchDiscreteAction(ra.action, nativeInputActive, frameNativeTriggerMask, views, weaponState, cfg);
         }
     }
     if (m_remoteFirePulseFrames > 0) {
@@ -1840,14 +2226,14 @@ void VRGamePresenter::UpdateInteraction(
 
     // Handle ToggleDebugHud & Recenter in both Cinema and DirectHMD
     if (m_lastInputOutput.HasAction(input::GameplayAction::ToggleDebugHud)) {
-        DispatchDiscreteAction(input::GameplayAction::ToggleDebugHud, nativeInputActive, frameNativeTriggerMask, views, weaponState);
+        DispatchDiscreteAction(input::GameplayAction::ToggleDebugHud, nativeInputActive, frameNativeTriggerMask, views, weaponState, cfg);
     }
     if (m_lastInputOutput.HasAction(input::GameplayAction::RecenterHmdAndStandingHeight)) {
         PerformHmdRecenter(views, "vr_recenter_action");
         m_lastTriggeredActionName = "REC";
     }
 
-    if (m_viewMode == VRViewMode::Cinema) {
+    if (activeViewMode == VRViewMode::Cinema) {
         ReleaseHeldGameplayInputs();
         {
             std::lock_guard<std::mutex> lock(m_syncMutex);
@@ -1858,17 +2244,38 @@ void VRGamePresenter::UpdateInteraction(
             m_sharedWorldPickupPreAlignHand = 0;
         }
 
-        // Wave 5.1: Smooth lazy-follow Cinema screen pose in OpenXR Stage space (updated before 1:1 laser raycast!)
+        // Wave 8: On the very first frame entering CinemaFlat, latch held states so combat inputs
+        // (e.g. holding fire/grip right as the soldier dies into Deploy Screen) never misfire in UI.
+        if (!m_wasInCinemaMode) {
+            m_wasInCinemaMode = true;
+            m_cinemaTriggerWaitRelease = (rightInput.trigger > 0.35f);
+            m_cinemaWheelAccum = 0.0f;
+            m_prevCinemaWheelActive = false;
+            m_prevCinemaLeftGrip = (leftInput.grip >= 0.60f);
+            m_prevCinemaRightGrip = (rightInput.grip >= 0.60f);
+            m_prevCinemaLeftX = leftInput.primaryButton;
+            m_cinemaLeftXHoldSec = 0.0f;
+            m_cinemaLeftXSuppressed = leftInput.primaryButton;
+            m_prevAButton = rightInput.primaryButton;
+            m_prevBButton = rightInput.secondaryButton;
+            m_prevStickUp    = (leftInput.thumbstick.y >  0.60f);
+            m_prevStickDown  = (leftInput.thumbstick.y < -0.60f);
+            m_prevStickLeft  = (leftInput.thumbstick.x < -0.60f);
+            m_prevStickRight = (leftInput.thumbstick.x >  0.60f);
+        }
+
+        // Wave 5.1 / 8: Smooth lazy-follow Cinema screen pose in OpenXR Stage space (updated before 1:1 laser raycast!)
         (void)worldFromTracking;
-        UpdateCinemaLazyFollowPose(views, dtSeconds);
+        UpdateCinemaLazyFollowPose(views, dtSeconds, cfg);
         const XMMATRIX cinemaScreenToStage = GetCinemaScreenToStageMatrix();
         XMVECTOR detCinema{};
         const XMMATRIX stageToCinemaScreen = XMMatrixInverse(&detCinema, cinemaScreenToStage);
 
-        // 影院悬浮屏 3D 激光指针点击交互（OpenXR Stage 空间 1:1 映射至惰性跟随平面 + 严格客户区围栏 + 前台焦点防火墙）
+        // Wave 8: Right-Hand Laser Pointer -> strictly in-window clamped mouse cursor, drag click & wheel scroll
         m_laserHit = false;
-        if (rightGripValid || rightAimValid) {
-            const XrPosef laserPose = input::VRInputMapper::BuildBaseRightWeaponPose(rightGrip, rightAim, m_activeConfig);
+        const bool laserPoseValid = rightAimValid || rightGripValid;
+        if (laserPoseValid) {
+            const XrPosef laserPose = rightAimValid ? rightAim.pose : rightGrip.pose;
             const XMMATRIX stageAim = math::PoseToMatrix(laserPose);
 
             const XMVECTOR rayOrigStage = XMVector4Transform(XMVectorSet(0.0f, 0.0f, 0.0f, 1.0f), stageAim);
@@ -1883,35 +2290,52 @@ void VRGamePresenter::UpdateInteraction(
             XMStoreFloat3(&origLocal, rayOrigLocalV);
             XMStoreFloat3(&dirLocal, rayDirLocalV);
 
-            if (dirLocal.z < -1e-4f) {
-                const float t = (-2.5f - origLocal.z) / dirLocal.z;
-                if (t > 0.0f) {
+            if (m_cinemaHalfW > 1e-4f && m_cinemaHalfH > 1e-4f && dirLocal.z < -1e-4f) {
+                const float t = (-2.50f - origLocal.z) / dirLocal.z;
+                if (t > 0.05f) {
                     const float hx = origLocal.x + t * dirLocal.x;
                     const float hy = origLocal.y + t * dirLocal.y;
-                    const float minX = -m_cinemaHalfW, maxX = m_cinemaHalfW;
-                    const float minY = -m_cinemaHalfH, maxY = m_cinemaHalfH;
+                    const float rawU = (hx + m_cinemaHalfW) / (2.0f * m_cinemaHalfW);
+                    const float rawV = (m_cinemaHalfH - hy) / (2.0f * m_cinemaHalfH);
 
-                    if (hx >= minX && hx <= maxX && hy >= minY && hy <= maxY) {
+                    if (rawU >= -0.04f && rawU <= 1.04f && rawV >= -0.04f && rawV <= 1.04f) {
+                        const float u = std::clamp(rawU, 0.0f, 1.0f);
+                        const float v = std::clamp(rawV, 0.0f, 1.0f);
+                        const float clampedHx = -m_cinemaHalfW + u * (2.0f * m_cinemaHalfW);
+                        const float clampedHy =  m_cinemaHalfH - v * (2.0f * m_cinemaHalfH);
+
                         m_laserHit = true;
-                        const XMVECTOR hitStage = XMVector4Transform(XMVectorSet(hx, hy, -2.495f, 1.0f), cinemaScreenToStage);
+                        m_laserUV.x = u;
+                        m_laserUV.y = v;
+                        const XMVECTOR hitStage = XMVector4Transform(
+                            XMVectorSet(clampedHx, clampedHy, -2.494f, 1.0f),
+                            cinemaScreenToStage);
                         XMStoreFloat3(&m_laserHitPoint, hitStage);
-                        m_laserUV.x = (hx - minX) / (maxX - minX);
-                        m_laserUV.y = (maxY - hy) / (maxY - minY);
                     }
                 }
             }
 
-            RECT clientScreenRc{};
-            POINT clientCenter{};
-            if (m_laserHit && xrFocused && GetClientScreenRectAndCenter(clientScreenRc, clientCenter)) {
-                const int winW = clientScreenRc.right - clientScreenRc.left;
-                const int winH = clientScreenRc.bottom - clientScreenRc.top;
-                const LONG rawX = clientScreenRc.left + static_cast<LONG>(m_laserUV.x * static_cast<float>(winW));
-                const LONG rawY = clientScreenRc.top  + static_cast<LONG>(m_laserUV.y * static_cast<float>(winH));
-                const LONG clampedX = std::clamp(rawX, clientScreenRc.left + 4, clientScreenRc.right - 4);
-                const LONG clampedY = std::clamp(rawY, clientScreenRc.top  + 4, clientScreenRc.bottom - 4);
+            if (m_cinemaTriggerWaitRelease && rightInput.trigger <= 0.35f) {
+                m_cinemaTriggerWaitRelease = false;
+            }
+            const bool triggerDown = m_cinemaTriggerWaitRelease
+                ? false
+                : (m_prevTriggerDown ? (rightInput.trigger > 0.35f) : (rightInput.trigger >= 0.55f));
 
-                const bool triggerDown = (rightInput.trigger > 0.45f);
+            RECT rawClientScreenRc{};
+            RECT visibleClientScreenRc{};
+            POINT clientCenter{};
+            const bool hasValidWindowRect =
+                xrFocused && GetRawAndVisibleClientScreenRect(rawClientScreenRc, visibleClientScreenRc, clientCenter);
+
+            if (m_laserHit && hasValidWindowRect) {
+                const int rawWinW = rawClientScreenRc.right - rawClientScreenRc.left;
+                const int rawWinH = rawClientScreenRc.bottom - rawClientScreenRc.top;
+                const LONG rawX = rawClientScreenRc.left + static_cast<LONG>(std::lround(m_laserUV.x * static_cast<float>(rawWinW)));
+                const LONG rawY = rawClientScreenRc.top  + static_cast<LONG>(std::lround(m_laserUV.y * static_cast<float>(rawWinH)));
+                const LONG clampedX = std::clamp(rawX, visibleClientScreenRc.left + 2, visibleClientScreenRc.right - 2);
+                const LONG clampedY = std::clamp(rawY, visibleClientScreenRc.top  + 2, visibleClientScreenRc.bottom - 2);
+
                 if (triggerDown && !m_prevTriggerDown) {
                     if (GetForegroundWindow() != m_hWnd) {
                         ReclaimGameWindowForeground(true);
@@ -1922,27 +2346,74 @@ void VRGamePresenter::UpdateInteraction(
                         m_prevTriggerDown = true;
                     }
                 } else if (!triggerDown && m_prevTriggerDown) {
+                    if (GetForegroundWindow() == m_hWnd) {
+                        SetCursorPos(clampedX, clampedY);
+                    }
                     mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
                     m_prevTriggerDown = false;
+                } else if (m_prevTriggerDown) {
+                    if (GetForegroundWindow() == m_hWnd) {
+                        // Dragging scrollbar / deploy map while trigger stays held
+                        SetCursorPos(clampedX, clampedY);
+                    } else {
+                        mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+                        m_prevTriggerDown = false;
+                    }
                 } else if (GetForegroundWindow() == m_hWnd) {
                     SetCursorPos(clampedX, clampedY);
                 }
             } else if (m_prevTriggerDown) {
-                mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
-                m_prevTriggerDown = false;
+                if (!triggerDown || !xrFocused || !m_hWnd || !IsWindow(m_hWnd) || GetForegroundWindow() != m_hWnd) {
+                    mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+                    m_prevTriggerDown = false;
+                }
             }
         } else if (m_prevTriggerDown) {
             mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
             m_prevTriggerDown = false;
         }
 
-        // 菜单导航（Wave 4.4 单一权威：优先 VirtualXInputHook，其次 IKeyboard::vt[3]，仅在两者均未激活时降级 Win32 ScanCode）
+        // Wave 8: Right Thumbstick Vertical Scroll -> rate-controlled MOUSEEVENTF_WHEEL on CinemaFlat
+        const float scrollStickY = rightInput.thumbstick.y;
+        const bool canScrollWindow =
+            xrFocused && m_hWnd && IsWindow(m_hWnd) && !IsIconic(m_hWnd) && (GetForegroundWindow() == m_hWnd);
+        if (canScrollWindow && std::fabs(scrollStickY) > 0.30f) {
+            const float sign = (scrollStickY > 0.0f) ? 1.0f : -1.0f;
+            const float mag = std::clamp((std::fabs(scrollStickY) - 0.30f) / 0.70f, 0.0f, 1.0f);
+            const float dtClamped = std::clamp(dtSeconds, 0.001f, 0.1f);
+            const float notchesPerSec = 3.0f + 13.0f * mag * mag;
+
+            if (!m_prevCinemaWheelActive || (m_cinemaWheelAccum * sign < 0.0f)) {
+                m_cinemaWheelAccum = 0.85f * sign;
+            }
+            m_prevCinemaWheelActive = true;
+            m_cinemaWheelAccum += sign * notchesPerSec * dtClamped;
+
+            const int rawNotches = static_cast<int>(std::trunc(m_cinemaWheelAccum));
+            if (rawNotches != 0) {
+                m_cinemaWheelAccum -= static_cast<float>(rawNotches);
+                const int clampedNotches = std::clamp(rawNotches, -4, 4);
+                INPUT wheelInput{};
+                wheelInput.type = INPUT_MOUSE;
+                wheelInput.mi.dwFlags = MOUSEEVENTF_WHEEL;
+                wheelInput.mi.mouseData = static_cast<DWORD>(clampedNotches * WHEEL_DELTA);
+                SendInput(1, &wheelInput, sizeof(INPUT));
+            }
+        } else {
+            m_cinemaWheelAccum = 0.0f;
+            m_prevCinemaWheelActive = false;
+        }
+
+        // 菜单与多人部署界面导航（Wave 4.4 / Wave 8 单一权威：优先 VirtualXInputHook，其次 IKeyboard::vt[3]，最后 Win32 ScanCode）
         input::VirtualGamepadFrameState cinemaPad{};
         cinemaPad.enabled = vrSessionRunning;
         const XrVector2f compCinemaStick = input::VRInputMapper::ApplyBf1GamepadAntiDeadzone(
             { leftInput.thumbstick.x, leftInput.thumbstick.y }, 0.225f);
         cinemaPad.thumbLX = compCinemaStick.x;
         cinemaPad.thumbLY = compCinemaStick.y;
+        cinemaPad.leftTrigger = std::clamp(leftInput.trigger, 0.0f, 1.0f);
+        // Keep rightTrigger strictly 0.0f while laser pointer is active so Right Trigger never double-fires XInput RT + Mouse Left Click
+        cinemaPad.rightTrigger = laserPoseValid ? 0.0f : std::clamp(rightInput.trigger, 0.0f, 1.0f);
 
         auto enqueueCinemaKey = [&](uint16_t vk) {
             if (!xrFocused || !m_hWnd || !IsWindow(m_hWnd)) return;
@@ -1989,6 +2460,51 @@ void VRGamePresenter::UpdateInteraction(
         m_prevAButton = rightInput.primaryButton;
         m_prevBButton = rightInput.secondaryButton;
 
+        // Wave 8: Left Grip -> LB (previous Soldier Class / UI Tab; fallback 'Q' only when !xinputPolled)
+        const bool leftGripDown = m_prevCinemaLeftGrip
+            ? (leftInput.grip > 0.40f)
+            : (leftInput.grip >= 0.60f);
+        if (leftGripDown && !m_prevCinemaLeftGrip) {
+            if (xinputPolled)    xinput.QueueButtonPulse(input::kXInputBtnLeftShoulder, 4, 0.075f);
+            else if (ikbActive)  bridge.QueueInProcessKeyPulse(bf1::IdkKey::Q, 4, 0.075f);
+            else                 enqueueCinemaKey('Q');
+        }
+        m_prevCinemaLeftGrip = leftGripDown;
+
+        // Wave 8: Right Grip -> RB (next Soldier Class / UI Tab)
+        const bool rightGripDown = m_prevCinemaRightGrip
+            ? (rightInput.grip > 0.40f)
+            : (rightInput.grip >= 0.60f);
+        if (rightGripDown && !m_prevCinemaRightGrip) {
+            if (xinputPolled)    xinput.QueueButtonPulse(input::kXInputBtnRightShoulder, 4, 0.075f);
+            else if (ikbActive)  bridge.QueueInProcessKeyPulse(bf1::IdkKey::E, 4, 0.075f);
+            else                 enqueueCinemaKey('E');
+        }
+        m_prevCinemaRightGrip = rightGripDown;
+
+        // Wave 8: Left X short-press -> XInput X (Customize Loadout on Deploy Screen),
+        // strictly suppressed whenever Left Grip is held for ToggleDebugHud chord!
+        const bool leftXNow = leftInput.primaryButton;
+        if (leftXNow && !m_prevCinemaLeftX) {
+            m_cinemaLeftXHoldSec = 0.0f;
+            m_cinemaLeftXSuppressed = (leftInput.grip > 0.55f);
+        } else if (leftXNow) {
+            m_cinemaLeftXHoldSec += std::clamp(dtSeconds, 0.0f, 0.1f);
+            if (leftInput.grip > 0.55f) {
+                m_cinemaLeftXSuppressed = true;
+            }
+        } else if (m_prevCinemaLeftX) {
+            const bool debugHudToggled = m_lastInputOutput.HasAction(input::GameplayAction::ToggleDebugHud);
+            if (!m_cinemaLeftXSuppressed && !debugHudToggled && m_cinemaLeftXHoldSec < 0.55f) {
+                if (xinputPolled) {
+                    xinput.QueueButtonPulse(input::kXInputBtnX, 4, 0.075f);
+                }
+            }
+            m_cinemaLeftXHoldSec = 0.0f;
+            m_cinemaLeftXSuppressed = false;
+        }
+        m_prevCinemaLeftX = leftXNow;
+
         if (m_lastInputOutput.HasAction(input::GameplayAction::PauseMenu)) {
             if (xinputPolled)    xinput.QueueButtonPulse(input::kXInputBtnStart, 4, 0.075f);
             else if (ikbActive)  bridge.QueueInProcessKeyPulse(bf1::IdkKey::Escape, 4, 0.075f);
@@ -2008,13 +2524,10 @@ void VRGamePresenter::UpdateInteraction(
         bridge.SetInProcessKeyHold(bf1::IdkKey::R, false);
         xinput.UpdateFrameState(cinemaPad, dtSeconds);
     } else {
-        // DirectHMD 实机输入（Wave 4.4 / 5.1）：重置 Cinema 惰性跟随使下次进菜单必正对当前视线
+        // DirectHMD 实机输入（Wave 4.4 / 5.1 / 8）：重置 Cinema 惰性跟随与激光/按钮边沿状态，防止部署进场瞬间残留点击或切页
         m_cinemaPoseInitialized = false;
         m_cinemaFollowLatched = false;
-        if (m_prevTriggerDown) {
-            mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
-            m_prevTriggerDown = false;
-        }
+        ResetCinemaInteractionState(true);
 
         const bool fireWanted = m_lastInputOutput.fireHeld || (m_remoteFirePulseFrames > 0);
         const bool fireAllowed = fireWanted && !weaponState.barrelBlockedByWall;
@@ -2027,7 +2540,7 @@ void VRGamePresenter::UpdateInteraction(
             {
                 continue;
             }
-            DispatchDiscreteAction(action, nativeInputActive, frameNativeTriggerMask, views, weaponState);
+            DispatchDiscreteAction(action, nativeInputActive, frameNativeTriggerMask, views, weaponState, cfg);
         }
 
         // Project HMD-facing left stick into live soldier body axes for infantry; keep raw seat-local
@@ -2062,7 +2575,7 @@ void VRGamePresenter::UpdateInteraction(
         m_lastShapedTurretStick = { 0.0f, 0.0f };
         if (weaponState.inMountedWeapon && weaponState.isMountedWeaponDamped) {
             const XrVector2f shapedAim = input::VRInputMapper::ShapeDampedTurretStick(
-                m_lastInputOutput.turretAimStick, m_activeConfig.turretStickSensitivity);
+                m_lastInputOutput.turretAimStick, cfg.turretStickSensitivity);
             m_lastShapedTurretStick = shapedAim;
             const XrVector2f compAim = input::VRInputMapper::ApplyBf1GamepadAntiDeadzone(shapedAim, 0.225f);
             pad.thumbRX = compAim.x;
@@ -2230,11 +2743,15 @@ void VRGamePresenter::UpdateInteraction(
             }
         }
 
-        DispatchWeaponAndWallHaptics(weaponState);
+        DispatchWeaponAndWallHaptics(weaponState, activeViewMode, cfg);
     }
 }
 
-void VRGamePresenter::BuildControllerGeometry(std::vector<ColorVertex>& verts, const XMMATRIX& worldFromTracking) {
+void VRGamePresenter::BuildControllerGeometry(
+    std::vector<ColorVertex>& verts,
+    const XMMATRIX& worldFromTracking,
+    VRViewMode activeViewMode)
+{
     verts.clear();
     if (!m_xrActions) return;
 
@@ -2249,39 +2766,63 @@ void VRGamePresenter::BuildControllerGeometry(std::vector<ColorVertex>& verts, c
     const bool rightGripValid = rightGrip.isActive && rightGrip.isPoseValid;
     const bool rightAimValid  = rightAim.isActive && rightAim.isPoseValid;
     if (rightGripValid || rightAimValid) {
-        const XrPosef rightPose = input::VRInputMapper::BuildBaseRightWeaponPose(rightGrip, rightAim, m_activeConfig);
+        const XrPosef rightPose = rightAimValid ? rightAim.pose : rightGrip.pose;
         XMMATRIX local = math::PoseToMatrix(rightPose);
-        AddWireframeBox(verts, local * worldFromTracking, XMFLOAT3(0.06f, 0.05f, 0.12f), XMFLOAT4(1.0f, 0.5f, 0.1f, 1.0f));
+        AddWireframeBox(verts, local * worldFromTracking, XMFLOAT3(0.055f, 0.045f, 0.11f), XMFLOAT4(0.85f, 0.85f, 0.85f, 1.0f));
 
-        if (m_viewMode == VRViewMode::Cinema) {
-            XMFLOAT3 laserEnd = m_laserHit
+        if (activeViewMode == VRViewMode::Cinema) {
+            const XMFLOAT3 laserEnd = m_laserHit
                 ? m_laserHitPoint
                 : XMFLOAT3(
                       m_laserOrigin.x + m_laserDir.x * 3.0f,
                       m_laserOrigin.y + m_laserDir.y * 3.0f,
                       m_laserOrigin.z + m_laserDir.z * 3.0f);
-            XMFLOAT4 laserColor = m_laserHit
-                ? XMFLOAT4(0.0f, 1.0f, 0.5f, 1.0f)
-                : XMFLOAT4(1.0f, 0.3f, 0.2f, 0.6f);
+            const XMFLOAT4 laserColor = m_laserHit
+                ? (m_prevTriggerDown ? XMFLOAT4(1.0f, 1.0f, 1.0f, 1.0f) : XMFLOAT4(0.88f, 0.88f, 0.88f, 1.0f))
+                : XMFLOAT4(0.45f, 0.45f, 0.45f, 1.0f);
             verts.push_back({ m_laserOrigin, laserColor });
             verts.push_back({ laserEnd, laserColor });
 
             if (m_laserHit) {
-                const float cs = 0.04f;
-                const XMMATRIX screenMat = GetCinemaScreenToStageMatrix();
+                // Wave 8: Minimalist dotless pure-white circular cursor ring on CinemaFlat
+                // (paired with a thin dark contrast ring 1mm behind for visibility over snow/sky deploy maps)
+                const XMMATRIX screenMat   = GetCinemaScreenToStageMatrix();
                 const XMVECTOR screenRight = XMVector3Normalize(XMVectorSetW(screenMat.r[0], 0.0f));
                 const XMVECTOR screenUp    = XMVector3Normalize(XMVectorSetW(screenMat.r[1], 0.0f));
+                const XMVECTOR screenFwd   = XMVector3Normalize(XMVectorSetW(screenMat.r[2], 0.0f)); // +Z toward viewer
                 const XMVECTOR hitV        = XMLoadFloat3(&m_laserHitPoint);
-                XMFLOAT3 pL{}, pR{}, pD{}, pU{};
-                XMStoreFloat3(&pL, XMVectorSubtract(hitV, XMVectorScale(screenRight, cs)));
-                XMStoreFloat3(&pR, XMVectorAdd(hitV, XMVectorScale(screenRight, cs)));
-                XMStoreFloat3(&pD, XMVectorSubtract(hitV, XMVectorScale(screenUp, cs)));
-                XMStoreFloat3(&pU, XMVectorAdd(hitV, XMVectorScale(screenUp, cs)));
-                XMFLOAT4 crossCol(1.0f, 0.1f, 0.2f, 1.0f);
-                verts.push_back({ pL, crossCol });
-                verts.push_back({ pR, crossCol });
-                verts.push_back({ pD, crossCol });
-                verts.push_back({ pU, crossCol });
+
+                const float ringRadius = m_prevTriggerDown ? 0.017f : 0.022f;
+                const float outlineRadius = ringRadius + 0.0025f;
+                const XMVECTOR backCenter = XMVectorSubtract(hitV, XMVectorScale(screenFwd, 0.001f));
+                const XMFLOAT4 outlineCol(0.10f, 0.10f, 0.10f, 1.0f);
+                const XMFLOAT4 ringCol(1.0f, 1.0f, 1.0f, 1.0f);
+
+                constexpr int kRingSegs = 32;
+                auto appendRing = [&](const XMVECTOR& center, float radius, const XMFLOAT4& col) {
+                    for (int s = 0; s < kRingSegs; ++s) {
+                        const float a0 = XM_2PI * static_cast<float>(s) / static_cast<float>(kRingSegs);
+                        const float a1 = XM_2PI * static_cast<float>(s + 1) / static_cast<float>(kRingSegs);
+                        const XMVECTOR v0 = XMVectorAdd(
+                            center,
+                            XMVectorAdd(
+                                XMVectorScale(screenRight, std::cos(a0) * radius),
+                                XMVectorScale(screenUp,    std::sin(a0) * radius)));
+                        const XMVECTOR v1 = XMVectorAdd(
+                            center,
+                            XMVectorAdd(
+                                XMVectorScale(screenRight, std::cos(a1) * radius),
+                                XMVectorScale(screenUp,    std::sin(a1) * radius)));
+                        XMFLOAT3 p0{}, p1{};
+                        XMStoreFloat3(&p0, v0);
+                        XMStoreFloat3(&p1, v1);
+                        verts.push_back({ p0, col });
+                        verts.push_back({ p1, col });
+                    }
+                };
+
+                appendRing(backCenter, outlineRadius, outlineCol);
+                appendRing(hitV, ringRadius, ringCol);
             }
         }
     }
@@ -2294,7 +2835,7 @@ void VRGamePresenter::RecordFrameTimingStats() {
     static uint32_t s_histCount = 0;
     static uint32_t s_histPos = 0;
     static float s_ema = 0.0f;
-    static uint32_t s_reportCountdown = 300;
+    static uint32_t s_reportCountdown = 256;
     static float s_windowMax = 0.0f;
     static uint64_t s_windowMaxFrame = 0;
     static uint32_t s_spikes = 0;
@@ -2324,7 +2865,7 @@ void VRGamePresenter::RecordFrameTimingStats() {
     s_last = now;
 
     if (--s_reportCountdown == 0) {
-        s_reportCountdown = 300;
+        s_reportCountdown = 256;
         if (s_histCount > 1) {
             float sorted[512]{};
             std::memcpy(sorted, s_hist, sizeof(float) * s_histCount);
@@ -2345,6 +2886,69 @@ void VRGamePresenter::RecordFrameTimingStats() {
                << " spikes=" << s_spikes
                << " res=" << m_screenWidth << "x" << m_screenHeight;
             bf1vr::Log(pf.str());
+
+            bf1::StereoPerfSubStageStats sub{};
+            bf1::FrostbiteGameRendererHook::ConsumePerfSubStageStats(sub);
+            double eye0CapSum = 0.0, dxWaitSum = 0.0, gpuPaceSum = 0.0, xrWaitSum = 0.0, xrSubmitSum = 0.0;
+            uint32_t eye0CapTicks = 0, dxWaitTicks = 0, gpuPaceTicks = 0, xrWaitTicks = 0, xrSubmitTicks = 0;
+            {
+                std::lock_guard<std::mutex> perfLock(m_perfMutex);
+                eye0CapSum    = m_perfEye0CapSumMs;        eye0CapTicks  = m_perfEye0CapTicks;
+                dxWaitSum     = m_perfDxDispatchWaitSumMs; dxWaitTicks   = m_perfDxDispatchWaitTicks;
+                gpuPaceSum    = m_perfGpuPaceWaitSumMs;    gpuPaceTicks  = m_perfGpuPaceWaitTicks;
+                xrWaitSum     = m_perfXrWaitFrameSumMs;    xrWaitTicks   = m_perfXrWaitFrameTicks;
+                xrSubmitSum   = m_perfXrSubmitEndSumMs;    xrSubmitTicks = m_perfXrSubmitEndTicks;
+                m_perfEye0CapSumMs = 0.0;        m_perfEye0CapTicks = 0;
+                m_perfDxDispatchWaitSumMs = 0.0; m_perfDxDispatchWaitTicks = 0;
+                m_perfGpuPaceWaitSumMs = 0.0;    m_perfGpuPaceWaitTicks = 0;
+                m_perfXrWaitFrameSumMs = 0.0;    m_perfXrWaitFrameTicks = 0;
+                m_perfXrSubmitEndSumMs = 0.0;    m_perfXrSubmitEndTicks = 0;
+            }
+            const uint32_t subTicks = sub.stereoTicks;
+            const double simGapAvg       = (sub.simGapTicks > 0) ? (sub.simGapSumMs / sub.simGapTicks) : 0.0;
+            const double eye0PrepAvg     = (subTicks > 0)        ? (sub.eye0PrepSumMs / subTicks) : 0.0;
+            const double eye0RenderAvg   = (subTicks > 0)        ? (sub.eye0RenderSumMs / subTicks) : 0.0;
+            const double eye0SyncWaitAvg = (subTicks > 0)        ? (sub.eye0SyncWaitSumMs / subTicks) : 0.0;
+            const double eye1PrepAvg     = (subTicks > 0)        ? (sub.eye1PrepSumMs / subTicks) : 0.0;
+            const double eye1RenderAvg   = (subTicks > 0)        ? (sub.eye1RenderSumMs / subTicks) : 0.0;
+            const double eye0CapAvg      = (eye0CapTicks > 0)    ? (eye0CapSum / eye0CapTicks) : 0.0;
+            const double dxWaitAvg       = (dxWaitTicks > 0)     ? (dxWaitSum / dxWaitTicks) : 0.0;
+            const double gpuPaceAvg      = (gpuPaceTicks > 0)    ? (gpuPaceSum / gpuPaceTicks) : 0.0;
+            const double xrWaitAvg       = (xrWaitTicks > 0)     ? (xrWaitSum / xrWaitTicks) : 0.0;
+            const double xrSubmitAvg     = (xrSubmitTicks > 0)   ? (xrSubmitSum / xrSubmitTicks) : 0.0;
+
+            const uint32_t dxTid = static_cast<uint32_t>(GetCurrentThreadId());
+            const bool sameThread = (!m_asyncXrPipelineActive) && (sub.renderTid != 0 && sub.renderTid == dxTid);
+            const double eye0RenderNet = sameThread ? (std::max)(0.0, eye0RenderAvg - eye0CapAvg) : eye0RenderAvg;
+            const double eye1RenderNet = sameThread ? (std::max)(0.0, eye1RenderAvg - (xrWaitAvg + xrSubmitAvg)) : eye1RenderAvg;
+            const uint32_t reportedTicks = (subTicks > 0)
+                ? subTicks
+                : ((xrWaitTicks > 0) ? xrWaitTicks : s_histCount);
+
+            std::stringstream subSs;
+            subSs << std::fixed << std::setprecision(2)
+                  << "[Perf SubStage] ticks=" << std::dec << reportedTicks
+                  << " simGap=" << simGapAvg << "ms"
+                  << " | eye0(prep=" << eye0PrepAvg << "ms"
+                  << " renderNet=" << eye0RenderNet << "ms"
+                  << " cap=" << eye0CapAvg << "ms"
+                  << " syncWait=" << eye0SyncWaitAvg << "ms)"
+                  << " | eye1(prep=" << eye1PrepAvg << "ms"
+                  << " renderNet=" << eye1RenderNet << "ms)"
+                  << " | xr(waitFrame=" << xrWaitAvg << "ms"
+                  << " submitEnd=" << xrSubmitAvg << "ms)"
+                  << " | renderTid=" << sub.renderTid
+                  << " | dxDispatchWait=" << dxWaitAvg << "ms"
+                  << " gpuPaceWait=" << gpuPaceAvg << "ms"
+                  << " asyncXr=" << (m_asyncXrPipelineActive ? 1 : 0);
+            bf1vr::Log(subSs.str());
+        } else {
+            std::lock_guard<std::mutex> perfLock(m_perfMutex);
+            m_perfEye0CapSumMs = 0.0;        m_perfEye0CapTicks = 0;
+            m_perfDxDispatchWaitSumMs = 0.0; m_perfDxDispatchWaitTicks = 0;
+            m_perfGpuPaceWaitSumMs = 0.0;    m_perfGpuPaceWaitTicks = 0;
+            m_perfXrWaitFrameSumMs = 0.0;    m_perfXrWaitFrameTicks = 0;
+            m_perfXrSubmitEndSumMs = 0.0;    m_perfXrSubmitEndTicks = 0;
         }
         s_spikes = 0;
         s_windowMax = 0.0f;
@@ -2352,10 +2956,17 @@ void VRGamePresenter::RecordFrameTimingStats() {
 }
 
 void VRGamePresenter::OnResizeBuffersPre() {
+    DrainAsyncXrWorker();
     {
         std::lock_guard<std::mutex> lock(m_syncMutex);
         m_passQueue.clear();
     }
+    for (auto& slot : m_asyncSlots) {
+        slot = AsyncSharedEyeSlot{};
+    }
+    m_asyncWriteSlot = 0;
+    m_capturedLeftSlot = 0;
+    m_asyncSlotInUse = { false, false };
     m_copySRV_sRGB.Reset();
     m_copySRV.Reset();
     m_copyTexture.Reset();
@@ -2395,9 +3006,17 @@ void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
     bool useSeparateStereoTextures,
     const QueuedEnginePass& currentPass,
     const bf1::WeaponBridgeState& weaponState,
-    float dtSeconds)
+    float dtSeconds,
+    ID3D11ShaderResourceView* copySrvUnorm,
+    ID3D11ShaderResourceView* copySrvSrgb,
+    ID3D11ShaderResourceView* leftSrvUnorm,
+    ID3D11ShaderResourceView* leftSrvSrgb,
+    ID3D11ShaderResourceView* rightSrvUnorm,
+    ID3D11ShaderResourceView* rightSrvSrgb,
+    const VRConfig& cfg)
 {
-    if (!m_xrContext || !m_context) return;
+    ID3D11DeviceContext* vrCtx = GetVrContext();
+    if (!m_xrContext || !vrCtx) return;
 
     const bf1::EnginePassKind passKind = currentPass.kind;
 
@@ -2406,10 +3025,10 @@ void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
     hudData.deltaTimeSeconds           = dtSeconds;
     hudData.isDirectHmdMode            = (activeViewMode == VRViewMode::DirectHMD);
     hudData.isInfantryFirstPerson      = (currentPass.cameraKind == bf1::ActiveCameraKind::InfantryFirstPerson);
-    hudData.enableDynamic3DReticle     = m_activeConfig.enableDynamic3DReticle;
-    hudData.enableComfortVignette      = m_activeConfig.enableComfortVignette;
-    hudData.comfortVignetteInnerRadius = m_activeConfig.comfortVignetteInnerRadius;
-    hudData.comfortVignetteOuterRadius = m_activeConfig.comfortVignetteOuterRadius;
+    hudData.enableDynamic3DReticle     = cfg.enableDynamic3DReticle;
+    hudData.enableComfortVignette      = cfg.enableComfortVignette;
+    hudData.comfortVignetteInnerRadius = cfg.comfortVignetteInnerRadius;
+    hudData.comfortVignetteOuterRadius = cfg.comfortVignetteOuterRadius;
     hudData.comfortVignetteRequested   = currentPass.requiresComfortVignette;
     hudData.headWallFadeAlpha          = weaponState.headWallFadeAlpha;
 
@@ -2494,7 +3113,7 @@ void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
     const bool ikbActiveHud = weaponState.inProcessKeyboardActive ||
                               bf1::FrostbiteWeaponBridge::Instance().IsInProcessKeyboardActive();
 
-    hudData.showInHmdDebugPanel = m_activeConfig.showInHmdDebugPanel;
+    hudData.showInHmdDebugPanel = cfg.showInHmdDebugPanel;
     hudData.xrFocused           = m_xrContext->IsSessionFocused();
     hudData.nativeInputActive   = xinputPolledHud || ikbActiveHud || weaponState.nativeBorderInputActive;
     hudData.armIkActive         = weaponState.armIkActive;
@@ -2576,19 +3195,19 @@ void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
         }
     }
 
-    m_hudOverlay.BeginFrame(m_context.Get(), hudData);
+    m_hudOverlay.BeginFrame(vrCtx, hudData);
 
     std::vector<ColorVertex> lineVerts;
     const XMMATRIX cinemaScreenToStage = GetCinemaScreenToStageMatrix();
     if (activeViewMode == VRViewMode::Cinema) {
         // Wave 5.1: Render controller wireframes & 3D laser directly in OpenXR Stage space to match lazy-follow Cinema screen 1:1
-        BuildControllerGeometry(lineVerts, XMMatrixIdentity());
+        BuildControllerGeometry(lineVerts, XMMatrixIdentity(), activeViewMode);
         if (!lineVerts.empty() && m_dynamicLinesVB) {
             D3D11_MAPPED_SUBRESOURCE mapped{};
-            if (SUCCEEDED(m_context->Map(m_dynamicLinesVB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+            if (SUCCEEDED(vrCtx->Map(m_dynamicLinesVB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
                 UINT count = (std::min)(static_cast<UINT>(lineVerts.size()), m_dynamicLinesCapacity);
                 std::memcpy(mapped.pData, lineVerts.data(), sizeof(ColorVertex) * count);
-                m_context->Unmap(m_dynamicLinesVB.Get(), 0);
+                vrCtx->Unmap(m_dynamicLinesVB.Get(), 0);
             }
         }
     }
@@ -2613,36 +3232,36 @@ void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
             vp.Height = static_cast<float>(eyeRes.height);
             vp.MinDepth = 0.0f;
             vp.MaxDepth = 1.0f;
-            m_context->RSSetViewports(1, &vp);
+            vrCtx->RSSetViewports(1, &vp);
 
             ID3D11RenderTargetView* rtv = eyeRes.rtvList[imageIndex].Get();
             ID3D11DepthStencilView* dsv = eyeRes.dsv.Get();
-            m_context->OMSetRenderTargets(1, &rtv, dsv);
-            m_context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+            vrCtx->OMSetRenderTargets(1, &rtv, dsv);
+            vrCtx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
 
             const float darkClear[4] = { 0.01f, 0.01f, 0.015f, 1.0f };
-            m_context->ClearRenderTargetView(rtv, darkClear);
-            m_context->ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+            vrCtx->ClearRenderTargetView(rtv, darkClear);
+            vrCtx->ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
 
             UINT stride = sizeof(ScreenVertex);
             UINT offset = 0;
-            m_context->IASetInputLayout(m_layout.Get());
-            m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            m_context->VSSetShader(m_vs.Get(), nullptr, 0);
-            m_context->VSSetConstantBuffers(0, 1, m_constantBuffer.GetAddressOf());
-            m_context->PSSetShader(m_ps.Get(), nullptr, 0);
-            m_context->PSSetConstantBuffers(0, 1, m_constantBuffer.GetAddressOf());
-            m_context->PSSetSamplers(0, 1, m_samplerState.GetAddressOf());
-            m_context->RSSetState(m_rasterizerState.Get());
-            m_context->OMSetDepthStencilState(m_depthStencilState.Get(), 0);
+            vrCtx->IASetInputLayout(m_layout.Get());
+            vrCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            vrCtx->VSSetShader(m_vs.Get(), nullptr, 0);
+            vrCtx->VSSetConstantBuffers(0, 1, m_constantBuffer.GetAddressOf());
+            vrCtx->PSSetShader(m_ps.Get(), nullptr, 0);
+            vrCtx->PSSetConstantBuffers(0, 1, m_constantBuffer.GetAddressOf());
+            vrCtx->PSSetSamplers(0, 1, m_samplerState.GetAddressOf());
+            vrCtx->RSSetState(m_rasterizerState.Get());
+            vrCtx->OMSetDepthStencilState(m_depthStencilState.Get(), 0);
 
             ScreenConstantBufferData cbData{};
             cbData.uvScaleOffset = XMFLOAT4(1.0f, 1.0f, 0.0f, 0.0f);
 
             const bool useSrgbSrv = m_xrContext->IsSwapchainSRGB();
-            ID3D11ShaderResourceView* copySrv  = (useSrgbSrv && m_copySRV_sRGB)  ? m_copySRV_sRGB.Get()  : m_copySRV.Get();
-            ID3D11ShaderResourceView* leftSrv  = (useSrgbSrv && m_leftSRV_sRGB)  ? m_leftSRV_sRGB.Get()  : m_leftSRV.Get();
-            ID3D11ShaderResourceView* rightSrv = (useSrgbSrv && m_rightSRV_sRGB) ? m_rightSRV_sRGB.Get() : m_rightSRV.Get();
+            ID3D11ShaderResourceView* copySrv  = (useSrgbSrv && copySrvSrgb)  ? copySrvSrgb  : copySrvUnorm;
+            ID3D11ShaderResourceView* leftSrv  = (useSrgbSrv && leftSrvSrgb)  ? leftSrvSrgb  : leftSrvUnorm;
+            ID3D11ShaderResourceView* rightSrv = (useSrgbSrv && rightSrvSrgb) ? rightSrvSrgb : rightSrvUnorm;
 
             if (activeViewMode == VRViewMode::DirectHMD) {
                 cbData.modelViewProjection = XMMatrixIdentity();
@@ -2666,9 +3285,9 @@ void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
                 }
 
                 D3D11_MAPPED_SUBRESOURCE mapped{};
-                if (SUCCEEDED(m_context->Map(m_constantBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+                if (SUCCEEDED(vrCtx->Map(m_constantBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
                     *reinterpret_cast<ScreenConstantBufferData*>(mapped.pData) = cbData;
-                    m_context->Unmap(m_constantBuffer.Get(), 0);
+                    vrCtx->Unmap(m_constantBuffer.Get(), 0);
                 }
 
                 ID3D11ShaderResourceView* eyeSrv = copySrv;
@@ -2676,15 +3295,15 @@ void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
                     eyeSrv = (i == 0) ? leftSrv : rightSrv;
                 }
 
-                m_context->IASetVertexBuffers(0, 1, m_fullscreenVB.GetAddressOf(), &stride, &offset);
-                m_context->IASetIndexBuffer(m_fullscreenIB.Get(), DXGI_FORMAT_R16_UINT, 0);
-                m_context->PSSetShaderResources(0, 1, &eyeSrv);
-                m_context->DrawIndexed(6, 0, 0);
+                vrCtx->IASetVertexBuffers(0, 1, m_fullscreenVB.GetAddressOf(), &stride, &offset);
+                vrCtx->IASetIndexBuffer(m_fullscreenIB.Get(), DXGI_FORMAT_R16_UINT, 0);
+                vrCtx->PSSetShaderResources(0, 1, &eyeSrv);
+                vrCtx->DrawIndexed(6, 0, 0);
 
                 // Overlay 3D Diegetic HUD, 3D Hit-Depth Reticle, Comfort Vignette & Head-in-Wall Fade
                 ID3D11ShaderResourceView* nullSrvPre = nullptr;
-                m_context->PSSetShaderResources(0, 1, &nullSrvPre);
-                m_hudOverlay.RenderForEye(m_context.Get(), views[i], hudData);
+                vrCtx->PSSetShaderResources(0, 1, &nullSrvPre);
+                m_hudOverlay.RenderForEye(vrCtx, views[i], hudData);
             } else {
                 // Wave 5.1: Borderless lazy-follow Cinema screen rendered directly in OpenXR Stage space
                 const XMMATRIX stageFromEye = math::PoseToMatrix(views[i].pose);
@@ -2697,44 +3316,44 @@ void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
                 cbData.borderControl = XMFLOAT4(0.0f, 0.0f, 0.0f, 0.0f); // Borderless!
 
                 D3D11_MAPPED_SUBRESOURCE mapped{};
-                if (SUCCEEDED(m_context->Map(m_constantBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+                if (SUCCEEDED(vrCtx->Map(m_constantBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
                     *reinterpret_cast<ScreenConstantBufferData*>(mapped.pData) = cbData;
-                    m_context->Unmap(m_constantBuffer.Get(), 0);
+                    vrCtx->Unmap(m_constantBuffer.Get(), 0);
                 }
 
-                m_context->IASetVertexBuffers(0, 1, m_screenVB.GetAddressOf(), &stride, &offset);
-                m_context->IASetIndexBuffer(m_screenIB.Get(), DXGI_FORMAT_R16_UINT, 0);
-                m_context->PSSetShaderResources(0, 1, &copySrv);
-                m_context->DrawIndexed(6, 0, 0);
+                vrCtx->IASetVertexBuffers(0, 1, m_screenVB.GetAddressOf(), &stride, &offset);
+                vrCtx->IASetIndexBuffer(m_screenIB.Get(), DXGI_FORMAT_R16_UINT, 0);
+                vrCtx->PSSetShaderResources(0, 1, &copySrv);
+                vrCtx->DrawIndexed(6, 0, 0);
 
                 if (!lineVerts.empty() && m_dynamicLinesVB) {
                     ScreenConstantBufferData lineCb{};
                     lineCb.modelViewProjection = vpStage;
-                    if (SUCCEEDED(m_context->Map(m_constantBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+                    if (SUCCEEDED(vrCtx->Map(m_constantBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
                         *reinterpret_cast<ScreenConstantBufferData*>(mapped.pData) = lineCb;
-                        m_context->Unmap(m_constantBuffer.Get(), 0);
+                        vrCtx->Unmap(m_constantBuffer.Get(), 0);
                     }
 
                     UINT lineStride = sizeof(ColorVertex);
-                    m_context->IASetInputLayout(m_colorLayout.Get());
-                    m_context->IASetVertexBuffers(0, 1, m_dynamicLinesVB.GetAddressOf(), &lineStride, &offset);
-                    m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
-                    m_context->VSSetShader(m_colorVS.Get(), nullptr, 0);
-                    m_context->PSSetShader(m_colorPS.Get(), nullptr, 0);
+                    vrCtx->IASetInputLayout(m_colorLayout.Get());
+                    vrCtx->IASetVertexBuffers(0, 1, m_dynamicLinesVB.GetAddressOf(), &lineStride, &offset);
+                    vrCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+                    vrCtx->VSSetShader(m_colorVS.Get(), nullptr, 0);
+                    vrCtx->PSSetShader(m_colorPS.Get(), nullptr, 0);
 
                     UINT count = (std::min)(static_cast<UINT>(lineVerts.size()), m_dynamicLinesCapacity);
-                    m_context->Draw(count, 0);
+                    vrCtx->Draw(count, 0);
                 }
 
                 if (hudData.showInHmdDebugPanel) {
                     ID3D11ShaderResourceView* nullSrvCin = nullptr;
-                    m_context->PSSetShaderResources(0, 1, &nullSrvCin);
-                    m_hudOverlay.RenderForEye(m_context.Get(), views[i], hudData);
+                    vrCtx->PSSetShaderResources(0, 1, &nullSrvCin);
+                    m_hudOverlay.RenderForEye(vrCtx, views[i], hudData);
                 }
             }
 
             ID3D11ShaderResourceView* nullSrv = nullptr;
-            m_context->PSSetShaderResources(0, 1, &nullSrv);
+            vrCtx->PSSetShaderResources(0, 1, &nullSrv);
 
             XrSwapchainImageReleaseInfo rel{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
             xrReleaseSwapchainImage(eyeRes.swapchain, &rel);
@@ -2769,6 +3388,366 @@ void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
     }
 }
 
+void VRGamePresenter::StartAsyncXrWorker() {
+    if (!m_asyncXrPipelineActive || m_asyncXrThread.joinable()) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_asyncMutex);
+        m_asyncStopRequested = false;
+        m_asyncPacketQueue.clear();
+        m_asyncSlotInUse = { false, false };
+        m_asyncInFlightCount = 0;
+    }
+    m_asyncXrThread = std::thread(&VRGamePresenter::AsyncXrWorkerLoop, this);
+    bf1vr::Log("[VR AsyncXR] Spawned cross-core submission thread TID_XrSubmit (BF1VR_XrSubmit).");
+}
+
+void VRGamePresenter::DrainAsyncXrWorker() {
+    if (!m_asyncXrThread.joinable()) {
+        return;
+    }
+    std::unique_lock<std::mutex> lock(m_asyncMutex);
+    m_asyncSlotFreeCv.wait(lock, [&]() {
+        return (m_asyncPacketQueue.empty() && m_asyncInFlightCount == 0) || m_asyncStopRequested;
+    });
+}
+
+void VRGamePresenter::StopAsyncXrWorker() {
+    if (!m_asyncXrThread.joinable()) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_asyncMutex);
+        m_asyncStopRequested = true;
+    }
+    m_asyncQueueCv.notify_all();
+    m_asyncSlotFreeCv.notify_all();
+    m_asyncXrThread.join();
+    {
+        std::lock_guard<std::mutex> lock(m_asyncMutex);
+        m_asyncPacketQueue.clear();
+        m_asyncSlotInUse = { false, false };
+        m_asyncInFlightCount = 0;
+        m_asyncStopRequested = false;
+    }
+    bf1vr::Log("[VR AsyncXR] Stopped and joined TID_XrSubmit cleanly.");
+}
+
+void VRGamePresenter::AsyncXrWorkerLoop() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    using PFN_SetThreadDescription = HRESULT(WINAPI*)(HANDLE, PCWSTR);
+    if (HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll")) {
+        auto pfnSetDesc = reinterpret_cast<PFN_SetThreadDescription>(
+            GetProcAddress(hKernel32, "SetThreadDescription"));
+        if (pfnSetDesc) {
+            pfnSetDesc(GetCurrentThread(), L"BF1VR_XrSubmit");
+        }
+    }
+
+    while (true) {
+        AsyncXrFramePacket pkt{};
+        {
+            std::unique_lock<std::mutex> lock(m_asyncMutex);
+            m_asyncQueueCv.wait(lock, [&]() {
+                return m_asyncStopRequested || !m_asyncPacketQueue.empty();
+            });
+            if (m_asyncStopRequested && m_asyncPacketQueue.empty()) {
+                break;
+            }
+            pkt = m_asyncPacketQueue.front();
+            m_asyncPacketQueue.pop_front();
+            ++m_asyncInFlightCount;
+        }
+
+        ProcessOpenXrFrame(pkt, true);
+
+        {
+            std::lock_guard<std::mutex> lock(m_asyncMutex);
+            if (pkt.slotIdx < kAsyncSlots) {
+                m_asyncSlotInUse[pkt.slotIdx] = false;
+            }
+            if (m_asyncInFlightCount > 0) {
+                --m_asyncInFlightCount;
+            }
+        }
+        m_asyncSlotFreeCv.notify_all();
+    }
+}
+
+void VRGamePresenter::ProcessOpenXrFrame(const AsyncXrFramePacket& pkt, bool onAsyncWorker) {
+    if (!m_xrContext) return;
+
+    m_activeCameraKind = pkt.activeCameraKind;
+    m_lastLiveLocalEyeHeight = pkt.liveLocalEyeHeight;
+    VRConfig workCfg = pkt.activeConfig;
+
+    bool exitRequested = false;
+    m_xrContext->PollEvents(exitRequested);
+    m_xrSessionRunningAtomic.store(m_xrContext->IsSessionRunning(), std::memory_order_release);
+    m_xrSessionFocusedAtomic.store(m_xrContext->IsSessionFocused(), std::memory_order_release);
+
+    if (exitRequested) {
+        bf1vr::Log("[VR Presenter] Exit requested by OpenXR runtime. Reverting to 2D.");
+        if (onAsyncWorker) {
+            m_asyncExitRequested.store(true, std::memory_order_release);
+        } else {
+            Shutdown();
+        }
+        return;
+    }
+
+    if (!m_xrContext->IsSessionRunning()) {
+        input::VirtualXInputHook::Instance().ClearAllInputs(false);
+        bf1::FrostbiteWeaponBridge::Instance().ReleaseAllInProcessKeys();
+        bf1::FrostbiteWeaponBridge::Instance().SetXInputTurretAuthorityActive(false);
+        std::vector<XrView> emptyViews;
+        const XrPosef idPose{ { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } };
+        PublishPoseSnapshotToMainThread(emptyViews, false, idPose, false, idPose, false, pkt.activeViewMode, workCfg);
+        return;
+    }
+
+    if (pkt.leave3DTransition) {
+        ReleaseHeldGameplayInputs();
+        m_inputMapper.Reset();
+    }
+
+    // 执行本显示周期唯一一次 xrWaitFrame + xrBeginFrame（在 Async 模式下运行于独立核 TID_XrSubmit，0ms 阻塞 TID_Dx!）
+    XrFrameState frameState{ XR_TYPE_FRAME_STATE };
+    LARGE_INTEGER tWaitStart{};
+    QueryPerformanceCounter(&tWaitStart);
+    const bool beginFrameOk = m_xrContext->BeginFrame(frameState);
+    LARGE_INTEGER tWaitEnd{};
+    QueryPerformanceCounter(&tWaitEnd);
+    if (m_qpcFreq.QuadPart > 0 && tWaitEnd.QuadPart > tWaitStart.QuadPart) {
+        const double waitMs =
+            static_cast<double>(tWaitEnd.QuadPart - tWaitStart.QuadPart) * 1000.0 /
+            static_cast<double>(m_qpcFreq.QuadPart);
+        std::lock_guard<std::mutex> perfLock(m_perfMutex);
+        m_perfXrWaitFrameSumMs += waitMs;
+        ++m_perfXrWaitFrameTicks;
+    }
+    if (!beginFrameOk) return;
+
+    m_xrActions->Sync(m_xrContext->GetSession(), m_xrContext->GetAppSpace(), frameState.predictedDisplayTime);
+
+    std::vector<XrView> liveViews;
+    const bool liveViewsLocated = m_xrContext->LocateViews(frameState.predictedDisplayTime, liveViews);
+
+    if (liveViewsLocated && !liveViews.empty()) {
+        const bool recenterReq = m_pendingRecenter.exchange(false, std::memory_order_acq_rel);
+        if (!m_hasHmdRecenter || recenterReq) {
+            PerformHmdRecenter(liveViews, m_hasHmdRecenter ? "requested_recenter" : "initial_auto_recenter");
+        }
+
+        // Wave 4.3: Position-only auto pull-back on vehicle gunner entry / seat switch & continuous 0.18m physical leash
+        const XrPosef centerHmdPose = ComputeCenterHmdPose(liveViews);
+        const bool inLeashedVehicleSeat =
+            (pkt.activeViewMode == VRViewMode::DirectHMD) &&
+            pkt.weaponState.inMountedWeapon &&
+            (!pkt.weaponState.isStationaryMount || pkt.weaponState.isMountedWeaponDamped);
+
+        if (!pkt.weaponState.inMountedWeapon) {
+            m_pendingSeatSwitchSnapPos = false;
+            m_lastMountedSeatToggleSlot = 0;
+            m_lastSwitchVehicleEntryPtr = 0;
+            m_lastSwitchObservedSlot = -1;
+        } else {
+            if ((inLeashedVehicleSeat && !m_prevInLeashedVehicleSeat) || m_pendingSeatSwitchSnapPos) {
+                SnapStagePositionToHmdPreservingYaw(
+                    centerHmdPose,
+                    m_pendingSeatSwitchSnapPos ? "seat_switch_snap" : "vehicle_gunner_entry");
+                m_pendingSeatSwitchSnapPos = false;
+            }
+            if (pkt.activeViewMode == VRViewMode::DirectHMD && pkt.weaponState.isMountedWeaponDamped) {
+                const float dx = centerHmdPose.position.x - m_hmdRecenterStagePos.x;
+                const float dy = centerHmdPose.position.y - m_hmdRecenterStagePos.y;
+                const float dz = centerHmdPose.position.z - m_hmdRecenterStagePos.z;
+                const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                if (dist > 0.18f) {
+                    SnapStagePositionToHmdPreservingYaw(centerHmdPose, "gunner_leash_0.18m");
+                }
+            }
+        }
+        m_prevInLeashedVehicleSeat = inLeashedVehicleSeat;
+
+        UpdateInteraction(
+            m_trackingOrigin.GetWorldFromTracking(),
+            liveViews,
+            pkt.dtSeconds,
+            pkt.weaponState,
+            pkt.activeViewMode,
+            workCfg);
+    }
+
+    // 预测下一显示周期的 HMD 双眼姿态并连同手部/武器输入快照发布给 TID_Client
+    std::vector<XrView> nextTickViews;
+    const XrDuration period = (frameState.predictedDisplayPeriod > 0) ? frameState.predictedDisplayPeriod : 11111111;
+    bool nextLocated = m_xrContext->LocateViews(frameState.predictedDisplayTime + period, nextTickViews);
+    if (!nextLocated && liveViewsLocated) {
+        nextTickViews = liveViews;
+        nextLocated = true;
+    }
+
+    XrPosef rightWeaponPose{ { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } };
+    XrPosef leftHandPose{ { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } };
+    bool rightWeaponTracked = false;
+    bool leftHandTracked = false;
+    if (m_xrActions) {
+        const auto& rg = m_xrActions->GetGripPose(xr::HandIndex::Right);
+        const auto& lg = m_xrActions->GetGripPose(xr::HandIndex::Left);
+        const auto& la = m_xrActions->GetAimPose(xr::HandIndex::Left);
+        if (pkt.weaponState.inMountedWeapon) {
+            const bool lgValid = lg.isActive && lg.isPoseValid;
+            const bool laValid = la.isActive && la.isPoseValid;
+            leftHandTracked = lgValid || laValid;
+            if (leftHandTracked) {
+                const float mountedExtraPitchDeg = (!pkt.weaponState.isMountedWeaponDamped)
+                    ? workCfg.mountedWeaponPitchOffsetDeg
+                    : 0.0f;
+                leftHandPose = input::VRInputMapper::BuildBaseLeftWeaponPose(
+                    lg, la, workCfg, mountedExtraPitchDeg);
+            }
+        } else {
+            leftHandTracked = lg.isActive && lg.isPoseValid;
+            leftHandPose    = lg.pose;
+        }
+        if (m_lastInputOutput.effectiveRightWeaponPoseValid) {
+            rightWeaponTracked = true;
+            rightWeaponPose    = m_lastInputOutput.effectiveRightWeaponPose;
+        } else {
+            rightWeaponTracked = rg.isActive && rg.isPoseValid;
+            rightWeaponPose    = rg.pose;
+        }
+    }
+    PublishPoseSnapshotToMainThread(
+        nextTickViews, nextLocated,
+        rightWeaponPose, rightWeaponTracked,
+        leftHandPose, leftHandTracked,
+        pkt.activeViewMode, workCfg);
+
+    // 选择与被渲染纹理严格对齐的提交投影视图
+    std::vector<XrView> submitViews;
+    bool submitViewsValid = false;
+    if (pkt.activeViewMode == VRViewMode::DirectHMD && pkt.currentPass.hasValidPoses) {
+        submitViews.resize(2, { XR_TYPE_VIEW });
+        if (pkt.useStereoViews) {
+            submitViews[0] = pkt.currentPass.leftView;
+            submitViews[1] = pkt.currentPass.rightView;
+        } else {
+            submitViews[0] = pkt.currentPass.monoCenterView;
+            submitViews[0].fov = pkt.currentPass.leftView.fov;
+            submitViews[1] = pkt.currentPass.monoCenterView;
+            submitViews[1].fov = pkt.currentPass.rightView.fov;
+        }
+        submitViewsValid = true;
+    } else {
+        submitViews = liveViews;
+        submitViewsValid = liveViewsLocated;
+    }
+
+    ID3D11ShaderResourceView* copySrvU  = m_copySRV.Get();
+    ID3D11ShaderResourceView* copySrvS  = m_copySRV_sRGB.Get();
+    ID3D11ShaderResourceView* leftSrvU  = m_leftSRV.Get();
+    ID3D11ShaderResourceView* leftSrvS  = m_leftSRV_sRGB.Get();
+    ID3D11ShaderResourceView* rightSrvU = m_rightSRV.Get();
+    ID3D11ShaderResourceView* rightSrvS = m_rightSRV_sRGB.Get();
+    ID3D11Texture2D* capLeftTex  = m_leftTexture.Get();
+    ID3D11Texture2D* capRightTex = m_rightTexture.Get();
+    ID3D11Texture2D* capCopyTex  = m_copyTexture.Get();
+
+    if (onAsyncWorker && pkt.slotIdx < kAsyncSlots) {
+        const auto& slot = m_asyncSlots[pkt.slotIdx];
+        copySrvU  = pkt.singleBufferInRightTex ? slot.xrRightSRV.Get()      : slot.xrLeftSRV.Get();
+        copySrvS  = pkt.singleBufferInRightTex ? slot.xrRightSRV_sRGB.Get() : slot.xrLeftSRV_sRGB.Get();
+        leftSrvU  = slot.xrLeftSRV.Get();
+        leftSrvS  = slot.xrLeftSRV_sRGB.Get();
+        rightSrvU = slot.xrRightSRV.Get();
+        rightSrvS = slot.xrRightSRV_sRGB.Get();
+        capLeftTex  = slot.xrLeftTex.Get();
+        capRightTex = slot.xrRightTex.Get();
+        capCopyTex  = pkt.singleBufferInRightTex ? slot.xrRightTex.Get() : slot.xrLeftTex.Get();
+
+        // Pure GPU-queue wait on Frostbite's CopyResource completion (0ms CPU stall!)
+        if (m_xrContext4 && m_xrFence && pkt.fenceValue > 0) {
+            m_xrContext4->Wait(m_xrFence.Get(), pkt.fenceValue);
+        }
+    }
+
+    LARGE_INTEGER tSubmitStart{};
+    QueryPerformanceCounter(&tSubmitStart);
+    CompositeAndSubmitOpenXRFrame(
+        frameState,
+        submitViews,
+        submitViewsValid,
+        pkt.activeViewMode,
+        pkt.useSeparateStereoTextures,
+        pkt.currentPass,
+        pkt.weaponState,
+        pkt.dtSeconds,
+        copySrvU, copySrvS,
+        leftSrvU, leftSrvS,
+        rightSrvU, rightSrvS,
+        workCfg);
+    LARGE_INTEGER tSubmitEnd{};
+    QueryPerformanceCounter(&tSubmitEnd);
+    if (m_qpcFreq.QuadPart > 0 && tSubmitEnd.QuadPart > tSubmitStart.QuadPart) {
+        const double submitMs =
+            static_cast<double>(tSubmitEnd.QuadPart - tSubmitStart.QuadPart) * 1000.0 /
+            static_cast<double>(m_qpcFreq.QuadPart);
+        std::lock_guard<std::mutex> perfLock(m_perfMutex);
+        m_perfXrSubmitEndSumMs += submitMs;
+        ++m_perfXrSubmitEndTicks;
+    }
+
+    // 发布双向遥测快照（共享内存 + 450 帧环形缓冲）并处理待执行的双眼黑匣子抓拍
+    {
+        telemetry::TelemetryFrameSample tel{};
+        tel.frameIndex             = pkt.presentCount;
+        tel.dtSeconds              = pkt.dtSeconds;
+        tel.renderWidth            = pkt.screenWidth;
+        tel.renderHeight           = pkt.screenHeight;
+        tel.xrSessionState         = static_cast<uint32_t>(m_xrContext->GetSessionState());
+        tel.xrRunning              = m_xrContext->IsSessionRunning();
+        tel.xrFocused              = m_xrContext->IsSessionFocused();
+        tel.viewMode               = (pkt.activeViewMode == VRViewMode::DirectHMD) ? 1u : 0u;
+        tel.enabledXrExtensions    = m_xrContext->GetEnabledExtensions();
+        tel.liveButtonBits         = m_lastLiveButtonBits;
+        tel.hmdPose                = ComputeCenterHmdPose(liveViews);
+        tel.leftHandPose           = leftHandPose;
+        tel.rightHandPose          = rightWeaponPose;
+        tel.inputOutput            = m_lastInputOutput;
+        tel.weaponState            = pkt.weaponState;
+        {
+            const bool xinputPolledTel = input::VirtualXInputHook::Instance().IsInstalled() &&
+                                         input::VirtualXInputHook::Instance().IsActivelyPolledByEngine();
+            const bool ikbActiveTel = pkt.weaponState.inProcessKeyboardActive ||
+                                      bf1::FrostbiteWeaponBridge::Instance().IsInProcessKeyboardActive();
+            tel.weaponState.nativeBorderInputActive =
+                tel.weaponState.nativeBorderInputActive || xinputPolledTel || ikbActiveTel;
+        }
+        tel.config                 = workCfg;
+        tel.lastActionName         = m_lastTriggeredActionName;
+        tel.scancodePulsesEmitted  = m_scanCodeQueue.TotalPulsesEmitted();
+        if (m_xrActions) {
+            tel.leftInteractionProfile  = m_xrActions->GetActiveInteractionProfile(xr::HandIndex::Left);
+            tel.rightInteractionProfile = m_xrActions->GetActiveInteractionProfile(xr::HandIndex::Right);
+            const auto& li = m_xrActions->GetInputState(xr::HandIndex::Left);
+            const auto& ri = m_xrActions->GetInputState(xr::HandIndex::Right);
+            tel.leftStick    = li.thumbstick;
+            tel.rightStick   = ri.thumbstick;
+            tel.leftTrigger  = li.trigger;
+            tel.leftGrip     = li.grip;
+            tel.rightTrigger = ri.trigger;
+            tel.rightGrip    = ri.grip;
+        }
+        m_telemetryServer.PublishFrameSample(tel);
+        m_telemetryServer.ServicePendingCaptureOnDxThread(
+            GetVrDevice(), GetVrContext(),
+            capLeftTex, capRightTex, capCopyTex);
+    }
+}
+
 bool VRGamePresenter::OnPresent(IDXGISwapChain* swapChain) {
     ++m_presentCount;
 
@@ -2776,20 +3755,69 @@ bool VRGamePresenter::OnPresent(IDXGISwapChain* swapChain) {
 
     // ==== 分支 A：同 Tick 双遍真立体渲染的左眼首遍 (StereoLeft, Pass 0 / 2) ====
     if (currentPass.kind == bf1::EnginePassKind::StereoLeft && IsOpenXRRunning()) {
+        LARGE_INTEGER tCapStart{};
+        QueryPerformanceCounter(&tCapStart);
         if (m_context) {
             ComPtr<ID3D11Texture2D> backBuffer;
             if (SUCCEEDED(swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer))) && backBuffer) {
                 D3D11_TEXTURE2D_DESC bbDesc{};
                 backBuffer->GetDesc(&bbDesc);
-                if (!m_leftTexture || bbDesc.Width != m_screenWidth || bbDesc.Height != m_screenHeight) {
-                    CreateScreenResources(bbDesc.Width, bbDesc.Height, bbDesc.Format);
-                }
-                if (m_leftTexture) {
-                    m_context->CopyResource(m_leftTexture.Get(), backBuffer.Get());
-                    m_hasLeftEyeCapture = true;
-                    m_capturedLeftPairId = currentPass.pairId;
+                if (m_asyncXrPipelineActive) {
+                    // Wave 9.2: Strictly bound WDDM GPU queue depth to <= 1 dual-eye frame before starting Eye 0
+                    PaceGpuInFlightDepth();
+
+                    const uint32_t writeSlot = m_asyncWriteSlot;
+                    // Wait ONLY if this exact double-buffered slot is still being blitted by TID_XrSubmit
+                    {
+                        LARGE_INTEGER tWaitS{};
+                        QueryPerformanceCounter(&tWaitS);
+                        std::unique_lock<std::mutex> lock(m_asyncMutex);
+                        m_asyncSlotFreeCv.wait(lock, [&]() {
+                            return !m_asyncSlotInUse[writeSlot] || m_asyncStopRequested;
+                        });
+                        LARGE_INTEGER tWaitE{};
+                        QueryPerformanceCounter(&tWaitE);
+                        if (m_qpcFreq.QuadPart > 0 && tWaitE.QuadPart > tWaitS.QuadPart) {
+                            const double wMs =
+                                static_cast<double>(tWaitE.QuadPart - tWaitS.QuadPart) * 1000.0 /
+                                static_cast<double>(m_qpcFreq.QuadPart);
+                            std::lock_guard<std::mutex> perfLock(m_perfMutex);
+                            m_perfDxDispatchWaitSumMs += wMs;
+                        }
+                    }
+                    if (!m_asyncSlots[writeSlot].gameLeftTex ||
+                        bbDesc.Width != m_screenWidth || bbDesc.Height != m_screenHeight)
+                    {
+                        CreateScreenResources(bbDesc.Width, bbDesc.Height, bbDesc.Format);
+                    }
+                    const uint32_t activeSlot = m_asyncWriteSlot;
+                    if (m_asyncSlots[activeSlot].gameLeftTex) {
+                        m_context->CopyResource(m_asyncSlots[activeSlot].gameLeftTex.Get(), backBuffer.Get());
+                        m_hasLeftEyeCapture = true;
+                        m_capturedLeftPairId = currentPass.pairId;
+                        m_capturedLeftSlot = activeSlot;
+                    }
+                } else {
+                    if (!m_leftTexture || bbDesc.Width != m_screenWidth || bbDesc.Height != m_screenHeight) {
+                        CreateScreenResources(bbDesc.Width, bbDesc.Height, bbDesc.Format);
+                    }
+                    if (m_leftTexture) {
+                        m_context->CopyResource(m_leftTexture.Get(), backBuffer.Get());
+                        m_hasLeftEyeCapture = true;
+                        m_capturedLeftPairId = currentPass.pairId;
+                    }
                 }
             }
+        }
+        LARGE_INTEGER tCapEnd{};
+        QueryPerformanceCounter(&tCapEnd);
+        if (m_qpcFreq.QuadPart > 0 && tCapEnd.QuadPart > tCapStart.QuadPart) {
+            const double capMs =
+                static_cast<double>(tCapEnd.QuadPart - tCapStart.QuadPart) * 1000.0 /
+                static_cast<double>(m_qpcFreq.QuadPart);
+            std::lock_guard<std::mutex> perfLock(m_perfMutex);
+            m_perfEye0CapSumMs += capMs;
+            ++m_perfEye0CapTicks;
         }
         return false;
     }
@@ -2852,54 +3880,186 @@ bool VRGamePresenter::OnPresent(IDXGISwapChain* swapChain) {
 
     if (!m_xrContext || !m_context) return true;
 
-    m_pipelineProbe.OnPresentCaptured(swapChain, m_context.Get());
-
-    bool exitRequested = false;
-    m_xrContext->PollEvents(exitRequested);
-    if (exitRequested) {
-        bf1vr::Log("[VR Presenter] Exit requested by OpenXR runtime. Reverting to 2D.");
+    if (m_asyncExitRequested.exchange(false, std::memory_order_acq_rel)) {
         Shutdown();
         return true;
     }
 
-    if (!m_xrContext->IsSessionRunning()) {
+    m_pipelineProbe.OnPresentCaptured(swapChain, m_context.Get());
+
+    // 处理来自 TID_Main 实时 3D 相机切换的事件通知
+    bool enter3D = false;
+    bool leave3D = false;
+    bf1::ActiveCameraKind sharedCamKind = bf1::ActiveCameraKind::NoneOrMenu;
+    float sharedEyeHeight = 1.56f;
+    {
+        std::lock_guard<std::mutex> lock(m_syncMutex);
+        enter3D = m_pendingEnter3DTransition;
+        leave3D = m_pendingLeave3DTransition;
+        m_pendingEnter3DTransition = false;
+        m_pendingLeave3DTransition = false;
+        sharedCamKind = m_sharedActiveCameraKind;
+        sharedEyeHeight = m_sharedLiveLocalEyeHeight;
+    }
+    if (enter3D) {
+        m_pendingRecenter.store(true, std::memory_order_release);
+        ReclaimGameWindowForeground(true);
+        bf1vr::Log("[VR Mode] Real-time 3D camera active -> Engaging DirectHMD True Stereo (" +
+                   std::string(StereoModeToString(m_preferredStereoMode)) + ").");
+    }
+    if (leave3D) {
         ReleaseVrCursorClip();
-        input::VirtualXInputHook::Instance().ClearAllInputs(false);
-        bf1::FrostbiteWeaponBridge::Instance().ReleaseAllInProcessKeys();
-        bf1::FrostbiteWeaponBridge::Instance().SetXInputTurretAuthorityActive(false);
-        std::vector<XrView> emptyViews;
-        const XrPosef idPose{ { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } };
-        PublishPoseSnapshotToMainThread(emptyViews, false, idPose, false, idPose, false);
+        bf1vr::Log("[VR Mode] Menu / Bink movie active -> Auto-switching to Cinema floating screen.");
+    }
+
+    // 计算本帧交互 dt
+    float dtSeconds = 1.0f / 90.0f;
+    LARGE_INTEGER nowQpc{};
+    QueryPerformanceCounter(&nowQpc);
+    if (m_lastInteractionQpc.QuadPart != 0 && m_qpcFreq.QuadPart != 0) {
+        dtSeconds = static_cast<float>(
+            static_cast<double>(nowQpc.QuadPart - m_lastInteractionQpc.QuadPart) /
+            static_cast<double>(m_qpcFreq.QuadPart));
+        dtSeconds = std::clamp(dtSeconds, 0.001f, 0.05f);
+    }
+    m_lastInteractionQpc = nowQpc;
+
+    const bf1::WeaponBridgeState weaponState = bf1::FrostbiteWeaponBridge::Instance().GetLastState();
+
+    // ==== Wave 9: Cross-Core Pipelined Async OpenXR Submission (TID_Dx -> GPU Fence -> TID_XrSubmit) ====
+    if (m_asyncXrPipelineActive && m_asyncXrThread.joinable()) {
+        // Wave 9.2: Enforce 1-frame-in-flight GPU cap for single-pass frames (no-op if StereoLeft already paced this frame)
+        PaceGpuInFlightDepth();
+
+        LARGE_INTEGER tDxWaitStart{};
+        QueryPerformanceCounter(&tDxWaitStart);
+
+        uint32_t writeSlot = m_asyncWriteSlot;
+        {
+            std::unique_lock<std::mutex> lock(m_asyncMutex);
+            m_asyncSlotFreeCv.wait(lock, [&]() {
+                return !m_asyncSlotInUse[writeSlot] || m_asyncStopRequested;
+            });
+        }
+
+        VRViewMode activeViewMode = VRViewMode::Cinema;
+        bool useSeparateStereoTextures = false;
+        bool useStereoViews = false;
+        bool singleBufferInRightTex = false;
+
+        ComPtr<ID3D11Texture2D> backBuffer;
+        if (SUCCEEDED(swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer))) && backBuffer) {
+            D3D11_TEXTURE2D_DESC bbDesc{};
+            backBuffer->GetDesc(&bbDesc);
+            if (!m_asyncSlots[writeSlot].gameLeftTex ||
+                bbDesc.Width != m_screenWidth || bbDesc.Height != m_screenHeight)
+            {
+                CreateScreenResources(bbDesc.Width, bbDesc.Height, bbDesc.Format);
+                writeSlot = m_asyncWriteSlot;
+            }
+
+            auto& slot = m_asyncSlots[writeSlot];
+            if (currentPass.kind == bf1::EnginePassKind::StereoSplitSBS ||
+                currentPass.kind == bf1::EnginePassKind::StereoSplitTB)
+            {
+                activeViewMode = VRViewMode::DirectHMD;
+                if (slot.gameLeftTex) m_context->CopyResource(slot.gameLeftTex.Get(), backBuffer.Get());
+                useSeparateStereoTextures = false;
+                useStereoViews = true;
+                m_hasStereoEyeFrames = true;
+                m_hasLeftEyeCapture = false;
+            } else if (currentPass.kind == bf1::EnginePassKind::StereoRight) {
+                activeViewMode = VRViewMode::DirectHMD;
+                // Wave 9.2: Single right-eye copy (zero redundant second 71.6 MB CopyResource!)
+                if (slot.gameRightTex) m_context->CopyResource(slot.gameRightTex.Get(), backBuffer.Get());
+                useSeparateStereoTextures =
+                    m_hasLeftEyeCapture &&
+                    (m_capturedLeftPairId == currentPass.pairId) &&
+                    (m_capturedLeftSlot == writeSlot);
+                singleBufferInRightTex = !useSeparateStereoTextures;
+                useStereoViews = useSeparateStereoTextures;
+                m_hasStereoEyeFrames = useSeparateStereoTextures;
+                m_hasLeftEyeCapture = false;
+            } else if (currentPass.kind == bf1::EnginePassKind::Mono6DoF) {
+                activeViewMode = VRViewMode::DirectHMD;
+                if (slot.gameLeftTex) m_context->CopyResource(slot.gameLeftTex.Get(), backBuffer.Get());
+                useSeparateStereoTextures = false;
+                useStereoViews = false;
+                m_hasStereoEyeFrames = false;
+                m_hasLeftEyeCapture = false;
+            } else {
+                activeViewMode = VRViewMode::Cinema;
+                if (slot.gameLeftTex) m_context->CopyResource(slot.gameLeftTex.Get(), backBuffer.Get());
+                useSeparateStereoTextures = false;
+                useStereoViews = false;
+                m_hasStereoEyeFrames = false;
+                m_hasLeftEyeCapture = false;
+            }
+        }
+
+        // Pure GPU-side fence signal + Flush so WDDM immediately schedules TID_XrSubmit's GPU wait!
+        const uint64_t fenceVal = ++m_sharedFenceValue;
+        if (m_gameContext4 && m_gameFence) {
+            m_gameContext4->Signal(m_gameFence.Get(), fenceVal);
+            m_context->Flush();
+        }
+
+        m_viewMode = activeViewMode;
+        if (activeViewMode == VRViewMode::DirectHMD) {
+            m_continuousCinemaFrames = 0;
+            SyncWindowToSteamVrResolution(swapChain);
+        } else {
+            if (m_continuousCinemaFrames < 1000) {
+                ++m_continuousCinemaFrames;
+            }
+            constexpr uint32_t kCinemaRestoreWindowFrames = 90;
+            if (m_hasSavedDesktopWindowRect && m_continuousCinemaFrames >= kCinemaRestoreWindowFrames) {
+                RestoreDesktopWindowRect("continuous_cinema_90_frames");
+            }
+        }
+        EnsureGameWindowFocusedAndCursorLocked();
+
+        AsyncXrFramePacket pkt{};
+        pkt.slotIdx                   = writeSlot;
+        pkt.fenceValue                = fenceVal;
+        pkt.activeViewMode            = activeViewMode;
+        pkt.useSeparateStereoTextures = useSeparateStereoTextures;
+        pkt.useStereoViews            = useStereoViews;
+        pkt.singleBufferInRightTex    = singleBufferInRightTex;
+        pkt.currentPass               = currentPass;
+        pkt.weaponState               = weaponState;
+        pkt.activeConfig              = m_activeConfig;
+        pkt.dtSeconds                 = dtSeconds;
+        pkt.presentCount              = m_presentCount;
+        pkt.screenWidth               = m_screenWidth;
+        pkt.screenHeight              = m_screenHeight;
+        pkt.enter3DTransition         = enter3D;
+        pkt.leave3DTransition         = leave3D;
+        pkt.activeCameraKind          = sharedCamKind;
+        pkt.liveLocalEyeHeight        = sharedEyeHeight;
+
+        {
+            std::lock_guard<std::mutex> lock(m_asyncMutex);
+            m_asyncSlotInUse[writeSlot] = true;
+            m_asyncPacketQueue.push_back(std::move(pkt));
+        }
+        m_asyncWriteSlot = (writeSlot + 1u) % kAsyncSlots;
+        m_asyncQueueCv.notify_one();
+
+        LARGE_INTEGER tDxWaitEnd{};
+        QueryPerformanceCounter(&tDxWaitEnd);
+        if (m_qpcFreq.QuadPart > 0 && tDxWaitEnd.QuadPart > tDxWaitStart.QuadPart) {
+            const double dxDispatchMs =
+                static_cast<double>(tDxWaitEnd.QuadPart - tDxWaitStart.QuadPart) * 1000.0 /
+                static_cast<double>(m_qpcFreq.QuadPart);
+            std::lock_guard<std::mutex> perfLock(m_perfMutex);
+            m_perfDxDispatchWaitSumMs += dxDispatchMs;
+            ++m_perfDxDispatchWaitTicks;
+        }
         return true;
     }
 
-    // 处理来自 TID_Main 实时 3D 相机切换的事件通知
-    {
-        bool enter3D = false;
-        bool leave3D = false;
-        {
-            std::lock_guard<std::mutex> lock(m_syncMutex);
-            enter3D = m_pendingEnter3DTransition;
-            leave3D = m_pendingLeave3DTransition;
-            m_pendingEnter3DTransition = false;
-            m_pendingLeave3DTransition = false;
-            m_activeCameraKind = m_sharedActiveCameraKind;
-            m_lastLiveLocalEyeHeight = m_sharedLiveLocalEyeHeight;
-        }
-        if (enter3D) {
-            m_pendingRecenter = true;
-            ReclaimGameWindowForeground(true);
-            bf1vr::Log("[VR Mode] Real-time 3D camera active -> Engaging DirectHMD True Stereo (" +
-                       std::string(StereoModeToString(m_preferredStereoMode)) + ").");
-        }
-        if (leave3D) {
-            ReleaseHeldGameplayInputs();
-            ReleaseVrCursorClip();
-            m_inputMapper.Reset();
-            bf1vr::Log("[VR Mode] Menu / Bink movie active -> Auto-switching to Cinema floating screen.");
-        }
-    }
-
+    // ==== Synchronous Single-Device Fallback Path ====
     D3D11StateScope stateScope(m_context.Get());
 
     VRViewMode activeViewMode = VRViewMode::Cinema;
@@ -2959,10 +4119,6 @@ bool VRGamePresenter::OnPresent(IDXGISwapChain* swapChain) {
     }
 
     m_viewMode = activeViewMode;
-
-    // Wave 6: 在 DirectHMD 3D 实机渲染期间将窗口化 HWND 严格 1:1 锁步调整至 SteamVR 单眼推荐分辨率
-    // (如 PICO 4 4232x4232 或任意非 1:1 头显尺寸，突破桌面分辨率上限并与寒霜 G-Buffer/DSV 100% 同步)；
-    // 回到 Cinema 模式后需连续保持 >= 90 帧（确认真正返回前端主菜单）才恢复原始桌面窗口，杜绝窗口闪烁震荡。
     if (activeViewMode == VRViewMode::DirectHMD) {
         m_continuousCinemaFrames = 0;
         SyncWindowToSteamVrResolution(swapChain);
@@ -2975,201 +4131,32 @@ bool VRGamePresenter::OnPresent(IDXGISwapChain* swapChain) {
             RestoreDesktopWindowRect("continuous_cinema_90_frames");
         }
     }
-
-    // DirectHMD + OpenXR 聚焦期间自动维持游戏窗口前台焦点并启用客户区光标围栏；离开/失焦立即释放
     EnsureGameWindowFocusedAndCursorLocked();
 
-    // 计算本帧交互 dt
-    float dtSeconds = 1.0f / 90.0f;
-    LARGE_INTEGER nowQpc{};
-    QueryPerformanceCounter(&nowQpc);
-    if (m_lastInteractionQpc.QuadPart != 0 && m_qpcFreq.QuadPart != 0) {
-        dtSeconds = static_cast<float>(
-            static_cast<double>(nowQpc.QuadPart - m_lastInteractionQpc.QuadPart) /
-            static_cast<double>(m_qpcFreq.QuadPart));
-        dtSeconds = std::clamp(dtSeconds, 0.001f, 0.05f);
-    }
-    m_lastInteractionQpc = nowQpc;
+    AsyncXrFramePacket syncPkt{};
+    syncPkt.slotIdx                   = 0;
+    syncPkt.fenceValue                = 0;
+    syncPkt.activeViewMode            = activeViewMode;
+    syncPkt.useSeparateStereoTextures = useSeparateStereoTextures;
+    syncPkt.useStereoViews            = useStereoViews;
+    syncPkt.currentPass               = currentPass;
+    syncPkt.weaponState               = weaponState;
+    syncPkt.activeConfig              = m_activeConfig;
+    syncPkt.dtSeconds                 = dtSeconds;
+    syncPkt.presentCount              = m_presentCount;
+    syncPkt.screenWidth               = m_screenWidth;
+    syncPkt.screenHeight              = m_screenHeight;
+    syncPkt.enter3DTransition         = enter3D;
+    syncPkt.leave3DTransition         = leave3D;
+    syncPkt.activeCameraKind          = sharedCamKind;
+    syncPkt.liveLocalEyeHeight        = sharedEyeHeight;
 
-    // 线程安全读取最新武器/士兵/HUD 状态快照
-    const bf1::WeaponBridgeState weaponState = bf1::FrostbiteWeaponBridge::Instance().GetLastState();
-
-    // TID_Dx 独占执行本显示周期唯一一次 xrWaitFrame + xrBeginFrame
-    XrFrameState frameState{ XR_TYPE_FRAME_STATE };
-    if (!m_xrContext->BeginFrame(frameState)) return true;
-
-    m_xrActions->Sync(m_xrContext->GetSession(), m_xrContext->GetAppSpace(), frameState.predictedDisplayTime);
-
-    std::vector<XrView> liveViews;
-    const bool liveViewsLocated = m_xrContext->LocateViews(frameState.predictedDisplayTime, liveViews);
-
-    if (liveViewsLocated && !liveViews.empty()) {
-        if (!m_hasHmdRecenter || m_pendingRecenter) {
-            PerformHmdRecenter(liveViews, m_hasHmdRecenter ? "requested_recenter" : "initial_auto_recenter");
-        }
-
-        // Wave 4.3: Position-only auto pull-back on vehicle gunner entry / seat switch & continuous 0.18m physical leash
-        const XrPosef centerHmdPose = ComputeCenterHmdPose(liveViews);
-        const bool inLeashedVehicleSeat =
-            (activeViewMode == VRViewMode::DirectHMD) &&
-            weaponState.inMountedWeapon &&
-            (!weaponState.isStationaryMount || weaponState.isMountedWeaponDamped);
-
-        if (!weaponState.inMountedWeapon) {
-            m_pendingSeatSwitchSnapPos = false;
-            m_lastMountedSeatToggleSlot = 0;
-            m_lastSwitchVehicleEntryPtr = 0;
-            m_lastSwitchObservedSlot = -1;
-        } else {
-            if ((inLeashedVehicleSeat && !m_prevInLeashedVehicleSeat) || m_pendingSeatSwitchSnapPos) {
-                SnapStagePositionToHmdPreservingYaw(
-                    centerHmdPose,
-                    m_pendingSeatSwitchSnapPos ? "seat_switch_snap" : "vehicle_gunner_entry");
-                m_pendingSeatSwitchSnapPos = false;
-            }
-            if (activeViewMode == VRViewMode::DirectHMD && weaponState.isMountedWeaponDamped) {
-                const float dx = centerHmdPose.position.x - m_hmdRecenterStagePos.x;
-                const float dy = centerHmdPose.position.y - m_hmdRecenterStagePos.y;
-                const float dz = centerHmdPose.position.z - m_hmdRecenterStagePos.z;
-                const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-                if (dist > 0.18f) {
-                    SnapStagePositionToHmdPreservingYaw(centerHmdPose, "gunner_leash_0.18m");
-                }
-            }
-        }
-        m_prevInLeashedVehicleSeat = inLeashedVehicleSeat;
-
-        UpdateInteraction(m_trackingOrigin.GetWorldFromTracking(), liveViews, dtSeconds, weaponState);
-    }
-
-    // 预测下一显示周期的 HMD 双眼姿态并连同手部/武器输入快照发布给 TID_Client
-    std::vector<XrView> nextTickViews;
-    const XrDuration period = (frameState.predictedDisplayPeriod > 0) ? frameState.predictedDisplayPeriod : 11111111;
-    bool nextLocated = m_xrContext->LocateViews(frameState.predictedDisplayTime + period, nextTickViews);
-    if (!nextLocated && liveViewsLocated) {
-        nextTickViews = liveViews;
-        nextLocated = true;
-    }
-
-    XrPosef rightWeaponPose{ { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } };
-    XrPosef leftHandPose{ { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } };
-    bool rightWeaponTracked = false;
-    bool leftHandTracked = false;
-    if (m_xrActions) {
-        const auto& rg = m_xrActions->GetGripPose(xr::HandIndex::Right);
-        const auto& lg = m_xrActions->GetGripPose(xr::HandIndex::Left);
-        const auto& la = m_xrActions->GetAimPose(xr::HandIndex::Left);
-        if (weaponState.inMountedWeapon) {
-            // Wave 4.3 / 4.4: Unify left-hand natural barrel pitch (-45 deg + mountedExtraPitchDeg) with right hand
-            const bool lgValid = lg.isActive && lg.isPoseValid;
-            const bool laValid = la.isActive && la.isPoseValid;
-            leftHandTracked = lgValid || laValid;
-            if (leftHandTracked) {
-                const float mountedExtraPitchDeg = (!weaponState.isMountedWeaponDamped)
-                    ? m_activeConfig.mountedWeaponPitchOffsetDeg
-                    : 0.0f;
-                leftHandPose = input::VRInputMapper::BuildBaseLeftWeaponPose(
-                    lg, la, m_activeConfig, mountedExtraPitchDeg);
-            }
-        } else {
-            // Preserve infantry free-left-hand palm bone orientation 100%
-            leftHandTracked = lg.isActive && lg.isPoseValid;
-            leftHandPose    = lg.pose;
-        }
-        if (m_lastInputOutput.effectiveRightWeaponPoseValid) {
-            rightWeaponTracked = true;
-            rightWeaponPose    = m_lastInputOutput.effectiveRightWeaponPose;
-        } else {
-            rightWeaponTracked = rg.isActive && rg.isPoseValid;
-            rightWeaponPose    = rg.pose;
-        }
-    }
-    PublishPoseSnapshotToMainThread(
-        nextTickViews, nextLocated,
-        rightWeaponPose, rightWeaponTracked,
-        leftHandPose, leftHandTracked);
-
-    // 选择与被渲染纹理严格对齐的提交投影视图
-    std::vector<XrView> submitViews;
-    bool submitViewsValid = false;
-    if (activeViewMode == VRViewMode::DirectHMD && currentPass.hasValidPoses) {
-        submitViews.resize(2, { XR_TYPE_VIEW });
-        if (useStereoViews) {
-            submitViews[0] = currentPass.leftView;
-            submitViews[1] = currentPass.rightView;
-        } else {
-            submitViews[0] = currentPass.monoCenterView;
-            submitViews[0].fov = currentPass.leftView.fov;
-            submitViews[1] = currentPass.monoCenterView;
-            submitViews[1].fov = currentPass.rightView.fov;
-        }
-        submitViewsValid = true;
-    } else {
-        submitViews = liveViews;
-        submitViewsValid = liveViewsLocated;
-    }
-
-    CompositeAndSubmitOpenXRFrame(
-        frameState,
-        submitViews,
-        submitViewsValid,
-        activeViewMode,
-        useSeparateStereoTextures,
-        currentPass,
-        weaponState,
-        dtSeconds);
-
-    // 发布双向遥测快照（共享内存 + 450 帧环形缓冲）并处理待执行的双眼黑匣子抓拍
-    {
-        telemetry::TelemetryFrameSample tel{};
-        tel.frameIndex             = m_presentCount;
-        tel.dtSeconds              = dtSeconds;
-        tel.renderWidth            = m_screenWidth;
-        tel.renderHeight           = m_screenHeight;
-        tel.xrSessionState         = static_cast<uint32_t>(m_xrContext->GetSessionState());
-        tel.xrRunning              = m_xrContext->IsSessionRunning();
-        tel.xrFocused              = m_xrContext->IsSessionFocused();
-        tel.viewMode               = (activeViewMode == VRViewMode::DirectHMD) ? 1u : 0u;
-        tel.enabledXrExtensions    = m_xrContext->GetEnabledExtensions();
-        tel.liveButtonBits         = m_lastLiveButtonBits;
-        tel.hmdPose                = ComputeCenterHmdPose(liveViews);
-        tel.leftHandPose           = leftHandPose;
-        tel.rightHandPose          = rightWeaponPose;
-        tel.inputOutput            = m_lastInputOutput;
-        tel.weaponState            = weaponState;
-        {
-            const bool xinputPolledTel = input::VirtualXInputHook::Instance().IsInstalled() &&
-                                         input::VirtualXInputHook::Instance().IsActivelyPolledByEngine();
-            const bool ikbActiveTel = weaponState.inProcessKeyboardActive ||
-                                      bf1::FrostbiteWeaponBridge::Instance().IsInProcessKeyboardActive();
-            tel.weaponState.nativeBorderInputActive =
-                tel.weaponState.nativeBorderInputActive || xinputPolledTel || ikbActiveTel;
-        }
-        tel.config                 = m_activeConfig;
-        tel.lastActionName         = m_lastTriggeredActionName;
-        tel.scancodePulsesEmitted  = m_scanCodeQueue.TotalPulsesEmitted();
-        if (m_xrActions) {
-            tel.leftInteractionProfile  = m_xrActions->GetActiveInteractionProfile(xr::HandIndex::Left);
-            tel.rightInteractionProfile = m_xrActions->GetActiveInteractionProfile(xr::HandIndex::Right);
-            const auto& li = m_xrActions->GetInputState(xr::HandIndex::Left);
-            const auto& ri = m_xrActions->GetInputState(xr::HandIndex::Right);
-            tel.leftStick    = li.thumbstick;
-            tel.rightStick   = ri.thumbstick;
-            tel.leftTrigger  = li.trigger;
-            tel.leftGrip     = li.grip;
-            tel.rightTrigger = ri.trigger;
-            tel.rightGrip    = ri.grip;
-        }
-        m_telemetryServer.PublishFrameSample(tel);
-        m_telemetryServer.ServicePendingCaptureOnDxThread(
-            m_device.Get(), m_context.Get(),
-            m_leftTexture.Get(), m_rightTexture.Get(), m_copyTexture.Get());
-    }
-
+    ProcessOpenXrFrame(syncPkt, false);
     return true;
 }
 
 void VRGamePresenter::Shutdown() {
+    StopAsyncXrWorker();
     m_telemetryServer.Stop();
     bf1::FrostbiteGameRendererHook::Uninstall();
     bf1::FrostbiteWeaponBridge::Instance().SetXInputTurretAuthorityActive(false);
@@ -3177,6 +4164,7 @@ void VRGamePresenter::Shutdown() {
     bf1::FrostbiteWeaponBridge::Instance().Shutdown();
     input::VirtualXInputHook::Instance().Shutdown();
     ReleaseHeldGameplayInputs();
+    ResetCinemaInteractionState(true);
     ReleaseVrCursorClip();
     if (m_immDisabledByVr && m_hWnd && IsWindow(m_hWnd)) {
         ImmAssociateContext(m_hWnd, m_savedImmContext);
@@ -3207,6 +4195,8 @@ void VRGamePresenter::Shutdown() {
         m_sharedPendingGrenadeQuickThrow = false;
         m_sharedWorldPickupHoldActive = false;
         m_sharedWorldPickupPreAlignHand = 0;
+        m_sharedUnlockEngineMultithreading = true;
+        m_sharedReuseLeftEyeSunShadows = true;
     }
 
     m_cinemaPoseInitialized = false;
@@ -3225,6 +4215,19 @@ void VRGamePresenter::Shutdown() {
     m_desiredVrHeight = 0;
     m_computedEngineResScale = 1.0f;
     m_continuousCinemaFrames = 0;
+    {
+        std::lock_guard<std::mutex> perfLock(m_perfMutex);
+        m_perfEye0CapSumMs = 0.0;
+        m_perfEye0CapTicks = 0;
+        m_perfDxDispatchWaitSumMs = 0.0;
+        m_perfDxDispatchWaitTicks = 0;
+        m_perfGpuPaceWaitSumMs = 0.0;
+        m_perfGpuPaceWaitTicks = 0;
+        m_perfXrWaitFrameSumMs = 0.0;
+        m_perfXrWaitFrameTicks = 0;
+        m_perfXrSubmitEndSumMs = 0.0;
+        m_perfXrSubmitEndTicks = 0;
+    }
 
     m_hudOverlay.Shutdown();
 
@@ -3236,6 +4239,12 @@ void VRGamePresenter::Shutdown() {
         m_xrContext->Shutdown();
         m_xrContext.reset();
     }
+    m_xrEyeRecommendedW.store(0, std::memory_order_release);
+    m_xrEyeRecommendedH.store(0, std::memory_order_release);
+    m_xrSessionRunningAtomic.store(false, std::memory_order_release);
+    m_xrSessionFocusedAtomic.store(false, std::memory_order_release);
+    m_asyncExitRequested.store(false, std::memory_order_release);
+
     m_copySRV_sRGB.Reset();
     m_copySRV.Reset();
     m_copyTexture.Reset();
@@ -3260,6 +4269,15 @@ void VRGamePresenter::Shutdown() {
     m_samplerState.Reset();
     m_rasterizerState.Reset();
     m_depthStencilState.Reset();
+    ShutdownSecondaryXrDevice();
+    if (m_hasSavedGameMaxFrameLatency && m_device) {
+        ComPtr<IDXGIDevice1> gameDxgiDev1;
+        if (SUCCEEDED(m_device.As(&gameDxgiDev1)) && gameDxgiDev1) {
+            gameDxgiDev1->SetMaximumFrameLatency(m_savedGameMaxFrameLatency);
+        }
+        m_hasSavedGameMaxFrameLatency = false;
+        m_savedGameMaxFrameLatency = 0;
+    }
     m_context.Reset();
     m_device.Reset();
     m_d3d11Initialized = false;

@@ -197,6 +197,18 @@ bool ApplyKeyValueUnsanitized(VRConfig& cfg, const std::string& rawKey, const st
         cfg.showInHmdDebugPanel = bVal;
         return true;
     }
+    if (key == "enableasyncxrsubmit" && ParseBoolValue(val, bVal)) {
+        cfg.enableAsyncXrSubmit = bVal;
+        return true;
+    }
+    if (key == "unlockenginemultithreading" && ParseBoolValue(val, bVal)) {
+        cfg.unlockEngineMultithreading = bVal;
+        return true;
+    }
+    if (key == "reuselefteyesunshadows" && ParseBoolValue(val, bVal)) {
+        cfg.reuseLeftEyeSunShadows = bVal;
+        return true;
+    }
     return false;
 }
 
@@ -362,7 +374,15 @@ std::string VRConfig::SerializeToString() const {
     ss << "# Enable post-Ant analytical 2-bone 1P arm IK driven by VR controllers\n";
     ss << "enable1pArmIk = " << (clean.enable1pArmIk ? "true" : "false") << "\n";
     ss << "# Show compact 3D in-HMD input/profile/IK debug card above Left-Wrist HUD (Left Grip + X toggles)\n";
-    ss << "showInHmdDebugPanel = " << (clean.showInHmdDebugPanel ? "true" : "false") << "\n";
+    ss << "showInHmdDebugPanel = " << (clean.showInHmdDebugPanel ? "true" : "false") << "\n\n";
+
+    ss << "[Performance]\n";
+    ss << "# Dedicated cross-core D3D11.4 pipelined OpenXR submit thread (false = synchronous TID_Dx fallback)\n";
+    ss << "enableAsyncXrSubmit = " << (clean.enableAsyncXrSubmit ? "true" : "false") << "\n";
+    ss << "# Runtime Frostbite parallel culling & DX11 command-list dispatcher job scaling across logical CPU threads\n";
+    ss << "unlockEngineMultithreading = " << (clean.unlockEngineMultithreading ? "true" : "false") << "\n";
+    ss << "# Reuse Pass-0 directional shadowmaps on same-tick Pass-1 right eye when verified visually lossless\n";
+    ss << "reuseLeftEyeSunShadows = " << (clean.reuseLeftEyeSunShadows ? "true" : "false") << "\n";
 
     return ss.str();
 }
@@ -430,6 +450,36 @@ std::wstring VRConfig::GetDefaultIniPath() {
     return L"bf1vr.ini";
 }
 
+FrostbiteThreadBudget ComputeFrostbiteThreadBudget(
+    uint32_t logicalThreads,
+    uint32_t physicalCores)
+{
+    FrostbiteThreadBudget b{};
+
+    if (logicalThreads == 0) {
+        logicalThreads = (physicalCores > 0) ? physicalCores : 8u;
+    }
+    logicalThreads = std::clamp(logicalThreads, 2u, 64u);
+
+    if (physicalCores == 0) {
+        physicalCores = (std::max)(1u, logicalThreads / 2u);
+    }
+    physicalCores = std::clamp(physicalCores, 1u, logicalThreads);
+
+    b.logicalThreads = logicalThreads;
+    b.physicalCores = physicalCores;
+    b.maxProcessorCount = std::clamp(logicalThreads, 4u, 32u);
+    b.minFreeProcessorCount = 0u;
+
+    const uint32_t reservedMainThreads = (b.maxProcessorCount >= 8u) ? 2u : 1u;
+    b.workerJobCount = std::clamp(b.maxProcessorCount - reservedMainThreads, 2u, 24u);
+
+    const uint32_t scaledJobs = (b.workerJobCount * 3u) / 4u;
+    b.parallelDispatchers = std::clamp(scaledJobs, 2u, 16u);
+    b.cullJobCount = std::clamp(scaledJobs, 2u, 16u);
+    return b;
+}
+
 bool VRConfigStore::Initialize(const std::wstring& iniPath) {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_iniPath = iniPath.empty() ? VRConfig::GetDefaultIniPath() : iniPath;
@@ -458,6 +508,9 @@ bool VRConfigStore::Initialize(const std::wstring& iniPath) {
        << " hide1pTorso=" << (m_config.hide1pTorsoMesh ? "1" : "0")
        << " armIk=" << (m_config.enable1pArmIk ? "1" : "0")
        << " debugHud=" << (m_config.showInHmdDebugPanel ? "1" : "0")
+       << " asyncXr=" << (m_config.enableAsyncXrSubmit ? "1" : "0")
+       << " multicore=" << (m_config.unlockEngineMultithreading ? "1" : "0")
+       << " reuseShadow=" << (m_config.reuseLeftEyeSunShadows ? "1" : "0")
        << " aimOfs=(" << m_config.weaponAimPitchOffsetDeg << "," << m_config.weaponAimYawOffsetDeg << "," << m_config.weaponAimRollOffsetDeg << ")";
     bf1vr::Log(ss.str());
     return ok;

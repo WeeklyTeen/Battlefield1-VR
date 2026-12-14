@@ -7140,6 +7140,69 @@ bool ProbeMountedGunnerEntryFromCamera(
     return true;
 }
 
+// Wave 8: O(1) 探测 StaticCamera 是否真正挂载于活跃载具/固定武器/存活士兵回调，
+// 防止多人模式 3D 部署大地图 (ClientUIDeploy3DEntity / 未重生 StaticCamera) 被误判为 VehicleOrTurret3D 而阻断 CinemaFlat 激光指针！
+void ProbeStaticCameraSpawnContext(
+    uintptr_t imgBase,
+    uintptr_t activeCam,
+    bool& outHasLiveVehicleOrEntryMount,
+    bool& outHasLiveSoldierCallback) noexcept
+{
+    outHasLiveVehicleOrEntryMount = false;
+    outHasLiveSoldierCallback = false;
+    if (!imgBase || !IsValidUserPtr(activeCam)) return;
+
+    uintptr_t camCb = 0, cbVp = 0;
+    if (!SafeReadMem(activeCam + kOffFpsCamCallbackPtr, &camCb, sizeof(camCb)) || !IsValidUserPtr(camCb) ||
+        !SafeReadMem(camCb, &cbVp, sizeof(cbVp)))
+    {
+        return;
+    }
+
+    uintptr_t sol = 0;
+    if (SafeReadMem(camCb + kOffSoldierInCamCallback, &sol, sizeof(sol)) && IsVerifiedSoldierEntity(sol, imgBase)) {
+        outHasLiveSoldierCallback = true;
+    }
+
+    if (cbVp == imgBase + kRvaCompTargetCamCallbackVTable) {
+        uintptr_t camComp = 0, ccVp = 0;
+        if (SafeReadMem(camCb + kOffCamCompInTargetCamCb, &camComp, sizeof(camComp)) && IsValidUserPtr(camComp) &&
+            SafeReadMem(camComp, &ccVp, sizeof(ccVp)) &&
+            (ccVp == imgBase + kRvaClientCameraCompVTable ||
+             FrostbiteTypeProbe::ResolveObjectInfoDataRva(camComp) == kInfoRvaClientCameraComponent))
+        {
+            uintptr_t entry = 0;
+            if (SafeReadMem(camComp + kOffEntryInCamComp, &entry, sizeof(entry)) && IsMountedEntryObject(entry, imgBase)) {
+                uintptr_t veh = 0;
+                if (SafeReadMem(entry + kOffVehicleInDiceEntry, &veh, sizeof(veh)) && IsVehicleEntityObject(veh, imgBase)) {
+                    outHasLiveVehicleOrEntryMount = true;
+                } else {
+                    uintptr_t ae = 0, aeVeh = 0;
+                    if (SafeReadMem(entry + kOffAimEntityInDiceEntry, &ae, sizeof(ae)) && IsValidUserPtr(ae) &&
+                        SafeReadMem(ae + kOffVehicleInAimEntity, &aeVeh, sizeof(aeVeh)) && IsVehicleEntityObject(aeVeh, imgBase))
+                    {
+                        outHasLiveVehicleOrEntryMount = true;
+                    }
+                }
+                if (!outHasLiveVehicleOrEntryMount) {
+                    uintptr_t playerPtr = 0, plVp = 0;
+                    if (SafeReadMem(entry + kOffPlayerInEntry, &playerPtr, sizeof(playerPtr)) && IsValidUserPtr(playerPtr) &&
+                        SafeReadMem(playerPtr, &plVp, sizeof(plVp)) && plVp == imgBase + kRvaClientPlayerVTable)
+                    {
+                        uintptr_t weakTok = 0, weakRaw = 0;
+                        if (SafeReadMem(playerPtr + kOffSoldierWeakPtrInPlayer, &weakTok, sizeof(weakTok)) && IsValidUserPtr(weakTok) &&
+                            SafeReadMem(weakTok, &weakRaw, sizeof(weakRaw)) && weakRaw >= 0x10008ULL &&
+                            IsVerifiedSoldierEntity(weakRaw - 8ULL, imgBase))
+                        {
+                            outHasLiveVehicleOrEntryMount = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct LiveMountedWeaponPointers {
     uintptr_t clientGameContext = 0;
     uintptr_t activeCam = 0;
@@ -8751,8 +8814,17 @@ ActiveCameraKind FrostbiteWeaponBridge::ClassifyActiveCamera(CameraClassificatio
         details.kind = ActiveCameraKind::VehicleOrTurret3D;
         details.activeCameraInfoDataRva = kInfoRvaVehicleCamera;
     } else if (camVptr == imgBase + kRvaStaticCamVTable) {
-        details.kind = ActiveCameraKind::VehicleOrTurret3D;
+        // Wave 8: 多人模式 3D 部署大地图使用未挂载于任何载具/席位/存活士兵的 StaticCamera -> 归类为 NoneOrMenu (CinemaFlat)；
+        // 真正坐入固定武器/载具驾驶或炮手位的 StaticCamera 保持 VehicleOrTurret3D！
+        bool hasVehicleMount = false;
+        bool hasSoldierCb = false;
+        ProbeStaticCameraSpawnContext(imgBase, activeCam, hasVehicleMount, hasSoldierCb);
+        details.kind = ClassifyStaticCameraWithSpawnContext(hasVehicleMount, hasSoldierCb);
         details.activeCameraInfoDataRva = kInfoRvaStaticCamera;
+        if (details.kind == ActiveCameraKind::NoneOrMenu) {
+            std::lock_guard<std::mutex> lock(g_mountTransMutex);
+            g_mountTransTracker = MountedTransitionTracker{};
+        }
     } else if (camVptr == imgBase + kRvaChaseCamVTable) {
         details.kind = ActiveCameraKind::VehicleOrTurret3D;
         details.activeCameraInfoDataRva = kInfoRvaChaseCamera;
@@ -8811,14 +8883,22 @@ ActiveCameraKind FrostbiteWeaponBridge::ClassifyActiveCamera(CameraClassificatio
 
         if (!hitCache) {
             const uintptr_t infoRva = FrostbiteTypeProbe::ResolveObjectInfoDataRva(activeCam);
-            const ActiveCameraKind resolvedKind = infoRva ? ClassifyInfoDataRva(activeCam, infoRva)
-                                                          : ActiveCameraKind::NoneOrMenu;
+            ActiveCameraKind resolvedKind = infoRva ? ClassifyInfoDataRva(activeCam, infoRva)
+                                                    : ActiveCameraKind::NoneOrMenu;
+            if (infoRva == kInfoRvaStaticCamera) {
+                bool hasVehicleMount = false;
+                bool hasSoldierCb = false;
+                ProbeStaticCameraSpawnContext(imgBase, activeCam, hasVehicleMount, hasSoldierCb);
+                resolvedKind = ClassifyStaticCameraWithSpawnContext(hasVehicleMount, hasSoldierCb);
+            }
             details.kind = resolvedKind;
             details.activeCameraInfoDataRva = infoRva;
 
-            std::lock_guard<std::mutex> lock(g_camCacheMutex);
-            if (g_camVTableCacheCount < g_camVTableCache.size()) {
-                g_camVTableCache[g_camVTableCacheCount++] = CameraVTableCacheEntry{ camVptr, infoRva, resolvedKind };
+            if (infoRva != kInfoRvaStaticCamera) {
+                std::lock_guard<std::mutex> lock(g_camCacheMutex);
+                if (g_camVTableCacheCount < g_camVTableCache.size()) {
+                    g_camVTableCache[g_camVTableCacheCount++] = CameraVTableCacheEntry{ camVptr, infoRva, resolvedKind };
+                }
             }
         }
     }

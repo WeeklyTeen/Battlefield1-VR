@@ -80,6 +80,10 @@ struct StereoTickSnapshot {
     bool grenadeQuickThrowTriggered = false;
     bool worldPickupHoldActive = false;
     uint8_t worldPickupPreAlignHand = 0; // 0=None, 1=Right, 2=Left
+
+    // Wave 9: 100% 视觉无损多线程与同帧阴影复用开关（由 bf1vr.ini 热重载透传）
+    bool unlockEngineMultithreading = true;
+    bool reuseLeftEyeSunShadows = true;
 };
 
 /**
@@ -180,6 +184,18 @@ struct IStereoFrameController {
     virtual void CancelEnqueuedEnginePassIfUntouched(EnginePassKind kind, uint64_t pairId) = 0;
 };
 
+struct StereoPerfSubStageStats {
+    uint32_t stereoTicks = 0;
+    uint32_t simGapTicks = 0;
+    double simGapSumMs = 0.0;
+    double eye0PrepSumMs = 0.0;
+    double eye0RenderSumMs = 0.0;
+    double eye0SyncWaitSumMs = 0.0;
+    double eye1PrepSumMs = 0.0;
+    double eye1RenderSumMs = 0.0;
+    uint32_t renderTid = 0;
+};
+
 /**
  * 零代码段补丁 (Zero-Code-Patch) 寒霜 3 GameRenderer 堆实例 Shadow VTable 引擎钩子。
  */
@@ -190,6 +206,7 @@ public:
     static bool IsFirstPersonCameraActive();
     static ActiveCameraKind GetActiveCameraKind();
     static bool IsInstalled();
+    static bool ConsumePerfSubStageStats(StereoPerfSubStageStats& out);
 
     // Wave 5.2 纯函数：判定活跃 3D 战斗期间是否应抑制 HUD 嵌入式小视频（如拾取新武器弹窗 Bink）导致的 CinemaFlat 误切
     static constexpr bool ShouldSuppressEmbeddedHudBink(

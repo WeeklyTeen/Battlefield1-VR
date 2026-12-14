@@ -11,7 +11,7 @@
     <header class="topbar">
       <div class="brand">
         <h1 class="brand-title">战地风云 1 VR</h1>
-        <span class="brand-version" id="launcher-version">0.0.1</span>
+        <span class="brand-version" id="launcher-version">0.0.2</span>
       </div>
       <nav class="tabs" role="tablist" aria-label="功能切换">
         <button
@@ -26,6 +26,15 @@
         <button
           type="button"
           class="tab-btn"
+          id="tab-offline"
+          role="tab"
+          aria-selected="false"
+          aria-controls="panel-offline"
+          data-tab="offline"
+        >离线战局</button>
+        <button
+          type="button"
+          class="tab-btn"
           id="tab-settings"
           role="tab"
           aria-selected="false"
@@ -36,6 +45,7 @@
     </header>
 
     <main class="workspace">
+      <!-- Tab 1: 启动 -->
       <section
         id="panel-launch"
         class="tab-panel is-active"
@@ -79,12 +89,526 @@
                 <span class="env-text" id="env-openxr-status">检测中</span>
               </dd>
             </div>
+            <div class="env-row">
+              <dt class="env-label">离线多人组件</dt>
+              <dd class="env-value">
+                <span class="tag tag-neutral" id="env-offline-status">未安装</span>
+              </dd>
+            </div>
           </dl>
         </section>
 
         <div class="notice-bar is-hidden" id="launch-notice" role="status" aria-live="polite"></div>
       </section>
 
+      <!-- Tab 2: 离线战局 -->
+      <section
+        id="panel-offline"
+        class="tab-panel"
+        role="tabpanel"
+        aria-labelledby="tab-offline"
+        hidden
+      >
+        <!-- Card 1: 离线多人扩展包 -->
+        <section class="card" aria-labelledby="heading-offline-pkg">
+          <div class="card-header">
+            <div class="card-title-group">
+              <h2 class="card-title" id="heading-offline-pkg">离线多人扩展包</h2>
+              <span class="tag tag-neutral" id="offline-pkg-status">未安装</span>
+            </div>
+            <button type="button" class="text-btn" id="btn-offline-refresh">刷新检测</button>
+          </div>
+
+          <p class="card-note" id="offline-pkg-desc">
+            支持下载官方离线多人与双大脑 AI 扩展包（约 909 MB，自动 SHA-256 校验），或导入本地压缩包。
+          </p>
+
+          <div class="progress-block is-hidden" id="offline-progress-wrap">
+            <div class="progress-head">
+              <span class="progress-label" id="offline-progress-stage">正在下载扩展包…</span>
+              <span class="progress-meta" id="offline-progress-meta">0%</span>
+            </div>
+            <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="offline-progress-bar">
+              <div class="progress-fill" id="offline-progress-fill"></div>
+            </div>
+          </div>
+
+          <div class="inline-actions">
+            <button type="button" class="btn btn-secondary" id="btn-offline-download">在线下载扩展包</button>
+            <button type="button" class="btn btn-secondary" id="btn-offline-download-mirror">镜像源下载</button>
+            <button type="button" class="btn btn-secondary" id="btn-offline-import">导入本地压缩包</button>
+          </div>
+
+          <div class="monitor-row is-hidden" id="offline-monitor-row">
+            <span class="field-label">运行监控</span>
+            <span class="tag tag-neutral" id="offline-monitor-tag">待机</span>
+            <span class="monitor-msg" id="offline-monitor-msg"></span>
+          </div>
+
+          <div class="settings-divider"></div>
+
+          <div class="field">
+            <div class="field-head">
+              <span class="field-label">AI 引擎模式</span>
+              <span class="field-value" id="val-ai-engine-mode">强化双大脑 AI</span>
+            </div>
+            <div class="segmented segmented-2" role="radiogroup" aria-label="AI 引擎模式" id="ctrl-ai-engine-mode">
+              <button type="button" class="seg-btn is-selected" data-value="OFFLINE_AI_READY" role="radio" aria-checked="true">强化双大脑 AI</button>
+              <button type="button" class="seg-btn" data-value="VANILLA_BF1BOT" role="radio" aria-checked="false">纯净原版 bf1bot</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Card 2: 本地离线账号与 409 排障 -->
+        <section class="card" aria-labelledby="heading-offline-account">
+          <div class="card-header">
+            <h2 class="card-title" id="heading-offline-account">本地离线账号与 409 排障</h2>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-save-account">保存账号</button>
+          </div>
+
+          <div class="form-grid form-grid-2 mt-12">
+            <div class="field">
+              <label class="field-label" for="ctrl-ea-email">EA 账号邮箱</label>
+              <input
+                type="email"
+                class="text-input"
+                id="ctrl-ea-email"
+                placeholder="仅写入本地 config.txt"
+                autocomplete="off"
+                spellcheck="false"
+              >
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="ctrl-ea-password">EA 账号密码</label>
+              <input
+                type="password"
+                class="text-input"
+                id="ctrl-ea-password"
+                placeholder="未设置密码"
+                autocomplete="new-password"
+              >
+            </div>
+
+            <div class="field field-span-2">
+              <label class="field-label" for="ctrl-player-name">局内玩家昵称</label>
+              <input
+                type="text"
+                class="text-input"
+                id="ctrl-player-name"
+                placeholder="输入离线战局内显示的玩家名称"
+                autocomplete="off"
+                spellcheck="false"
+              >
+            </div>
+          </div>
+
+          <div class="settings-divider"></div>
+
+          <div class="diag-row">
+            <div class="diag-copy">
+              <span class="field-label">LSX 409 冲突检测</span>
+              <span class="field-desc" id="offline-409-status">如启动报 409 错误，可检测并清理残留 EA 进程、30721 端口与授权缓存。</span>
+            </div>
+            <div class="diag-actions">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-diagnose-409">诊断 409 冲突</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-fix-409">一键修复 409</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Card 3: 对局基础与快捷预设 -->
+        <section class="card" aria-labelledby="heading-offline-match">
+          <div class="card-header">
+            <h2 class="card-title" id="heading-offline-match">对局基础与快捷预设</h2>
+            <div class="header-actions">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-preset-range">单人靶场练习</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-preset-battle">64 人标准大战</button>
+            </div>
+          </div>
+
+          <div class="form-grid form-grid-2 mt-12">
+            <div class="field field-span-2">
+              <label class="field-label" for="ctrl-match-mode">对局模式</label>
+              <select class="select-input" id="ctrl-match-mode">
+                <option value="Conquest">征服（Conquest）</option>
+                <option value="Breakthrough">突破 / 行动（Breakthrough）</option>
+                <option value="Rush">突袭（Rush）</option>
+                <option value="TeamDeathMatch">团队死斗（TeamDeathMatch）</option>
+                <option value="Domination">抢攻（Domination）</option>
+                <option value="Possession">战争信鸽（Possession）</option>
+                <option value="AirAssault">空优（AirAssault）</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <div class="field-head">
+                <label class="field-label" for="ctrl-bot-count">Bot 总人数</label>
+                <input type="number" class="num-input" id="ctrl-bot-count" min="1" max="255" step="1" value="63">
+              </div>
+              <input type="range" class="range-input" id="ctrl-bot-count-range" min="1" max="255" step="1" value="63">
+              <div class="range-scale">
+                <span>1</span>
+                <span>255</span>
+              </div>
+            </div>
+
+            <div class="field">
+              <div class="field-head">
+                <label class="field-label" for="ctrl-aim-error">基础瞄准误差 (%)</label>
+                <input type="number" class="num-input" id="ctrl-aim-error" min="0" max="100" step="1" value="0">
+              </div>
+              <input type="range" class="range-input" id="ctrl-aim-error-range" min="0" max="100" step="1" value="0">
+              <div class="range-scale">
+                <span>0%</span>
+                <span>100%</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="settings-divider"></div>
+
+          <div class="toggle-list">
+            <label class="toggle-row toggle-row-compact" for="ctrl-bot-navigate">
+              <span class="toggle-copy">
+                <span class="field-label">路径导航（Navigate）</span>
+                <span class="field-desc">启用全图导航网格寻路，关闭后 Bot 将停留在原地</span>
+              </span>
+              <span class="switch">
+                <input type="checkbox" id="ctrl-bot-navigate" checked>
+                <span class="switch-track"></span>
+              </span>
+            </label>
+          </div>
+        </section>
+
+        <!-- Card 4: 步兵大脑与枪法战术微调 -->
+        <section class="card" aria-labelledby="heading-offline-infantry">
+          <div class="card-header">
+            <h2 class="card-title" id="heading-offline-infantry">步兵大脑与枪法战术微调</h2>
+            <span class="field-value" id="val-ai-difficulty">无限制</span>
+          </div>
+
+          <div class="field mt-12">
+            <span class="field-label">AI 枪法难度</span>
+            <div class="segmented segmented-5" role="radiogroup" aria-label="AI 枪法难度" id="ctrl-ai-difficulty">
+              <button type="button" class="seg-btn" data-value="0" role="radio" aria-checked="false">萌新</button>
+              <button type="button" class="seg-btn" data-value="1" role="radio" aria-checked="false">休闲</button>
+              <button type="button" class="seg-btn is-selected" data-value="2" role="radio" aria-checked="true">无限制</button>
+              <button type="button" class="seg-btn" data-value="3" role="radio" aria-checked="false">硬核</button>
+              <button type="button" class="seg-btn" data-value="4" role="radio" aria-checked="false">地狱</button>
+            </div>
+          </div>
+
+          <div class="settings-divider"></div>
+
+          <div class="toggle-grid">
+            <label class="toggle-cell" for="ctrl-pro-weapons">
+              <span class="field-label">高段位强势主武器偏好</span>
+              <span class="switch">
+                <input type="checkbox" id="ctrl-pro-weapons" checked>
+                <span class="switch-track"></span>
+              </span>
+            </label>
+
+            <label class="toggle-cell" for="ctrl-bayonet-charge">
+              <span class="field-label">刺刀冲锋</span>
+              <span class="switch">
+                <input type="checkbox" id="ctrl-bayonet-charge" checked>
+                <span class="switch-track"></span>
+              </span>
+            </label>
+
+            <label class="toggle-cell" for="ctrl-mortars">
+              <span class="field-label">迫击炮部署</span>
+              <span class="switch">
+                <input type="checkbox" id="ctrl-mortars" checked>
+                <span class="switch-track"></span>
+              </span>
+            </label>
+
+            <label class="toggle-cell" for="ctrl-mortar-enabled">
+              <span class="field-label">迫击炮 AI 射击</span>
+              <span class="switch">
+                <input type="checkbox" id="ctrl-mortar-enabled" checked>
+                <span class="switch-track"></span>
+              </span>
+            </label>
+
+            <label class="toggle-cell" for="ctrl-incendiary">
+              <span class="field-label">燃烧弹使用</span>
+              <span class="switch">
+                <input type="checkbox" id="ctrl-incendiary" checked>
+                <span class="switch-track"></span>
+              </span>
+            </label>
+
+            <label class="toggle-cell" for="ctrl-cover-crouch">
+              <span class="field-label">掩体自动蹲伏</span>
+              <span class="switch">
+                <input type="checkbox" id="ctrl-cover-crouch" checked>
+                <span class="switch-track"></span>
+              </span>
+            </label>
+
+            <label class="toggle-cell" for="ctrl-bipod">
+              <span class="field-label">支援兵脚架架枪</span>
+              <span class="switch">
+                <input type="checkbox" id="ctrl-bipod" checked>
+                <span class="switch-track"></span>
+              </span>
+            </label>
+
+            <label class="toggle-cell" for="ctrl-support-boost">
+              <span class="field-label">支援火力压制加成</span>
+              <span class="switch">
+                <input type="checkbox" id="ctrl-support-boost" checked>
+                <span class="switch-track"></span>
+              </span>
+            </label>
+
+            <label class="toggle-cell" for="ctrl-range-ext">
+              <span class="field-label">交火射程延伸</span>
+              <span class="switch">
+                <input type="checkbox" id="ctrl-range-ext" checked>
+                <span class="switch-track"></span>
+              </span>
+            </label>
+
+            <label class="toggle-cell" for="ctrl-capture-pressure">
+              <span class="field-label">旗点占领前压</span>
+              <span class="switch">
+                <input type="checkbox" id="ctrl-capture-pressure" checked>
+                <span class="switch-track"></span>
+              </span>
+            </label>
+
+            <label class="toggle-cell" for="ctrl-medic-yield">
+              <span class="field-label">医疗救人让权</span>
+              <span class="switch">
+                <input type="checkbox" id="ctrl-medic-yield" checked>
+                <span class="switch-track"></span>
+              </span>
+            </label>
+
+            <label class="toggle-cell" for="ctrl-prefer-ammo">
+              <span class="field-label">优先投掷弹药箱</span>
+              <span class="switch">
+                <input type="checkbox" id="ctrl-prefer-ammo" checked>
+                <span class="switch-track"></span>
+              </span>
+            </label>
+
+            <label class="toggle-cell" for="ctrl-smoke-sight">
+              <span class="field-label">烟雾透视视野</span>
+              <span class="switch">
+                <input type="checkbox" id="ctrl-smoke-sight">
+                <span class="switch-track"></span>
+              </span>
+            </label>
+
+            <label class="toggle-cell" for="ctrl-perf-silent">
+              <span class="field-label">性能静默日志</span>
+              <span class="switch">
+                <input type="checkbox" id="ctrl-perf-silent" checked>
+                <span class="switch-track"></span>
+              </span>
+            </label>
+          </div>
+
+          <div class="settings-divider"></div>
+
+          <div class="form-grid form-grid-2">
+            <div class="field">
+              <label class="field-label" for="ctrl-shotgun-reaction-ms">霰弹近距反应延迟 (ms)</label>
+              <input
+                type="number"
+                class="text-input mono-input"
+                id="ctrl-shotgun-reaction-ms"
+                min="0"
+                max="2000"
+                step="10"
+                value="250"
+              >
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="ctrl-banned-weapons">禁用武器列表</label>
+              <input
+                type="text"
+                class="text-input mono-input"
+                id="ctrl-banned-weapons"
+                placeholder="逗号分隔，留空不禁用"
+                autocomplete="off"
+                spellcheck="false"
+              >
+            </div>
+          </div>
+        </section>
+
+        <!-- Card 5: 载具大脑与重武器门控 -->
+        <section class="card" aria-labelledby="heading-offline-vehicle">
+          <div class="card-header">
+            <h2 class="card-title" id="heading-offline-vehicle">载具大脑与重武器门控</h2>
+          </div>
+
+          <div class="toggle-list mt-6">
+            <label class="toggle-row toggle-row-compact" for="ctrl-vehicle-brain-enabled">
+              <span class="toggle-copy">
+                <span class="field-label">载具强化 AI 总开关</span>
+                <span class="field-desc">启用载具大脑调度、坦克轮换与固定武器控制</span>
+              </span>
+              <span class="switch">
+                <input type="checkbox" id="ctrl-vehicle-brain-enabled" checked>
+                <span class="switch-track"></span>
+              </span>
+            </label>
+          </div>
+
+          <div class="settings-divider"></div>
+
+          <div class="field">
+            <div class="field-head">
+              <span class="field-label">固定武器门控</span>
+              <span class="field-value" id="val-stationary-gate">全部允许</span>
+            </div>
+            <div class="segmented segmented-3" role="radiogroup" aria-label="固定武器门控" id="ctrl-stationary-gate">
+              <button type="button" class="seg-btn is-selected" data-value="all" role="radio" aria-checked="true">全部允许</button>
+              <button type="button" class="seg-btn" data-value="no_aa" role="radio" aria-checked="false">仅禁防空炮 AA</button>
+              <button type="button" class="seg-btn" data-value="none" role="radio" aria-checked="false">禁用全部固定武器</button>
+            </div>
+          </div>
+
+          <div class="form-grid form-grid-2 mt-14">
+            <div class="field">
+              <label class="field-label" for="ctrl-tank-mode">坦克车型轮换模式</label>
+              <select class="select-input" id="ctrl-tank-mode">
+                <option value="0">全车型标准轮换</option>
+                <option value="1">重型主力优先模式</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="ctrl-behemoth-ai-mode">巨兽 AI 模式</label>
+              <select class="select-input" id="ctrl-behemoth-ai-mode">
+                <option value="on">AI 接管（on）</option>
+                <option value="passthrough">透传原版（passthrough）</option>
+                <option value="off">禁用接管（off）</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="settings-divider"></div>
+
+          <div class="toggle-grid">
+            <label class="toggle-cell" for="ctrl-allow-tanks">
+              <span class="field-label">允许 AI 驾驶坦克</span>
+              <span class="switch">
+                <input type="checkbox" id="ctrl-allow-tanks" checked>
+                <span class="switch-track"></span>
+              </span>
+            </label>
+
+            <label class="toggle-cell" for="ctrl-allow-transports">
+              <span class="field-label">允许 AI 驾驶运输车</span>
+              <span class="switch">
+                <input type="checkbox" id="ctrl-allow-transports" checked>
+                <span class="switch-track"></span>
+              </span>
+            </label>
+
+            <label class="toggle-cell" for="ctrl-allow-aircraft">
+              <span class="field-label">允许 AI 驾驶飞机</span>
+              <span class="switch">
+                <input type="checkbox" id="ctrl-allow-aircraft" checked>
+                <span class="switch-track"></span>
+              </span>
+            </label>
+
+            <label class="toggle-cell" for="ctrl-turret-realism">
+              <span class="field-label">炮塔拟真转速限制</span>
+              <span class="switch">
+                <input type="checkbox" id="ctrl-turret-realism" checked>
+                <span class="switch-track"></span>
+              </span>
+            </label>
+
+            <label class="toggle-cell" for="ctrl-human-veh-priority">
+              <span class="field-label">人类载具优先权（大脑）</span>
+              <span class="switch">
+                <input type="checkbox" id="ctrl-human-veh-priority" checked>
+                <span class="switch-track"></span>
+              </span>
+            </label>
+
+            <label class="toggle-cell" for="ctrl-behemoths">
+              <span class="field-label">巨兽登场开关</span>
+              <span class="switch">
+                <input type="checkbox" id="ctrl-behemoths" checked>
+                <span class="switch-track"></span>
+              </span>
+            </label>
+
+            <label class="toggle-cell" for="ctrl-player-seat-priority">
+              <span class="field-label">玩家选车优先礼让</span>
+              <span class="switch">
+                <input type="checkbox" id="ctrl-player-seat-priority" checked>
+                <span class="switch-track"></span>
+              </span>
+            </label>
+
+            <label class="toggle-cell" for="ctrl-auto-board">
+              <span class="field-label">自动登乘载具</span>
+              <span class="switch">
+                <input type="checkbox" id="ctrl-auto-board" checked>
+                <span class="switch-track"></span>
+              </span>
+            </label>
+
+            <label class="toggle-cell" for="ctrl-passenger-approach">
+              <span class="field-label">乘客主动靠车</span>
+              <span class="switch">
+                <input type="checkbox" id="ctrl-passenger-approach" checked>
+                <span class="switch-track"></span>
+              </span>
+            </label>
+          </div>
+
+          <div class="settings-divider"></div>
+
+          <div class="form-grid form-grid-2">
+            <div class="field">
+              <label class="field-label" for="ctrl-fixed-aa-pause-ticks">飞机防空暂停时长 (0-16 Ticks)</label>
+              <input
+                type="number"
+                class="text-input mono-input"
+                id="ctrl-fixed-aa-pause-ticks"
+                min="0"
+                max="16"
+                step="1"
+                value="0"
+              >
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="ctrl-vehicle-grace-sec">玩家空车保护宽限 (0-120 秒)</label>
+              <input
+                type="number"
+                class="text-input mono-input"
+                id="ctrl-vehicle-grace-sec"
+                min="0"
+                max="120"
+                step="1"
+                value="30"
+              >
+            </div>
+          </div>
+        </section>
+
+        <div class="notice-bar is-hidden" id="offline-notice" role="status" aria-live="polite"></div>
+      </section>
+
+      <!-- Tab 3: 设置 -->
       <section
         id="panel-settings"
         class="tab-panel"
@@ -199,14 +723,26 @@
       </section>
     </main>
 
+    <!-- Footer: 启动 -->
     <footer class="action-footer" id="footer-launch">
       <p class="footer-hint" id="launch-footer-hint">采用目录隔离方案，不修改原版游戏资产文件。</p>
       <div class="footer-actions">
+        <button type="button" class="btn btn-secondary is-hidden" id="btn-tertiary-action"></button>
         <button type="button" class="btn btn-secondary" id="btn-secondary-action">安装并启动游戏</button>
         <button type="button" class="btn btn-primary" id="btn-primary-action">安装 VR 模式</button>
       </div>
     </footer>
 
+    <!-- Footer: 离线战局 -->
+    <footer class="action-footer" id="footer-offline" hidden>
+      <p class="footer-hint" id="offline-footer-hint">参数写入本地配置文件，运行期间支持保存并热应用。</p>
+      <div class="footer-actions">
+        <button type="button" class="btn btn-secondary" id="btn-offline-save">保存并热应用参数</button>
+        <button type="button" class="btn btn-primary" id="btn-offline-launch">启动离线多人 VR</button>
+      </div>
+    </footer>
+
+    <!-- Footer: 设置 -->
     <footer class="action-footer" id="footer-settings" hidden>
       <p class="footer-hint">参数将写入 bf1vr.ini，游戏运行期间可热重载生效。</p>
       <div class="footer-actions">

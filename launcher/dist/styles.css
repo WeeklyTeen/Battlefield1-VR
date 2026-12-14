@@ -139,7 +139,10 @@ body {
 .btn:focus-visible,
 .text-btn:focus-visible,
 .seg-btn:focus-visible,
-.range-input:focus-visible {
+.range-input:focus-visible,
+.text-input:focus-visible,
+.select-input:focus-visible,
+.num-input:focus-visible {
   outline: 2px solid var(--text-primary);
   outline-offset: 2px;
 }
@@ -639,4 +642,248 @@ body {
   align-items: center;
   gap: 10px;
   flex-shrink: 0;
+}
+
+/* Utility helpers */
+.is-hidden {
+  display: none !important;
+}
+
+.mt-6 {
+  margin-top: 6px;
+}
+
+.mt-12 {
+  margin-top: 12px;
+}
+
+.mt-14 {
+  margin-top: 14px;
+}
+
+/* Offline Multiplayer tab components */
+.card-note {
+  margin: 10px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.header-actions,
+.inline-actions,
+.diag-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.inline-actions {
+  margin-top: 12px;
+}
+
+.btn-sm {
+  height: 30px;
+  padding: 0 11px;
+  font-size: 12px;
+}
+
+.progress-block {
+  margin-top: 12px;
+  padding: 10px 12px;
+  background-color: var(--bg-field);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-card);
+}
+
+.progress-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.progress-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.progress-meta {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 3px;
+  background-color: #E0DFDA;
+  overflow: hidden;
+}
+
+.progress-fill {
+  width: 0%;
+  height: 100%;
+  background-color: var(--text-primary);
+  transition: width 160ms ease;
+}
+
+.form-grid {
+  display: grid;
+  gap: 14px 18px;
+}
+
+.form-grid-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.field-span-2 {
+  grid-column: span 2;
+}
+
+.text-input,
+.select-input,
+.num-input {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-btn);
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.4;
+  user-select: text;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.text-input:hover:not(:disabled),
+.select-input:hover:not(:disabled),
+.num-input:hover:not(:disabled) {
+  border-color: var(--border-control-hover);
+}
+
+.text-input:focus,
+.select-input:focus,
+.num-input:focus {
+  outline: none;
+  border-color: var(--text-primary);
+}
+
+.text-input::placeholder {
+  color: var(--text-muted);
+}
+
+.text-input:disabled,
+.select-input:disabled,
+.num-input:disabled {
+  background-color: var(--bg-field);
+  color: var(--text-muted);
+  cursor: not-allowed;
+}
+
+.mono-input {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.num-input {
+  width: 72px;
+  height: 26px;
+  padding: 0 7px;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.segmented-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.segmented-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.segmented-5 {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
+.segmented-2 .seg-btn,
+.segmented-3 .seg-btn,
+.segmented-5 .seg-btn {
+  font-family: var(--font-sans);
+  font-size: 12px;
+}
+
+.diag-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding-top: 4px;
+}
+
+.diag-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.diag-actions {
+  flex-shrink: 0;
+}
+
+.toggle-row-compact {
+  padding: 6px 0 2px;
+}
+
+.toggle-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 20px;
+}
+
+.toggle-cell {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 34px;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--border-row);
+  cursor: pointer;
+}
+
+.toggle-cell .field-label {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.monitor-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 8px 10px;
+  background-color: var(--bg-field);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-card);
+}
+
+.monitor-msg {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }

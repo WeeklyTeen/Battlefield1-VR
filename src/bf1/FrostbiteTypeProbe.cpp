@@ -1,9 +1,13 @@
 #include "FrostbiteTypeProbe.hpp"
 #include "FrostbiteWeaponBridge.hpp"
 #include "../module/Logger.hpp"
+#include "../module/VRConfig.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <iomanip>
 #include <mutex>
@@ -17,12 +21,67 @@ namespace {
 
 std::atomic<uintptr_t> g_cachedWorldRenderSettings{ 0 };
 std::atomic<uintptr_t> g_cachedUISettings{ 0 };
-std::atomic<uintptr_t> g_cachedUISettingsVTable{ 0 };
+// Wave 9.3.1: 所有缓存/全局变量严格只存 RVA（vtableVa - imgBase），杜绝 dxgi.dll 堆/全局变量中出现原始 VTable VA 导致堆扫描自匹配！
+std::atomic<uintptr_t> g_cachedUISettingsVTableRva{ 0 };
 
+// Wave 9: 缓存其余 9 个并行任务/分发 Settings 单例及其 VTable RVA（O(1) 校验、零重复全堆扫描）
+enum MulticoreSettingsSlot : size_t {
+    kSlotThreadSettings = 0,
+    kSlotShaderSystemSettings,
+    kSlotDx11DisplaySettings,
+    kSlotGameRenderSettings,
+    kSlotVisualTerrainSettings,
+    kSlotVegetationSystemSettings,
+    kSlotWaterCommonSettings,
+    kSlotEmitterSystemSettings,
+    kSlotGameSettings,
+    kSlotMulticoreCount
+};
+
+struct CachedSettingsPointer {
+    std::atomic<uintptr_t> instanceVa{ 0 };
+    std::atomic<uintptr_t> vtableRva{ 0 };
+};
+
+std::array<CachedSettingsPointer, kSlotMulticoreCount> g_multicoreSettings{};
+std::mutex g_multicoreOverrideMutex;
+bool g_multicoreOverrideApplied = false;
+bool g_multicoreProbeLoggedOnce = false;
+
+struct SavedU32Field {
+    uintptr_t objVa = 0;
+    uintptr_t vtableRva = 0;
+    size_t offset = 0;
+    uint32_t origVal = 0;
+    bool saved = false;
+};
+
+struct SavedI32Field {
+    uintptr_t objVa = 0;
+    uintptr_t vtableRva = 0;
+    size_t offset = 0;
+    int32_t origVal = 0;
+    bool saved = false;
+};
+
+struct SavedBoolField {
+    uintptr_t objVa = 0;
+    uintptr_t vtableRva = 0;
+    size_t offset = 0;
+    uint8_t origVal = 0;
+    bool saved = false;
+};
+
+std::vector<SavedU32Field>  g_savedMulticoreU32;
+std::vector<SavedI32Field>  g_savedMulticoreI32;
+std::vector<SavedBoolField> g_savedMulticoreBool;
+
+std::mutex g_probeRunMutex;
 std::mutex g_vtableCacheMutex;
-std::unordered_map<std::string, uintptr_t> g_resolvedVTables;
+std::unordered_map<std::string, uintptr_t> g_resolvedVTableRvas;
 
 constexpr uintptr_t kRvaWorldRenderSettingsVTable = 0x2C17EA8;
+constexpr uintptr_t kRvaGameRenderSettingsVTable  = 0x2BC34D8;
 constexpr uintptr_t kRvaGameRendererSingleton     = 0x39E6D08;
 constexpr uintptr_t kRvaCamViewMgrPtr             = 0x3803338;
 constexpr uintptr_t kRvaCamViewMgrVTable          = 0x2B09938;
@@ -55,10 +114,10 @@ struct TargetClassSpec {
 
 struct ResolvedClassInfo {
     const TargetClassSpec* spec = nullptr;
-    uintptr_t infoDataVa = 0;
-    uintptr_t typeInfoVa = 0;
-    uintptr_t getTypeFuncVa = 0;
-    uintptr_t vtableVa = 0;
+    uintptr_t infoDataRva = 0;
+    uintptr_t typeInfoRva = 0;
+    uintptr_t getTypeFuncRva = 0;
+    uintptr_t vtableRva = 0;
 };
 
 bool FastSafeRead(uintptr_t addr, void* outBuf, size_t len) noexcept {
@@ -70,6 +129,104 @@ bool FastSafeRead(uintptr_t addr, void* outBuf, size_t len) noexcept {
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
+    }
+}
+
+bool FastSafeHeapWrite(uintptr_t addr, const void* inBuf, size_t len, uintptr_t imgBase, size_t imgSize) noexcept {
+    if (addr < 0x10000 || addr > 0x00007FFFFFFE0000ULL) {
+        return false;
+    }
+    // 严格零代码补丁铁律：绝不向主模块 PE 镜像范围写入任何字节！
+    if (imgBase != 0 && imgSize != 0 && addr >= imgBase && addr < imgBase + imgSize) {
+        return false;
+    }
+    __try {
+        std::memcpy(reinterpret_cast<void*>(addr), inBuf, len);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void ParseProcessorCoreTopologyBuffer(
+    const uint8_t* buf,
+    size_t totalBytes,
+    uint32_t& outPhysicalCores,
+    uint32_t& outLogicalThreads) noexcept
+{
+    outPhysicalCores = 0;
+    outLogicalThreads = 0;
+    if (!buf) {
+        return;
+    }
+
+    constexpr size_t kHeaderSize = offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Processor);
+    constexpr size_t kGroupCountOffset =
+        kHeaderSize + offsetof(PROCESSOR_RELATIONSHIP, GroupCount);
+    constexpr size_t kGroupMaskOffset =
+        kHeaderSize + offsetof(PROCESSOR_RELATIONSHIP, GroupMask);
+
+    size_t off = 0;
+    while (off + kHeaderSize <= totalBytes) {
+        LOGICAL_PROCESSOR_RELATIONSHIP rel{};
+        DWORD recSize = 0;
+        std::memcpy(&rel, buf + off, sizeof(rel));
+        std::memcpy(&recSize, buf + off + sizeof(rel), sizeof(recSize));
+        if (recSize < kHeaderSize || static_cast<size_t>(recSize) > totalBytes - off) {
+            break;
+        }
+        if (rel == RelationProcessorCore && static_cast<size_t>(recSize) >= kGroupMaskOffset) {
+            WORD groupCount = 0;
+            std::memcpy(&groupCount, buf + off + kGroupCountOffset, sizeof(groupCount));
+            const size_t neededSize =
+                kGroupMaskOffset + static_cast<size_t>(groupCount) * sizeof(GROUP_AFFINITY);
+            if (static_cast<size_t>(recSize) >= neededSize) {
+                ++outPhysicalCores;
+                for (WORD g = 0; g < groupCount; ++g) {
+                    GROUP_AFFINITY ga{};
+                    std::memcpy(
+                        &ga,
+                        buf + off + kGroupMaskOffset + static_cast<size_t>(g) * sizeof(GROUP_AFFINITY),
+                        sizeof(ga));
+                    KAFFINITY mask = ga.Mask;
+                    while (mask != 0) {
+                        outLogicalThreads += static_cast<uint32_t>(mask & 1);
+                        mask >>= 1;
+                    }
+                }
+            }
+        }
+        off += static_cast<size_t>(recSize);
+    }
+}
+
+void DetectHostCpuTopology(uint32_t& outPhysicalCores, uint32_t& outLogicalThreads) noexcept {
+    outPhysicalCores = 0;
+    outLogicalThreads = 0;
+
+    DWORD reqLen = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &reqLen);
+    if (reqLen > 0 && reqLen < 1024 * 1024) {
+        std::vector<uint8_t> buf(reqLen);
+        if (GetLogicalProcessorInformationEx(
+                RelationProcessorCore,
+                reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()),
+                &reqLen))
+        {
+            ParseProcessorCoreTopologyBuffer(
+                buf.data(),
+                static_cast<size_t>(reqLen),
+                outPhysicalCores,
+                outLogicalThreads);
+        }
+    }
+
+    if (outLogicalThreads == 0) {
+        DWORD active = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+        outLogicalThreads = (active > 0) ? static_cast<uint32_t>(active) : 8u;
+    }
+    if (outPhysicalCores == 0) {
+        outPhysicalCores = (std::max)(1u, outLogicalThreads / 2u);
     }
 }
 
@@ -514,9 +671,382 @@ void LogWeaponBridgeDiagnostics() {
     bf1vr::Log(ss4.str());
 }
 
+bool HasValidDataContainerHeader(const uint8_t* raw) noexcept {
+    uint16_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+    std::memcpy(&w0, raw + 0x08, sizeof(w0));
+    std::memcpy(&w1, raw + 0x0A, sizeof(w1));
+    std::memcpy(&w2, raw + 0x0C, sizeof(w2));
+    std::memcpy(&w3, raw + 0x0E, sizeof(w3));
+    const bool valid0 = (w0 >= 1 && w0 <= 32767);
+    const bool valid1 = (w1 >= 1 && w1 <= 32767);
+    const bool valid2 = (w0 == 0 && w1 == 0 && w2 >= 1 && w2 <= 32767 && w3 == 0);
+    return (valid0 || valid1 || valid2) && !(w0 > 32767 && w1 > 32767);
+}
+
+bool ValidateWorldRenderSettings(uintptr_t objVa) noexcept {
+    uint8_t raw[0x4C0]{};
+    if (!FastSafeRead(objVa, raw, sizeof(raw))) return false;
+    if (!HasValidDataContainerHeader(raw)) return false;
+    if (raw[0x153] > 1 || raw[0x154] > 1 || raw[0x159] > 1 || raw[0x17A] > 1 ||
+        raw[0x44B] > 1 || raw[0x456] > 1 || raw[0x457] > 1)
+    {
+        return false;
+    }
+    float reflCullFov = 0.0f;
+    std::memcpy(&reflCullFov, raw + 0x268, sizeof(reflCullFov));
+    return std::isfinite(reflCullFov) && reflCullFov >= 0.0f && reflCullFov <= 10.0f;
+}
+
+bool ValidateGameRenderSettings(uintptr_t objVa) noexcept {
+    uint8_t raw[0x0F0]{};
+    if (!FastSafeRead(objVa, raw, sizeof(raw))) return false;
+    if (!HasValidDataContainerHeader(raw)) return false;
+    float resScale = 0.0f;
+    std::memcpy(&resScale, raw + 0x14, sizeof(resScale));
+    if (!std::isfinite(resScale) || resScale < 0.1f || resScale > 4.0f) return false;
+    return raw[0x9C] <= 1 && raw[0x9E] <= 1 && raw[0x9F] <= 1 &&
+           raw[0xAB] <= 1 && raw[0xAC] <= 1 && raw[0xB8] <= 1;
+}
+
+bool ValidateDx11DisplaySettings(uintptr_t objVa) noexcept {
+    uint8_t raw[0x138]{};
+    if (!FastSafeRead(objVa, raw, sizeof(raw))) return false;
+    if (!HasValidDataContainerHeader(raw)) return false;
+    return raw[0xB6] <= 1 && raw[0xB7] <= 1 && raw[0xB8] <= 1 &&
+           raw[0x121] <= 1 && raw[0x12E] <= 1 && raw[0x131] <= 1 && raw[0x134] <= 1;
+}
+
+bool ValidateClientSettings(uintptr_t objVa) noexcept {
+    uint8_t raw[0x140]{};
+    if (!FastSafeRead(objVa, raw, sizeof(raw))) return false;
+    if (!HasValidDataContainerHeader(raw)) return false;
+    uint32_t vrDevType = 0;
+    std::memcpy(&vrDevType, raw + 0x30, sizeof(vrDevType));
+    return vrDevType <= 32 && raw[0x129] <= 1 && raw[0x13B] <= 1;
+}
+
+bool ValidateUISettings(uintptr_t objVa) noexcept {
+    uint8_t raw[0x050]{};
+    if (!FastSafeRead(objVa, raw, sizeof(raw))) return false;
+    if (!HasValidDataContainerHeader(raw)) return false;
+    return raw[0x48] <= 1 && raw[0x49] <= 1 && raw[0x4A] <= 1;
+}
+
+bool ValidateThreadSettings(uintptr_t objVa) noexcept {
+    uint8_t raw[0x028]{};
+    if (!FastSafeRead(objVa, raw, sizeof(raw))) return false;
+    if (!HasValidDataContainerHeader(raw)) return false;
+    int32_t proc = 0, maxProc = 0, minFree = 0, prio = 0;
+    std::memcpy(&proc, raw + 0x10, sizeof(proc));
+    std::memcpy(&maxProc, raw + 0x14, sizeof(maxProc));
+    std::memcpy(&minFree, raw + 0x1C, sizeof(minFree));
+    std::memcpy(&prio, raw + 0x20, sizeof(prio));
+    return proc >= -1 && proc <= 256 &&
+           maxProc >= -1 && maxProc <= 256 &&
+           minFree >= -1 && minFree <= 256 &&
+           prio >= -16 && prio <= 16;
+}
+
+bool ValidateShaderSystemSettings(uintptr_t objVa) noexcept {
+    uint8_t raw[0x188]{};
+    if (!FastSafeRead(objVa, raw, sizeof(raw))) return false;
+    if (!HasValidDataContainerHeader(raw)) return false;
+    int32_t prepJobs = 0;
+    uint32_t maxDisp = 0;
+    std::memcpy(&prepJobs, raw + 0xC0, sizeof(prepJobs));
+    std::memcpy(&maxDisp, raw + 0xC4, sizeof(maxDisp));
+    return prepJobs >= -1 && prepJobs <= 128 &&
+           maxDisp <= 128 &&
+           raw[0x15F] <= 1 && raw[0x160] <= 1 && raw[0x170] <= 1;
+}
+
+bool ValidateVisualTerrainSettings(uintptr_t objVa) noexcept {
+    uint8_t raw[0x1C8]{};
+    if (!FastSafeRead(objVa, raw, sizeof(raw))) return false;
+    if (!HasValidDataContainerHeader(raw)) return false;
+    uint32_t buildJobs = 0, occJobs = 0, scatJobs = 0;
+    std::memcpy(&buildJobs, raw + 0xC4, sizeof(buildJobs));
+    std::memcpy(&occJobs, raw + 0xDC, sizeof(occJobs));
+    std::memcpy(&scatJobs, raw + 0x128, sizeof(scatJobs));
+    return buildJobs <= 128 && occJobs <= 128 && scatJobs <= 128 &&
+           raw[0x194] <= 1 && raw[0x1A2] <= 1 && raw[0x1A7] <= 1 && raw[0x1C0] <= 1;
+}
+
+bool ValidateVegetationSystemSettings(uintptr_t objVa) noexcept {
+    uint8_t raw[0x048]{};
+    if (!FastSafeRead(objVa, raw, sizeof(raw))) return false;
+    if (!HasValidDataContainerHeader(raw)) return false;
+    uint32_t vegJobs = 0;
+    std::memcpy(&vegJobs, raw + 0x30, sizeof(vegJobs));
+    return vegJobs <= 128 && raw[0x39] <= 1;
+}
+
+bool ValidateWaterCommonSettings(uintptr_t objVa) noexcept {
+    uint8_t raw[0x060]{};
+    if (!FastSafeRead(objVa, raw, sizeof(raw))) return false;
+    if (!HasValidDataContainerHeader(raw)) return false;
+    uint32_t occJobs = 0, simJobs = 0;
+    std::memcpy(&occJobs, raw + 0x24, sizeof(occJobs));
+    std::memcpy(&simJobs, raw + 0x44, sizeof(simJobs));
+    return occJobs <= 128 && simJobs <= 128 && raw[0x59] <= 1;
+}
+
+bool ValidateEmitterSystemSettings(uintptr_t objVa) noexcept {
+    uint8_t raw[0x0D0]{};
+    if (!FastSafeRead(objVa, raw, sizeof(raw))) return false;
+    if (!HasValidDataContainerHeader(raw)) return false;
+    int32_t forceJobs = 0;
+    std::memcpy(&forceJobs, raw + 0x14, sizeof(forceJobs));
+    return forceJobs >= -1 && forceJobs <= 128 &&
+           raw[0x99] <= 1 && raw[0x9C] <= 1 && raw[0xC4] <= 1;
+}
+
+bool ValidateGameSettings(uintptr_t objVa) noexcept {
+    uint8_t raw[0x0F0]{};
+    if (!FastSafeRead(objVa, raw, sizeof(raw))) return false;
+    if (!HasValidDataContainerHeader(raw)) return false;
+    return raw[0xE9] <= 1;
+}
+
+uintptr_t LookupResolvedVTableRva(const char* className) {
+    if (!className) return 0;
+    std::lock_guard<std::mutex> lock(g_vtableCacheMutex);
+    auto it = g_resolvedVTableRvas.find(className);
+    return (it != g_resolvedVTableRvas.end()) ? it->second : 0;
+}
+
+bool IsCachedSlotLive(MulticoreSettingsSlot slot, uintptr_t imgBase) noexcept {
+    const uintptr_t obj = g_multicoreSettings[slot].instanceVa.load(std::memory_order_relaxed);
+    const uintptr_t rva = g_multicoreSettings[slot].vtableRva.load(std::memory_order_relaxed);
+    if (!obj || !rva) return false;
+    uintptr_t liveVt = 0;
+    return FastSafeRead(obj, &liveVt, sizeof(liveVt)) && liveVt == (imgBase + rva);
+}
+
+// 统一堆扫描器：仅在栈/堆中持有 VTable RVA（零原始 VTable VA），跳过本线程栈与主模块镜像，并执行严格结构体大小 + DataContainer + 字段不变量校验
+void ScanHeapForMissingSettings(
+    const CachedImageLayout& layout,
+    bool scanHeapCameras,
+    int fastFoundCameras,
+    bool logFoundSettings)
+{
+    const uintptr_t imgBase = layout.imgBase;
+    const size_t imgSize = layout.imgSize;
+    if (!imgBase || !layout.hasRdata) return;
+
+    const uintptr_t rvaDx11Disp    = LookupResolvedVTableRva("Dx11DisplaySettings");
+    const uintptr_t rvaGameRender  = LookupResolvedVTableRva("GameRenderSettings");
+    const uintptr_t rvaWorldRender = LookupResolvedVTableRva("WorldRenderSettings");
+    const uintptr_t rvaClientSet   = LookupResolvedVTableRva("ClientSettings");
+    const uintptr_t rvaUiSet       = LookupResolvedVTableRva("UISettings");
+    const uintptr_t rvaThreadSet   = LookupResolvedVTableRva("ThreadSettings");
+    const uintptr_t rvaShaderSys   = LookupResolvedVTableRva("ShaderSystemSettings");
+    const uintptr_t rvaVisTerrain  = LookupResolvedVTableRva("VisualTerrainSettings");
+    const uintptr_t rvaVegSys      = LookupResolvedVTableRva("VegetationSystemSettings");
+    const uintptr_t rvaWaterCommon = LookupResolvedVTableRva("WaterCommonSettings");
+    const uintptr_t rvaEmitterSys  = LookupResolvedVTableRva("EmitterSystemSettings");
+    const uintptr_t rvaGameSet     = LookupResolvedVTableRva("GameSettings");
+    const uintptr_t rvaVeniceFpsCam = LookupResolvedVTableRva("VeniceFPSCamera");
+    const uintptr_t rvaFpsCam       = LookupResolvedVTableRva("FPSCamera");
+
+    const uintptr_t effectiveWrsRva = rvaWorldRender ? rvaWorldRender : kRvaWorldRenderSettingsVTable;
+    const uintptr_t effectiveGrRva  = rvaGameRender ? rvaGameRender : kRvaGameRenderSettingsVTable;
+
+    bool foundDx11        = (rvaDx11Disp == 0)    || IsCachedSlotLive(kSlotDx11DisplaySettings, imgBase);
+    bool foundGameRender  = (effectiveGrRva == 0) || IsCachedSlotLive(kSlotGameRenderSettings, imgBase);
+    bool foundWorldRender = (effectiveWrsRva == 0) || (FrostbiteTypeProbe::GetVerifiedWorldRenderSettings() != 0);
+    bool foundClientSet   = (rvaClientSet == 0)   || !logFoundSettings;
+    bool foundUiSet       = (rvaUiSet == 0)       || (FrostbiteTypeProbe::GetVerifiedUISettings() != 0);
+    bool foundThreadSet   = (rvaThreadSet == 0)   || IsCachedSlotLive(kSlotThreadSettings, imgBase);
+    bool foundShaderSys   = (rvaShaderSys == 0)   || IsCachedSlotLive(kSlotShaderSystemSettings, imgBase);
+    bool foundVisTerrain  = (rvaVisTerrain == 0)  || IsCachedSlotLive(kSlotVisualTerrainSettings, imgBase);
+    bool foundVegSys      = (rvaVegSys == 0)      || IsCachedSlotLive(kSlotVegetationSystemSettings, imgBase);
+    bool foundWaterCommon = (rvaWaterCommon == 0) || IsCachedSlotLive(kSlotWaterCommonSettings, imgBase);
+    bool foundEmitterSys  = (rvaEmitterSys == 0)  || IsCachedSlotLive(kSlotEmitterSystemSettings, imgBase);
+    bool foundGameSet     = (rvaGameSet == 0)     || IsCachedSlotLive(kSlotGameSettings, imgBase);
+
+    // 优先通过 GameRenderer 单例直读活跃 GameRenderSettings*（+0x48 live / +0x40 shadow / +0x10 兜底），零堆扫误差
+    if (!foundGameRender && effectiveGrRva != 0) {
+        uintptr_t grPtr = 0;
+        if (FastSafeRead(imgBase + kRvaGameRendererSingleton, &grPtr, sizeof(grPtr)) && grPtr) {
+            constexpr size_t kGrSettingsOffsets[3] = { 0x48, 0x40, 0x10 };
+            for (size_t off : kGrSettingsOffsets) {
+                uintptr_t cand = 0, candVptr = 0;
+                if (FastSafeRead(grPtr + off, &cand, sizeof(cand)) && cand &&
+                    FastSafeRead(cand, &candVptr, sizeof(candVptr)) &&
+                    candVptr >= layout.rdataSec.base &&
+                    (candVptr - layout.rdataSec.base) < layout.rdataSec.size &&
+                    (candVptr - imgBase) == effectiveGrRva &&
+                    ValidateGameRenderSettings(cand))
+                {
+                    foundGameRender = true;
+                    g_multicoreSettings[kSlotGameRenderSettings].vtableRva.store(effectiveGrRva, std::memory_order_relaxed);
+                    g_multicoreSettings[kSlotGameRenderSettings].instanceVa.store(cand, std::memory_order_relaxed);
+                    if (logFoundSettings) {
+                        LogSettingsInstance("GameRenderSettings", cand, imgBase, imgSize);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    auto allSettingsFound = [&]() noexcept -> bool {
+        return foundDx11 && foundGameRender && foundWorldRender && foundClientSet && foundUiSet &&
+               foundThreadSet && foundShaderSys && foundVisTerrain && foundVegSys &&
+               foundWaterCommon && foundEmitterSys && foundGameSet;
+    };
+
+    if (allSettingsFound() && (!scanHeapCameras || fastFoundCameras > 0)) {
+        return;
+    }
+
+    ULONG_PTR stackLow = 0, stackHigh = 0;
+    GetCurrentThreadStackLimits(&stackLow, &stackHigh);
+
+    const uintptr_t rdataStart = layout.rdataSec.base;
+    const size_t rdataSize = layout.rdataSec.size;
+    int foundCameras = fastFoundCameras;
+
+    MEMORY_BASIC_INFORMATION mbi{};
+    uintptr_t cur = 0x1000000;
+    constexpr uintptr_t kMaxUserAddr = 0x00007FFFFFF00000ULL;
+    std::vector<uint8_t> pageBuf;
+
+    while (cur < kMaxUserAddr && VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) == sizeof(mbi)) {
+        uintptr_t next = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        const bool isReadableRw =
+            (mbi.State == MEM_COMMIT) &&
+            (mbi.Type == MEM_PRIVATE) &&
+            ((mbi.Protect & (PAGE_READWRITE | PAGE_READONLY)) != 0) &&
+            ((mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0);
+
+        if (isReadableRw && mbi.RegionSize <= 64 * 1024 * 1024) {
+            const uintptr_t regBase = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+            const uintptr_t regEnd  = regBase + mbi.RegionSize;
+            const bool overlapsExe   = (regBase < imgBase + imgSize) && (regEnd > imgBase);
+            const bool overlapsStack = (stackHigh > stackLow) && (regBase < stackHigh) && (regEnd > stackLow);
+
+            if (!overlapsExe && !overlapsStack) {
+                constexpr size_t kChunk = 256 * 1024;
+                pageBuf.resize((std::min)(mbi.RegionSize, kChunk));
+                for (size_t cOff = 0; cOff < mbi.RegionSize; cOff += kChunk) {
+                    const size_t len = (std::min)(kChunk, mbi.RegionSize - cOff);
+                    if (!SafeRead(regBase + cOff, pageBuf.data(), len)) continue;
+                    for (size_t q = 0; q + 16 <= len; q += 8) {
+                        const uintptr_t vptr = *reinterpret_cast<const uintptr_t*>(pageBuf.data() + q);
+                        if (vptr < rdataStart || (vptr - rdataStart) >= rdataSize) continue;
+                        const uintptr_t vptrRva = vptr - imgBase;
+                        const uintptr_t objVa = regBase + cOff + q;
+                        const size_t remInRegion = mbi.RegionSize - (cOff + q);
+
+                        if (!foundDx11 && rvaDx11Disp && vptrRva == rvaDx11Disp) {
+                            if (remInRegion >= 0x138 && ValidateDx11DisplaySettings(objVa)) {
+                                foundDx11 = true;
+                                g_multicoreSettings[kSlotDx11DisplaySettings].vtableRva.store(rvaDx11Disp, std::memory_order_relaxed);
+                                g_multicoreSettings[kSlotDx11DisplaySettings].instanceVa.store(objVa, std::memory_order_relaxed);
+                                if (logFoundSettings) LogSettingsInstance("Dx11DisplaySettings", objVa, imgBase, imgSize);
+                            }
+                        } else if (!foundGameRender && effectiveGrRva && vptrRva == effectiveGrRva) {
+                            if (remInRegion >= 0x0F0 && ValidateGameRenderSettings(objVa)) {
+                                foundGameRender = true;
+                                g_multicoreSettings[kSlotGameRenderSettings].vtableRva.store(effectiveGrRva, std::memory_order_relaxed);
+                                g_multicoreSettings[kSlotGameRenderSettings].instanceVa.store(objVa, std::memory_order_relaxed);
+                                if (logFoundSettings) LogSettingsInstance("GameRenderSettings", objVa, imgBase, imgSize);
+                            }
+                        } else if (!foundWorldRender && effectiveWrsRva && vptrRva == effectiveWrsRva) {
+                            if (remInRegion >= 0x4C0 && ValidateWorldRenderSettings(objVa)) {
+                                foundWorldRender = true;
+                                g_cachedWorldRenderSettings.store(objVa, std::memory_order_relaxed);
+                                if (logFoundSettings) LogSettingsInstance("WorldRenderSettings", objVa, imgBase, imgSize);
+                            }
+                        } else if (!foundClientSet && rvaClientSet && vptrRva == rvaClientSet) {
+                            if (remInRegion >= 0x140 && ValidateClientSettings(objVa)) {
+                                foundClientSet = true;
+                                if (logFoundSettings) LogSettingsInstance("ClientSettings", objVa, imgBase, imgSize);
+                            }
+                        } else if (!foundUiSet && rvaUiSet && vptrRva == rvaUiSet) {
+                            if (remInRegion >= 0x050 && ValidateUISettings(objVa)) {
+                                foundUiSet = true;
+                                g_cachedUISettingsVTableRva.store(rvaUiSet, std::memory_order_relaxed);
+                                g_cachedUISettings.store(objVa, std::memory_order_relaxed);
+                                if (logFoundSettings) LogSettingsInstance("UISettings", objVa, imgBase, imgSize);
+                            }
+                        } else if (!foundThreadSet && rvaThreadSet && vptrRva == rvaThreadSet) {
+                            if (remInRegion >= 0x028 && ValidateThreadSettings(objVa)) {
+                                foundThreadSet = true;
+                                g_multicoreSettings[kSlotThreadSettings].vtableRva.store(rvaThreadSet, std::memory_order_relaxed);
+                                g_multicoreSettings[kSlotThreadSettings].instanceVa.store(objVa, std::memory_order_relaxed);
+                            }
+                        } else if (!foundShaderSys && rvaShaderSys && vptrRva == rvaShaderSys) {
+                            if (remInRegion >= 0x188 && ValidateShaderSystemSettings(objVa)) {
+                                foundShaderSys = true;
+                                g_multicoreSettings[kSlotShaderSystemSettings].vtableRva.store(rvaShaderSys, std::memory_order_relaxed);
+                                g_multicoreSettings[kSlotShaderSystemSettings].instanceVa.store(objVa, std::memory_order_relaxed);
+                            }
+                        } else if (!foundVisTerrain && rvaVisTerrain && vptrRva == rvaVisTerrain) {
+                            if (remInRegion >= 0x1C8 && ValidateVisualTerrainSettings(objVa)) {
+                                foundVisTerrain = true;
+                                g_multicoreSettings[kSlotVisualTerrainSettings].vtableRva.store(rvaVisTerrain, std::memory_order_relaxed);
+                                g_multicoreSettings[kSlotVisualTerrainSettings].instanceVa.store(objVa, std::memory_order_relaxed);
+                            }
+                        } else if (!foundVegSys && rvaVegSys && vptrRva == rvaVegSys) {
+                            if (remInRegion >= 0x048 && ValidateVegetationSystemSettings(objVa)) {
+                                foundVegSys = true;
+                                g_multicoreSettings[kSlotVegetationSystemSettings].vtableRva.store(rvaVegSys, std::memory_order_relaxed);
+                                g_multicoreSettings[kSlotVegetationSystemSettings].instanceVa.store(objVa, std::memory_order_relaxed);
+                            }
+                        } else if (!foundWaterCommon && rvaWaterCommon && vptrRva == rvaWaterCommon) {
+                            if (remInRegion >= 0x060 && ValidateWaterCommonSettings(objVa)) {
+                                foundWaterCommon = true;
+                                g_multicoreSettings[kSlotWaterCommonSettings].vtableRva.store(rvaWaterCommon, std::memory_order_relaxed);
+                                g_multicoreSettings[kSlotWaterCommonSettings].instanceVa.store(objVa, std::memory_order_relaxed);
+                            }
+                        } else if (!foundEmitterSys && rvaEmitterSys && vptrRva == rvaEmitterSys) {
+                            if (remInRegion >= 0x0D0 && ValidateEmitterSystemSettings(objVa)) {
+                                foundEmitterSys = true;
+                                g_multicoreSettings[kSlotEmitterSystemSettings].vtableRva.store(rvaEmitterSys, std::memory_order_relaxed);
+                                g_multicoreSettings[kSlotEmitterSystemSettings].instanceVa.store(objVa, std::memory_order_relaxed);
+                            }
+                        } else if (!foundGameSet && rvaGameSet && vptrRva == rvaGameSet) {
+                            if (remInRegion >= 0x0F0 && ValidateGameSettings(objVa)) {
+                                foundGameSet = true;
+                                g_multicoreSettings[kSlotGameSettings].vtableRva.store(rvaGameSet, std::memory_order_relaxed);
+                                g_multicoreSettings[kSlotGameSettings].instanceVa.store(objVa, std::memory_order_relaxed);
+                            }
+                        } else if (scanHeapCameras && foundCameras < 4 &&
+                                   remInRegion >= 0x1A0 &&
+                                   ((rvaVeniceFpsCam && vptrRva == rvaVeniceFpsCam) ||
+                                    (rvaFpsCam && vptrRva == rvaFpsCam)))
+                        {
+                            ++foundCameras;
+                            const char* lbl = (vptrRva == rvaVeniceFpsCam) ? "VeniceFPSCamera" : "FPSCamera";
+                            DumpCameraInstance(lbl, objVa, 0x1A0);
+                        }
+                    }
+
+                    if (!scanHeapCameras && allSettingsFound()) {
+                        break;
+                    }
+                }
+            }
+        }
+        if (!scanHeapCameras && allSettingsFound()) {
+            break;
+        }
+        if (next <= cur) break;
+        cur = next;
+    }
+
+    if (scanHeapCameras && foundCameras == 0) {
+        bf1vr::Log("  [Live Camera Instance] No live VeniceFPSCamera/FPSCamera instance matched on heap right now.");
+    }
+}
+
 } // namespace
 
 void FrostbiteTypeProbe::RunReadOnlySnapshot(const char* triggerReason, bool scanHeapCameras) {
+    std::lock_guard<std::mutex> runLock(g_probeRunMutex);
     HMODULE hExe = GetModuleHandleW(nullptr);
     if (!hExe) return;
     const uintptr_t imgBase = reinterpret_cast<uintptr_t>(hExe);
@@ -586,6 +1116,14 @@ void FrostbiteTypeProbe::RunReadOnlySnapshot(const char* triggerReason, bool sca
         { "WorldRenderSettings",                               0x3E7CE20, 0x04C0, false },
         { "ClientSettings",                                    0x3E4A6D0, 0x0140, false },
         { "UISettings",                                        0x3E52210, 0x0050, false },
+        // Wave 9: 寒霜多核并行任务与 DX11 命令分发 Settings 单例 (Build 3779779 实锤 InfoData RVA)
+        { "ThreadSettings",                                    0x3DC7728, 0x0028, false },
+        { "ShaderSystemSettings",                              0x3E6DD08, 0x0188, false },
+        { "VisualTerrainSettings",                             0x3E71C30, 0x01C8, false },
+        { "VegetationSystemSettings",                          0x3E76580, 0x0048, false },
+        { "WaterCommonSettings",                               0x3F35C00, 0x0060, false },
+        { "EmitterSystemSettings",                             0x3E0A798, 0x00D0, false },
+        { "GameSettings",                                      0x3E42180, 0x00F0, false },
         { "Camera",                                            0x3E2CF38, 0x0150, true  },
         { "TargetCamera",                                      0x3E2CFE0, 0x0160, false },
         { "FPSCamera",                                         0x3E23BB8, 0x0190, true  },
@@ -619,18 +1157,20 @@ void FrostbiteTypeProbe::RunReadOnlySnapshot(const char* triggerReason, bool sca
 
     std::vector<ResolvedClassInfo> resolved;
     resolved.reserve(sizeof(kTargets) / sizeof(kTargets[0]));
-    std::unordered_map<uintptr_t, size_t> tiToIdx;
+    std::unordered_map<uintptr_t, size_t> tiRvaToIdx;
 
     for (size_t idx = 0; idx < sizeof(kTargets) / sizeof(kTargets[0]); ++idx) {
         const auto& spec = kTargets[idx];
         ResolvedClassInfo rc{};
         rc.spec = &spec;
 
+        uintptr_t infoDataVa = 0;
         uintptr_t candidateVa = imgBase + spec.expectedInfoRva;
         uintptr_t namePtr = 0;
         std::string nm;
         if (SafeRead(candidateVa, &namePtr, sizeof(namePtr)) && ReadAsciiString(namePtr, nm) && nm == spec.name) {
-            rc.infoDataVa = candidateVa;
+            infoDataVa = candidateVa;
+            rc.infoDataRva = spec.expectedInfoRva;
         } else {
             for (size_t off = 0; off + 32 <= tiBuf.size(); off += 8) {
                 uintptr_t pName = *reinterpret_cast<const uintptr_t*>(tiBuf.data() + off);
@@ -641,35 +1181,37 @@ void FrostbiteTypeProbe::RunReadOnlySnapshot(const char* triggerReason, bool sca
                         rdataBuf[rOff + slen] == 0 &&
                         std::memcmp(rdataBuf.data() + rOff, spec.name, slen) == 0)
                     {
-                        rc.infoDataVa = typeinfoSec->base + off;
+                        infoDataVa = typeinfoSec->base + off;
+                        rc.infoDataRva = infoDataVa - imgBase;
                         break;
                     }
                 }
             }
         }
 
-        if (rc.infoDataVa) {
+        if (infoDataVa) {
             auto findPtrIn = [&](const std::vector<uint8_t>& buf, uintptr_t base) -> uintptr_t {
                 for (size_t off = 0; off + 8 <= buf.size(); off += 8) {
-                    if (*reinterpret_cast<const uintptr_t*>(buf.data() + off) == rc.infoDataVa) {
+                    if (*reinterpret_cast<const uintptr_t*>(buf.data() + off) == infoDataVa) {
                         return base + off;
                     }
                 }
                 return 0;
             };
-            rc.typeInfoVa = findPtrIn(tiBuf, typeinfoSec->base);
-            if (!rc.typeInfoVa) {
-                rc.typeInfoVa = findPtrIn(dataBuf, dataSec->base);
+            uintptr_t typeInfoVa = findPtrIn(tiBuf, typeinfoSec->base);
+            if (!typeInfoVa) {
+                typeInfoVa = findPtrIn(dataBuf, dataSec->base);
             }
-            if (rc.typeInfoVa) {
-                tiToIdx[rc.typeInfoVa] = idx;
+            if (typeInfoVa >= imgBase && typeInfoVa < imgBase + imgSize) {
+                rc.typeInfoRva = typeInfoVa - imgBase;
+                tiRvaToIdx[rc.typeInfoRva] = idx;
             }
         }
 
         resolved.push_back(rc);
     }
 
-    // 单遍扫描 .rdata (11.46 MB)，穿透 .link -> .xcode E9 跳板直接匹配所有主虚函数表
+    // 单遍扫描 .rdata (11.46 MB)，穿透 .link -> .xcode E9 跳板直接匹配所有主虚函数表（严格仅保存 RVA！）
     for (size_t off = 0; off + 16 <= rdataBuf.size(); off += 8) {
         uintptr_t fn0 = *reinterpret_cast<const uintptr_t*>(rdataBuf.data() + off);
         if (!IsInExecSections(fn0, execSecs)) continue;
@@ -677,14 +1219,14 @@ void FrostbiteTypeProbe::RunReadOnlySnapshot(const char* triggerReason, bool sca
         if (!IsInExecSections(fn1, execSecs)) continue;
 
         uintptr_t targetTi = TryResolveGetTypeTarget(fn0, execSecs, false);
-        if (!targetTi) continue;
+        if (targetTi < imgBase || targetTi >= imgBase + imgSize) continue;
 
-        auto it = tiToIdx.find(targetTi);
-        if (it != tiToIdx.end()) {
+        auto it = tiRvaToIdx.find(targetTi - imgBase);
+        if (it != tiRvaToIdx.end()) {
             auto& rc = resolved[it->second];
-            if (rc.vtableVa == 0) {
-                rc.getTypeFuncVa = fn0;
-                rc.vtableVa = rdataSec->base + off;
+            if (rc.vtableRva == 0) {
+                rc.getTypeFuncRva = fn0 - imgBase;
+                rc.vtableRva = (rdataSec->base + off) - imgBase;
             }
         }
     }
@@ -692,8 +1234,8 @@ void FrostbiteTypeProbe::RunReadOnlySnapshot(const char* triggerReason, bool sca
     {
         std::lock_guard<std::mutex> lock(g_vtableCacheMutex);
         for (const auto& rc : resolved) {
-            if (rc.vtableVa) {
-                g_resolvedVTables[rc.spec->name] = rc.vtableVa;
+            if (rc.vtableRva) {
+                g_resolvedVTableRvas[rc.spec->name] = rc.vtableRva;
             }
         }
     }
@@ -701,16 +1243,16 @@ void FrostbiteTypeProbe::RunReadOnlySnapshot(const char* triggerReason, bool sca
     for (const auto& rc : resolved) {
         std::stringstream ss;
         ss << "  [Class] " << std::left << std::setw(50) << rc.spec->name
-           << " InfoData=+0x" << std::hex << std::uppercase << (rc.infoDataVa ? rc.infoDataVa - imgBase : 0)
-           << " TypeInfo=" << (rc.typeInfoVa ? "+0x" : "0x") << (rc.typeInfoVa ? rc.typeInfoVa - imgBase : 0)
-           << " getType=" << (rc.getTypeFuncVa ? "+0x" : "0x") << (rc.getTypeFuncVa ? rc.getTypeFuncVa - imgBase : 0)
-           << " VTable=" << (rc.vtableVa ? "+0x" : "0x") << (rc.vtableVa ? rc.vtableVa - imgBase : 0);
+           << " InfoData=+0x" << std::hex << std::uppercase << rc.infoDataRva
+           << " TypeInfo=" << (rc.typeInfoRva ? "+0x" : "0x") << rc.typeInfoRva
+           << " getType=" << (rc.getTypeFuncRva ? "+0x" : "0x") << rc.getTypeFuncRva
+           << " VTable=" << (rc.vtableRva ? "+0x" : "0x") << rc.vtableRva;
         bf1vr::Log(ss.str());
 
-        if (rc.vtableVa && rc.spec->dumpVtableMethods) {
+        if (rc.vtableRva && rc.spec->dumpVtableMethods) {
             std::stringstream vs;
             vs << "    -> VTable[0..15] RVAs:";
-            size_t rOff = rc.vtableVa - rdataSec->base;
+            size_t rOff = (imgBase + rc.vtableRva) - rdataSec->base;
             for (int m = 0; m < 16 && rOff + (m + 1) * 8 <= rdataBuf.size(); ++m) {
                 uintptr_t mVa = *reinterpret_cast<const uintptr_t*>(rdataBuf.data() + rOff + m * 8);
                 if (!IsInExecSections(mVa, execSecs)) break;
@@ -728,19 +1270,34 @@ void FrostbiteTypeProbe::RunReadOnlySnapshot(const char* triggerReason, bool sca
     ProbeEngineStringXrefs("StereoSplitScreenEnable", rdataBuf, rdataSec->base, execSecs, imgBase, imgSize);
     ProbeEngineStringXrefs("SplitScreenTestViewCount", rdataBuf, rdataSec->base, execSecs, imgBase, imgSize);
 
-    uintptr_t vtblDx11Disp = 0, vtblGameRender = 0, vtblWorldRender = 0, vtblClientSet = 0, vtblUiSet = 0;
-    uintptr_t vtblVeniceFpsCam = 0, vtblFpsCam = 0;
+    uintptr_t rvaVeniceFpsCam = 0, rvaFpsCam = 0;
     for (const auto& rc : resolved) {
-        if (std::strcmp(rc.spec->name, "Dx11DisplaySettings") == 0) vtblDx11Disp = rc.vtableVa;
-        else if (std::strcmp(rc.spec->name, "GameRenderSettings") == 0) vtblGameRender = rc.vtableVa;
-        else if (std::strcmp(rc.spec->name, "WorldRenderSettings") == 0) vtblWorldRender = rc.vtableVa;
-        else if (std::strcmp(rc.spec->name, "ClientSettings") == 0) vtblClientSet = rc.vtableVa;
-        else if (std::strcmp(rc.spec->name, "UISettings") == 0) {
-            vtblUiSet = rc.vtableVa;
-            if (vtblUiSet) g_cachedUISettingsVTable.store(vtblUiSet, std::memory_order_relaxed);
+        if (!rc.vtableRva) continue;
+        if (std::strcmp(rc.spec->name, "Dx11DisplaySettings") == 0) {
+            g_multicoreSettings[kSlotDx11DisplaySettings].vtableRva.store(rc.vtableRva, std::memory_order_relaxed);
+        } else if (std::strcmp(rc.spec->name, "GameRenderSettings") == 0) {
+            g_multicoreSettings[kSlotGameRenderSettings].vtableRva.store(rc.vtableRva, std::memory_order_relaxed);
+        } else if (std::strcmp(rc.spec->name, "UISettings") == 0) {
+            g_cachedUISettingsVTableRva.store(rc.vtableRva, std::memory_order_relaxed);
+        } else if (std::strcmp(rc.spec->name, "ThreadSettings") == 0) {
+            g_multicoreSettings[kSlotThreadSettings].vtableRva.store(rc.vtableRva, std::memory_order_relaxed);
+        } else if (std::strcmp(rc.spec->name, "ShaderSystemSettings") == 0) {
+            g_multicoreSettings[kSlotShaderSystemSettings].vtableRva.store(rc.vtableRva, std::memory_order_relaxed);
+        } else if (std::strcmp(rc.spec->name, "VisualTerrainSettings") == 0) {
+            g_multicoreSettings[kSlotVisualTerrainSettings].vtableRva.store(rc.vtableRva, std::memory_order_relaxed);
+        } else if (std::strcmp(rc.spec->name, "VegetationSystemSettings") == 0) {
+            g_multicoreSettings[kSlotVegetationSystemSettings].vtableRva.store(rc.vtableRva, std::memory_order_relaxed);
+        } else if (std::strcmp(rc.spec->name, "WaterCommonSettings") == 0) {
+            g_multicoreSettings[kSlotWaterCommonSettings].vtableRva.store(rc.vtableRva, std::memory_order_relaxed);
+        } else if (std::strcmp(rc.spec->name, "EmitterSystemSettings") == 0) {
+            g_multicoreSettings[kSlotEmitterSystemSettings].vtableRva.store(rc.vtableRva, std::memory_order_relaxed);
+        } else if (std::strcmp(rc.spec->name, "GameSettings") == 0) {
+            g_multicoreSettings[kSlotGameSettings].vtableRva.store(rc.vtableRva, std::memory_order_relaxed);
+        } else if (std::strcmp(rc.spec->name, "VeniceFPSCamera") == 0) {
+            rvaVeniceFpsCam = rc.vtableRva;
+        } else if (std::strcmp(rc.spec->name, "FPSCamera") == 0) {
+            rvaFpsCam = rc.vtableRva;
         }
-        else if (std::strcmp(rc.spec->name, "VeniceFPSCamera") == 0) vtblVeniceFpsCam = rc.vtableVa;
-        else if (std::strcmp(rc.spec->name, "FPSCamera") == 0) vtblFpsCam = rc.vtableVa;
     }
 
     // 先走已实锤的 10ns 静态单例指针链读取活动相机与 GameRenderer，避免按 F8 时全堆扫描卡顿
@@ -767,94 +1324,18 @@ void FrostbiteTypeProbe::RunReadOnlySnapshot(const char* triggerReason, bool sca
             {
                 std::string typeNm;
                 const char* lbl = "ActiveCamera";
-                if (camVptr == vtblVeniceFpsCam) lbl = "VeniceFPSCamera";
-                else if (camVptr == vtblFpsCam)  lbl = "FPSCamera";
-                else if (ReadObjectTypeName(activeCam, typeNm)) lbl = typeNm.c_str();
+                if (rvaVeniceFpsCam && camVptr == (imgBase + rvaVeniceFpsCam)) lbl = "VeniceFPSCamera";
+                else if (rvaFpsCam && camVptr == (imgBase + rvaFpsCam))        lbl = "FPSCamera";
+                else if (ReadObjectTypeName(activeCam, typeNm))                lbl = typeNm.c_str();
                 DumpCameraInstance(lbl, activeCam, 0x1A0);
                 ++fastFoundCameras;
             }
         }
     }
 
-    const bool needHeapSettings =
-        (g_cachedWorldRenderSettings.load(std::memory_order_relaxed) == 0) ||
-        (g_cachedUISettings.load(std::memory_order_relaxed) == 0 && vtblUiSet != 0);
-    if (needHeapSettings || (scanHeapCameras && fastFoundCameras == 0)) {
-        bool foundDx11 = false, foundGameRender = false, foundWorldRender = false, foundClientSet = false;
-        bool foundUiSet = (vtblUiSet == 0);
-        int foundCameras = fastFoundCameras;
-
-        MEMORY_BASIC_INFORMATION mbi{};
-        uintptr_t cur = 0x1000000;
-        constexpr uintptr_t kMaxUserAddr = 0x00007FFFFFF00000ULL;
-        std::vector<uint8_t> pageBuf;
-
-        while (cur < kMaxUserAddr && VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) == sizeof(mbi)) {
-            uintptr_t next = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-            const bool isReadableRw =
-                (mbi.State == MEM_COMMIT) &&
-                (mbi.Type == MEM_PRIVATE) &&
-                ((mbi.Protect & (PAGE_READWRITE | PAGE_READONLY)) != 0) &&
-                ((mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0);
-
-            if (isReadableRw && mbi.RegionSize <= 64 * 1024 * 1024) {
-                uintptr_t regBase = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
-                if (!(regBase >= imgBase && regBase < imgBase + imgSize)) {
-                    constexpr size_t kChunk = 256 * 1024;
-                    pageBuf.resize((std::min)(mbi.RegionSize, kChunk));
-                    for (size_t cOff = 0; cOff < mbi.RegionSize; cOff += kChunk) {
-                        size_t len = (std::min)(kChunk, mbi.RegionSize - cOff);
-                        if (!SafeRead(regBase + cOff, pageBuf.data(), len)) continue;
-                        for (size_t q = 0; q + 16 <= len; q += 8) {
-                            uintptr_t vptr = *reinterpret_cast<const uintptr_t*>(pageBuf.data() + q);
-                            uintptr_t objVa = regBase + cOff + q;
-                            if (!foundDx11 && vtblDx11Disp && vptr == vtblDx11Disp) {
-                                foundDx11 = true;
-                                LogSettingsInstance("Dx11DisplaySettings", objVa, imgBase, imgSize);
-                            } else if (!foundGameRender && vtblGameRender && vptr == vtblGameRender) {
-                                foundGameRender = true;
-                                LogSettingsInstance("GameRenderSettings", objVa, imgBase, imgSize);
-                            } else if (!foundWorldRender && vtblWorldRender && vptr == vtblWorldRender) {
-                                foundWorldRender = true;
-                                g_cachedWorldRenderSettings.store(objVa, std::memory_order_relaxed);
-                                LogSettingsInstance("WorldRenderSettings", objVa, imgBase, imgSize);
-                            } else if (!foundClientSet && vtblClientSet && vptr == vtblClientSet) {
-                                foundClientSet = true;
-                                LogSettingsInstance("ClientSettings", objVa, imgBase, imgSize);
-                            } else if (!foundUiSet && vtblUiSet && vptr == vtblUiSet) {
-                                // 验证 UISettings::DrawEnable (+0x48) 属于合法布尔字节 (0 或 1)，避免误匹配栈/垃圾副本
-                                uint8_t drawByte = 0xFF;
-                                if (SafeRead(objVa + 0x48, &drawByte, 1) && (drawByte == 0 || drawByte == 1)) {
-                                    foundUiSet = true;
-                                    g_cachedUISettings.store(objVa, std::memory_order_relaxed);
-                                    LogSettingsInstance("UISettings", objVa, imgBase, imgSize);
-                                }
-                            } else if (scanHeapCameras && foundCameras < 4 &&
-                                       ((vtblVeniceFpsCam && vptr == vtblVeniceFpsCam) ||
-                                        (vtblFpsCam && vptr == vtblFpsCam)))
-                            {
-                                ++foundCameras;
-                                const char* lbl = (vptr == vtblVeniceFpsCam) ? "VeniceFPSCamera" : "FPSCamera";
-                                DumpCameraInstance(lbl, objVa, 0x1A0);
-                            }
-                        }
-
-                        if (!scanHeapCameras && foundDx11 && foundGameRender && foundWorldRender && foundClientSet && foundUiSet) {
-                            break;
-                        }
-                    }
-                }
-            }
-            if (!scanHeapCameras && foundDx11 && foundGameRender && foundWorldRender && foundClientSet && foundUiSet) {
-                break;
-            }
-            if (next <= cur) break;
-            cur = next;
-        }
-
-        if (scanHeapCameras && foundCameras == 0) {
-            bf1vr::Log("  [Live Camera Instance] No live VeniceFPSCamera/FPSCamera instance matched on heap right now.");
-        }
+    CachedImageLayout layoutCopy{};
+    if (EnsureImageLayoutCached(layoutCopy)) {
+        ScanHeapForMissingSettings(layoutCopy, scanHeapCameras, fastFoundCameras, true);
     }
 
     if (scanHeapCameras) {
@@ -868,11 +1349,18 @@ void FrostbiteTypeProbe::RunReadOnlySnapshot(const char* triggerReason, bool sca
 uintptr_t FrostbiteTypeProbe::GetVerifiedWorldRenderSettings() {
     uintptr_t addr = g_cachedWorldRenderSettings.load(std::memory_order_relaxed);
     if (!addr) return 0;
-    HMODULE hExe = GetModuleHandleW(nullptr);
-    if (!hExe) return 0;
-    uintptr_t expectedVptr = reinterpret_cast<uintptr_t>(hExe) + kRvaWorldRenderSettingsVTable;
+    CachedImageLayout layout{};
+    if (!EnsureImageLayoutCached(layout)) {
+        HMODULE hExe = GetModuleHandleW(nullptr);
+        if (!hExe) return 0;
+        layout.imgBase = reinterpret_cast<uintptr_t>(hExe);
+    }
+    const uintptr_t expectedVptr = layout.imgBase + kRvaWorldRenderSettingsVTable;
     uintptr_t liveVptr = 0;
-    if (FastSafeRead(addr, &liveVptr, sizeof(liveVptr)) && liveVptr == expectedVptr) {
+    if (FastSafeRead(addr, &liveVptr, sizeof(liveVptr)) &&
+        liveVptr == expectedVptr &&
+        ValidateWorldRenderSettings(addr))
+    {
         return addr;
     }
     return 0;
@@ -880,10 +1368,19 @@ uintptr_t FrostbiteTypeProbe::GetVerifiedWorldRenderSettings() {
 
 uintptr_t FrostbiteTypeProbe::GetVerifiedUISettings() {
     uintptr_t addr = g_cachedUISettings.load(std::memory_order_relaxed);
-    uintptr_t expectedVptr = g_cachedUISettingsVTable.load(std::memory_order_relaxed);
-    if (!addr || !expectedVptr) return 0;
+    uintptr_t rva  = g_cachedUISettingsVTableRva.load(std::memory_order_relaxed);
+    if (!addr || !rva) return 0;
+    CachedImageLayout layout{};
+    if (!EnsureImageLayoutCached(layout)) {
+        HMODULE hExe = GetModuleHandleW(nullptr);
+        if (!hExe) return 0;
+        layout.imgBase = reinterpret_cast<uintptr_t>(hExe);
+    }
     uintptr_t liveVptr = 0;
-    if (FastSafeRead(addr, &liveVptr, sizeof(liveVptr)) && liveVptr == expectedVptr) {
+    if (FastSafeRead(addr, &liveVptr, sizeof(liveVptr)) &&
+        liveVptr == (layout.imgBase + rva) &&
+        ValidateUISettings(addr))
+    {
         return addr;
     }
     return 0;
@@ -891,9 +1388,58 @@ uintptr_t FrostbiteTypeProbe::GetVerifiedUISettings() {
 
 uintptr_t FrostbiteTypeProbe::GetResolvedVTable(const char* className) {
     if (!className) return 0;
-    std::lock_guard<std::mutex> lock(g_vtableCacheMutex);
-    auto it = g_resolvedVTables.find(className);
-    return (it != g_resolvedVTables.end()) ? it->second : 0;
+    const uintptr_t rva = LookupResolvedVTableRva(className);
+    if (!rva) return 0;
+    CachedImageLayout layout{};
+    if (EnsureImageLayoutCached(layout)) {
+        return layout.imgBase + rva;
+    }
+    HMODULE hExe = GetModuleHandleW(nullptr);
+    return hExe ? (reinterpret_cast<uintptr_t>(hExe) + rva) : 0;
+}
+
+bool FrostbiteTypeProbe::HasCoreMulticoreSettings() {
+    CachedImageLayout layout{};
+    if (!EnsureImageLayoutCached(layout)) return false;
+    return IsCachedSlotLive(kSlotShaderSystemSettings, layout.imgBase) &&
+           IsCachedSlotLive(kSlotGameRenderSettings, layout.imgBase);
+}
+
+bool FrostbiteTypeProbe::RefreshMissingSettingsInstances() {
+    std::unique_lock<std::mutex> runLock(g_probeRunMutex, std::try_to_lock);
+    if (!runLock.owns_lock()) {
+        return false;
+    }
+
+    CachedImageLayout layout{};
+    if (!EnsureImageLayoutCached(layout) || !layout.hasRdata) {
+        runLock.unlock();
+        RunReadOnlySnapshot("lazy_3d_ready", false);
+        return GetVerifiedWorldRenderSettings() != 0;
+    }
+
+    bool hasVtableMap = false;
+    {
+        std::lock_guard<std::mutex> lock(g_vtableCacheMutex);
+        hasVtableMap = !g_resolvedVTableRvas.empty();
+    }
+    if (!hasVtableMap) {
+        runLock.unlock();
+        RunReadOnlySnapshot("lazy_3d_ready", false);
+        return GetVerifiedWorldRenderSettings() != 0;
+    }
+
+    ScanHeapForMissingSettings(layout, false, 0, true);
+    const uintptr_t wrs = GetVerifiedWorldRenderSettings();
+    const bool hasShader = IsCachedSlotLive(kSlotShaderSystemSettings, layout.imgBase);
+    const bool hasGr     = IsCachedSlotLive(kSlotGameRenderSettings, layout.imgBase);
+    std::ostringstream oss;
+    oss << "[FrostbiteTypeProbe] Lazy 3D settings refresh completed (wrs=0x"
+        << std::hex << std::uppercase << wrs << std::dec
+        << ", shader=" << (hasShader ? 1 : 0)
+        << ", gr=" << (hasGr ? 1 : 0) << ").";
+    bf1vr::Log(oss.str());
+    return wrs != 0;
 }
 
 uintptr_t FrostbiteTypeProbe::ResolveObjectTypeInfo(uintptr_t objectPtr) {
@@ -966,6 +1512,207 @@ bool FrostbiteTypeProbe::InheritsFromInfoDataRva(uintptr_t objectPtr, uintptr_t 
         curInfoRva = nextRva;
     }
     return false;
+}
+
+void FrostbiteTypeProbe::ApplyLosslessMulticoreOverrides(bool enable) {
+    std::lock_guard<std::mutex> lock(g_multicoreOverrideMutex);
+    if (enable == g_multicoreOverrideApplied) {
+        return;
+    }
+
+    CachedImageLayout layout{};
+    if (!EnsureImageLayoutCached(layout)) {
+        return;
+    }
+
+    auto verifySlot = [&](MulticoreSettingsSlot slot, uintptr_t& outObj, uintptr_t& outVtRva) noexcept -> bool {
+        outObj = g_multicoreSettings[slot].instanceVa.load(std::memory_order_relaxed);
+        outVtRva = g_multicoreSettings[slot].vtableRva.load(std::memory_order_relaxed);
+        if (!outObj || !outVtRva) return false;
+        uintptr_t liveVt = 0;
+        return FastSafeRead(outObj, &liveVt, sizeof(liveVt)) && liveVt == (layout.imgBase + outVtRva);
+    };
+
+    if (!enable) {
+        // 100% 还原全部被提升的引擎原值（含 VTable RVA 重验证与零代码补丁地址校验）
+        for (const auto& rec : g_savedMulticoreU32) {
+            uintptr_t liveVt = 0;
+            if (rec.saved && FastSafeRead(rec.objVa, &liveVt, sizeof(liveVt)) && liveVt == (layout.imgBase + rec.vtableRva)) {
+                FastSafeHeapWrite(rec.objVa + rec.offset, &rec.origVal, sizeof(rec.origVal), layout.imgBase, layout.imgSize);
+            }
+        }
+        for (const auto& rec : g_savedMulticoreI32) {
+            uintptr_t liveVt = 0;
+            if (rec.saved && FastSafeRead(rec.objVa, &liveVt, sizeof(liveVt)) && liveVt == (layout.imgBase + rec.vtableRva)) {
+                FastSafeHeapWrite(rec.objVa + rec.offset, &rec.origVal, sizeof(rec.origVal), layout.imgBase, layout.imgSize);
+            }
+        }
+        for (const auto& rec : g_savedMulticoreBool) {
+            uintptr_t liveVt = 0;
+            if (rec.saved && FastSafeRead(rec.objVa, &liveVt, sizeof(liveVt)) && liveVt == (layout.imgBase + rec.vtableRva)) {
+                FastSafeHeapWrite(rec.objVa + rec.offset, &rec.origVal, sizeof(rec.origVal), layout.imgBase, layout.imgSize);
+            }
+        }
+        g_savedMulticoreU32.clear();
+        g_savedMulticoreI32.clear();
+        g_savedMulticoreBool.clear();
+        g_multicoreOverrideApplied = false;
+        return;
+    }
+
+    // 至少确认主要渲染/着色器 Settings 单例已被 Startup/Lazy Snapshot 缓存；若尚未就绪则等待下一帧再试
+    uintptr_t shaderObj = 0, shaderVtRva = 0;
+    uintptr_t grObj = 0, grVtRva = 0;
+    const bool hasShader = verifySlot(kSlotShaderSystemSettings, shaderObj, shaderVtRva);
+    const bool hasGr = verifySlot(kSlotGameRenderSettings, grObj, grVtRva);
+    if (!hasShader && !hasGr) {
+        return;
+    }
+
+    uint32_t physicalCores = 0, logicalThreads = 0;
+    DetectHostCpuTopology(physicalCores, logicalThreads);
+    const bf1vr::FrostbiteThreadBudget budget = bf1vr::ComputeFrostbiteThreadBudget(logicalThreads, physicalCores);
+    // 实机崩溃转储实锤 (BF1OFFLINE.exe+0x8CE47E6): 寒霜 3 BF1 内部每工作线程对象池固定上限 8 槽，
+    // 超过 8 的 worker/dispatcher 索引会越界访问导致 0xC0000005！严格钳位至 min(physicalCores, 8)！
+    const uint32_t safePoolJobs = (std::min)((std::min)(budget.cullJobCount, physicalCores), 8u);
+    const uint32_t safeDispatchJobs = (std::min)((std::min)(budget.parallelDispatchers, physicalCores), 8u);
+
+    g_savedMulticoreU32.clear();
+    g_savedMulticoreI32.clear();
+    g_savedMulticoreBool.clear();
+
+    std::ostringstream diag;
+    diag << "[MulticoreProbe] HostCPU=" << physicalCores << "C/" << logicalThreads << "T"
+         << " safeCap(dispatch=" << safeDispatchJobs << ",cull=" << safePoolJobs << ")";
+
+    auto boostU32 = [&](uintptr_t obj, uintptr_t vtRva, size_t off, uint32_t target, const char* label) {
+        uint32_t orig = 0;
+        if (!FastSafeRead(obj + off, &orig, sizeof(orig))) return;
+        const uint32_t nextVal = (std::max)(orig, target);
+        if (nextVal != orig && FastSafeHeapWrite(obj + off, &nextVal, sizeof(nextVal), layout.imgBase, layout.imgSize)) {
+            g_savedMulticoreU32.push_back(SavedU32Field{ obj, vtRva, off, orig, true });
+            diag << " | " << label << ":" << orig << "->" << nextVal;
+        } else {
+            diag << " | " << label << ":" << orig << "(keep)";
+        }
+    };
+
+    auto boostI32 = [&](uintptr_t obj, uintptr_t vtRva, size_t off, int32_t target, const char* label) {
+        int32_t orig = 0;
+        if (!FastSafeRead(obj + off, &orig, sizeof(orig))) return;
+        if (orig < 0) {
+            diag << " | " << label << ":" << orig << "(auto)";
+            return;
+        }
+        const int32_t nextVal = (orig < target) ? target : orig;
+        if (nextVal != orig && FastSafeHeapWrite(obj + off, &nextVal, sizeof(nextVal), layout.imgBase, layout.imgSize)) {
+            g_savedMulticoreI32.push_back(SavedI32Field{ obj, vtRva, off, orig, true });
+            diag << " | " << label << ":" << orig << "->" << nextVal;
+        } else {
+            diag << " | " << label << ":" << orig << "(keep)";
+        }
+    };
+
+    auto enableBool = [&](uintptr_t obj, uintptr_t vtRva, size_t off, const char* label) {
+        uint8_t orig = 0;
+        if (!FastSafeRead(obj + off, &orig, 1) || (orig != 0 && orig != 1)) return;
+        const uint8_t one = 1;
+        if (orig == 0 && FastSafeHeapWrite(obj + off, &one, 1, layout.imgBase, layout.imgSize)) {
+            g_savedMulticoreBool.push_back(SavedBoolField{ obj, vtRva, off, orig, true });
+            diag << " | " << label << ":0->1";
+        } else {
+            diag << " | " << label << ":" << static_cast<int>(orig);
+        }
+    };
+
+    // 0. 只读诊断 ThreadSettings（启动期由 user.cfg 决定 JobManager 线程池上限）
+    uintptr_t thrObj = 0, thrVtRva = 0;
+    if (verifySlot(kSlotThreadSettings, thrObj, thrVtRva)) {
+        int32_t pCnt = 0, maxP = 0, minFree = 0, prio = 0;
+        FastSafeRead(thrObj + 0x10, &pCnt, sizeof(pCnt));
+        FastSafeRead(thrObj + 0x14, &maxP, sizeof(maxP));
+        FastSafeRead(thrObj + 0x1C, &minFree, sizeof(minFree));
+        FastSafeRead(thrObj + 0x20, &prio, sizeof(prio));
+        diag << " | ThreadSet(proc=" << pCnt << ",max=" << maxP << ",minFree=" << minFree << ",prio=" << prio << ")";
+    }
+
+    // 1. ShaderSystemSettings (严格钳位 <=8；保留 -1 动态批处理与非阻塞流水线，绝不强制开启 DispatchPrepareBlockEnable)
+    if (hasShader) {
+        boostI32(shaderObj, shaderVtRva, 0x00C0, static_cast<int32_t>(safeDispatchJobs), "Shader.PrepJobs");
+        boostU32(shaderObj, shaderVtRva, 0x00C4, safeDispatchJobs, "Shader.MaxDisp");
+        enableBool(shaderObj, shaderVtRva, 0x015F, "Shader.SetupJob");
+        uint8_t prepBlk = 0;
+        if (FastSafeRead(shaderObj + 0x0160, &prepBlk, 1)) {
+            diag << " | Shader.PrepBlk=" << static_cast<int>(prepBlk) << "(ro)";
+        }
+        enableBool(shaderObj, shaderVtRva, 0x0170, "Shader.WorkSteal");
+    }
+
+    // 2. Dx11DisplaySettings (严格只读诊断，不强制开启实验性 EndFrameJobEnable / ReleaseCmdJobsEnable)
+    uintptr_t dxObj = 0, dxVtRva = 0;
+    if (verifySlot(kSlotDx11DisplaySettings, dxObj, dxVtRva)) {
+        uint8_t drvThr = 0, endJob = 0, relJob = 0;
+        FastSafeRead(dxObj + 0x0121, &drvThr, 1);
+        FastSafeRead(dxObj + 0x012E, &endJob, 1);
+        FastSafeRead(dxObj + 0x0134, &relJob, 1);
+        diag << " | Dx11(drvThr=" << static_cast<int>(drvThr)
+             << ",endJob=" << static_cast<int>(endJob)
+             << ",relJob=" << static_cast<int>(relJob) << ")";
+    }
+
+    // 3. GameRenderSettings (静态模型并行剔除作业 <=8)
+    if (hasGr) {
+        boostU32(grObj, grVtRva, 0x0050, safePoolJobs, "GR.StaticCullJobs");
+        enableBool(grObj, grVtRva, 0x009E, "GR.JobEn");
+    }
+
+    // 4. VisualTerrainSettings (地形构建/遮挡/植被散射并行剔除 <=8)
+    uintptr_t terObj = 0, terVtRva = 0;
+    if (verifySlot(kSlotVisualTerrainSettings, terObj, terVtRva)) {
+        boostU32(terObj, terVtRva, 0x00C4, safePoolJobs, "Ter.BuildJobs");
+        boostU32(terObj, terVtRva, 0x00DC, safePoolJobs, "Ter.OccJobs");
+        boostU32(terObj, terVtRva, 0x0128, safePoolJobs, "Ter.ScatCullJobs");
+        enableBool(terObj, terVtRva, 0x0194, "Ter.UpdJobs");
+        enableBool(terObj, terVtRva, 0x01A2, "Ter.OccJobEn");
+        enableBool(terObj, terVtRva, 0x01A7, "Ter.ScatJobs");
+        enableBool(terObj, terVtRva, 0x01C0, "Ter.ParDraw");
+    }
+
+    // 5. VegetationSystemSettings (<=8)
+    uintptr_t vegObj = 0, vegVtRva = 0;
+    if (verifySlot(kSlotVegetationSystemSettings, vegObj, vegVtRva)) {
+        boostU32(vegObj, vegVtRva, 0x0030, safePoolJobs, "Veg.Jobs");
+        enableBool(vegObj, vegVtRva, 0x0039, "Veg.JobEn");
+    }
+
+    // 6. WaterCommonSettings (<=8)
+    uintptr_t watObj = 0, watVtRva = 0;
+    if (verifySlot(kSlotWaterCommonSettings, watObj, watVtRva)) {
+        boostU32(watObj, watVtRva, 0x0024, safePoolJobs, "Water.OccJobs");
+        boostU32(watObj, watVtRva, 0x0044, safePoolJobs, "Water.SimJobs");
+        enableBool(watObj, watVtRva, 0x0059, "Water.JobEn");
+    }
+
+    // 7. EmitterSystemSettings (粒子并行作业 <=8)
+    uintptr_t emObj = 0, emVtRva = 0;
+    if (verifySlot(kSlotEmitterSystemSettings, emObj, emVtRva)) {
+        boostI32(emObj, emVtRva, 0x0014, static_cast<int32_t>(safePoolJobs), "Emit.ForceJobs");
+        enableBool(emObj, emVtRva, 0x0099, "Emit.UpdJob");
+        enableBool(emObj, emVtRva, 0x009C, "Emit.JobEn");
+        enableBool(emObj, emVtRva, 0x00C4, "Emit.QuadSyncJob");
+    }
+
+    // 8. GameSettings (核心并行分发开关)
+    uintptr_t gsObj = 0, gsVtRva = 0;
+    if (verifySlot(kSlotGameSettings, gsObj, gsVtRva)) {
+        enableBool(gsObj, gsVtRva, 0x00E9, "Game.CoreParDisp");
+    }
+
+    g_multicoreOverrideApplied = true;
+    if (!g_multicoreProbeLoggedOnce) {
+        g_multicoreProbeLoggedOnce = true;
+        bf1vr::Log(diag.str());
+    }
 }
 
 } // namespace bf1vr::bf1

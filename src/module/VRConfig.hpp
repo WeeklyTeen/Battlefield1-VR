@@ -54,6 +54,11 @@ struct VRConfig {
     bool enable1pArmIk = true;
     bool showInHmdDebugPanel = false;
 
+    // ---- Performance & Lossless Multi-Core ----
+    bool enableAsyncXrSubmit = true;         // Dedicated cross-core D3D11.4 pipelined OpenXR submit thread (TID_XrSubmit)
+    bool unlockEngineMultithreading = true;  // Runtime Frostbite parallel cull & DX11 command-list dispatcher job scaling
+    bool reuseLeftEyeSunShadows = true;      // Same-tick Pass-1 reuse of Pass-0 directional shadowmaps when verified lossless
+
     // Clamp all numeric fields into valid runtime bounds and enforce ordering invariants
     // (outerRadius > innerRadius, foregripReleaseRadius >= foregripSnapRadius).
     void Sanitize();
@@ -79,6 +84,24 @@ struct VRConfig {
     // Resolve `bf1vr.ini` in the same directory as the loaded DLL (`dxgi.dll`).
     static std::wstring GetDefaultIniPath();
 };
+
+/**
+ * Topology-aware lossless Frostbite multi-core threading & parallel job budget.
+ * Tuned around 8C/16T as the primary benchmark while scaling cleanly across 4C/4T..32C/64T.
+ */
+struct FrostbiteThreadBudget {
+    uint32_t logicalThreads = 16;
+    uint32_t physicalCores = 8;
+    uint32_t maxProcessorCount = 16;
+    uint32_t minFreeProcessorCount = 0;
+    uint32_t workerJobCount = 14;
+    uint32_t parallelDispatchers = 10;
+    uint32_t cullJobCount = 10;
+};
+
+FrostbiteThreadBudget ComputeFrostbiteThreadBudget(
+    uint32_t logicalThreads,
+    uint32_t physicalCores = 0);
 
 /**
  * Thread-safe configuration holder with low-overhead hot-reload polling.

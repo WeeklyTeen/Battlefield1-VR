@@ -219,7 +219,15 @@ hide1pTorsoMesh = true\n\
 # Enable post-Ant analytical 2-bone 1P arm IK driven by VR controllers\n\
 enable1pArmIk = true\n\
 # Show compact 3D in-HMD input/profile/IK debug card above Left-Wrist HUD (Left Grip + X toggles)\n\
-showInHmdDebugPanel = false\n",
+showInHmdDebugPanel = false\n\
+\n\
+[Performance]\n\
+# Dedicated cross-core D3D11.4 pipelined OpenXR submit thread (false = synchronous TID_Dx fallback)\n\
+enableAsyncXrSubmit = true\n\
+# Runtime Frostbite parallel culling & DX11 command-list dispatcher job scaling across logical CPU threads\n\
+unlockEngineMultithreading = true\n\
+# Reuse Pass-0 directional shadowmaps on same-tick Pass-1 right eye when verified visually lossless\n\
+reuseLeftEyeSunShadows = true\n",
         if c.enable_comfort_vignette { "true" } else { "false" },
         if c.enable_dynamic_3d_reticle { "true" } else { "false" },
         c.snap_turn_degrees,

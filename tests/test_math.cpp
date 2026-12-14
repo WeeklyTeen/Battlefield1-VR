@@ -4,6 +4,7 @@
 #include "../src/bf1/FrostbiteWeaponBridge.hpp"
 #include "../src/input/VRInputMapper.hpp"
 #include "../src/input/VirtualXInputHook.hpp"
+#include "../src/input/CinemaLaserMath.hpp"
 #include "../src/module/VRConfig.hpp"
 #include "../src/render/VRGamePresenter.hpp"
 #include "../src/xr/XrActions.hpp"
@@ -3478,6 +3479,233 @@ static void TestWave6SteamVrExactResolutionCursorClipAndZeroLatencyTankSlot() {
     std::cout << "[PASS] TestWave6SteamVrExactResolutionCursorClipAndZeroLatencyTankSlot" << std::endl;
 }
 
+static void TestWave8CinemaLaserRayQuadIntersection() {
+    // 1. Canonical CinemaFlat quad at z = -2.0m, 3.2m x 1.8m (16:9), facing +Z toward viewer
+    const XrPosef quadPose{ { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 1.5f, -2.0f } };
+    const PlanarQuadFrame quad = MakePlanarQuadFromPose(quadPose, 3.2f, 1.8f);
+
+    // 1a. Center hit from (0, 1.5, 0) looking straight along -Z -> (u=0.5, v=0.5, t=2.0m)
+    {
+        const XrPosef ctrlPose{ { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 1.5f, 0.0f } };
+        const LaserQuadHit h = IntersectControllerPoseWithPlanarQuad(ctrlPose, quad);
+        assert(h.hit);
+        assert(FloatNear(h.distanceMeters, 2.0f, 1e-4f));
+        assert(FloatNear(h.u, 0.5f, 1e-4f));
+        assert(FloatNear(h.v, 0.5f, 1e-4f));
+    }
+
+    // 1b. Exact top-left corner (-1.6, 1.5 + 0.9, -2.0) -> (u=0.0, v=0.0)
+    {
+        const XMFLOAT3 origin{ 0.0f, 1.5f, 0.0f };
+        const XMFLOAT3 toTopLeft{ -1.6f, +0.9f, -2.0f };
+        const LaserQuadHit h = IntersectRayWithPlanarQuad(origin, toTopLeft, quad);
+        assert(h.hit);
+        assert(FloatNear(h.rawU, 0.0f, 1e-4f));
+        assert(FloatNear(h.rawV, 0.0f, 1e-4f));
+        assert(FloatNear(h.u, 0.0f, 1e-4f));
+        assert(FloatNear(h.v, 0.0f, 1e-4f));
+    }
+
+    // 1c. Exact bottom-right corner (+1.6, 1.5 - 0.9, -2.0) -> (u=1.0, v=1.0)
+    {
+        const XMFLOAT3 origin{ 0.0f, 1.5f, 0.0f };
+        const XMFLOAT3 toBottomRight{ +1.6f, -0.9f, -2.0f };
+        const LaserQuadHit h = IntersectRayWithPlanarQuad(origin, toBottomRight, quad);
+        assert(h.hit);
+        assert(FloatNear(h.rawU, 1.0f, 1e-4f));
+        assert(FloatNear(h.rawV, 1.0f, 1e-4f));
+        assert(FloatNear(h.u, 1.0f, 1e-4f));
+        assert(FloatNear(h.v, 1.0f, 1e-4f));
+    }
+
+    // 2. Rotated lazy-follow quad (yaw = +90 deg: quad sits at x = -2.0m, facing +X)
+    {
+        const XrPosef rotQuadPose{ YawQuat(DirectX::XM_PIDIV2), { -2.0f, 1.5f, 0.0f } };
+        const PlanarQuadFrame rotQuad = MakePlanarQuadFromPose(rotQuadPose, 3.2f, 1.8f);
+        // Controller at (0, 1.5, 0) also rotated +90 deg so its -Z ray points along -X toward quad center
+        const XrPosef rotCtrlPose{ YawQuat(DirectX::XM_PIDIV2), { 0.0f, 1.5f, 0.0f } };
+        const LaserQuadHit h = IntersectControllerPoseWithPlanarQuad(rotCtrlPose, rotQuad);
+        assert(h.hit);
+        assert(FloatNear(h.distanceMeters, 2.0f, 1e-4f));
+        assert(FloatNear(h.u, 0.5f, 1e-4f));
+        assert(FloatNear(h.v, 0.5f, 1e-4f));
+    }
+
+    // 3. Parallel ray rejection & behind-ray rejection
+    {
+        // Parallel along +X
+        const LaserQuadHit hParallel = IntersectRayWithPlanarQuad(
+            XMFLOAT3{ 0.0f, 1.5f, 0.0f }, XMFLOAT3{ 1.0f, 0.0f, 0.0f }, quad);
+        assert(!hParallel.hit);
+
+        // Pointing away (+Z) while quad is at z = -2.0m
+        const LaserQuadHit hBehind = IntersectRayWithPlanarQuad(
+            XMFLOAT3{ 0.0f, 1.5f, 0.0f }, XMFLOAT3{ 0.0f, 0.0f, +1.0f }, quad);
+        assert(!hBehind.hit);
+
+        // Controller too close (distance 0.02m <= minDistance 0.05m)
+        const LaserQuadHit hTooClose = IntersectRayWithPlanarQuad(
+            XMFLOAT3{ 0.0f, 1.5f, -1.98f }, XMFLOAT3{ 0.0f, 0.0f, -1.0f }, quad);
+        assert(!hTooClose.hit);
+    }
+
+    // 4. Margin clamping ([-0.04, 1.04] hits & clamps to [0, 1]; outside misses)
+    {
+        // Just outside left edge: rawU = -0.025 (localX = -1.68m on width 3.2m) -> hit & clamp u = 0.0
+        const LaserQuadHit hLeftMargin = IntersectRayWithPlanarQuad(
+            XMFLOAT3{ 0.0f, 1.5f, 0.0f }, XMFLOAT3{ -1.68f, 0.0f, -2.0f }, quad, 0.04f);
+        assert(hLeftMargin.hit);
+        assert(hLeftMargin.rawU < 0.0f && hLeftMargin.rawU >= -0.04f);
+        assert(FloatNear(hLeftMargin.u, 0.0f, 1e-6f));
+
+        // Just outside bottom edge: rawV = +1.025 (localY = -0.945m on height 1.8m) -> hit & clamp v = 1.0
+        const LaserQuadHit hBottomMargin = IntersectRayWithPlanarQuad(
+            XMFLOAT3{ 0.0f, 1.5f, 0.0f }, XMFLOAT3{ 0.0f, -0.945f, -2.0f }, quad, 0.04f);
+        assert(hBottomMargin.hit);
+        assert(hBottomMargin.rawV > 1.0f && hBottomMargin.rawV <= 1.04f);
+        assert(FloatNear(hBottomMargin.v, 1.0f, 1e-6f));
+
+        // Beyond 0.04 margin: rawU = -0.0625 (localX = -1.80m) -> miss
+        const LaserQuadHit hMiss = IntersectRayWithPlanarQuad(
+            XMFLOAT3{ 0.0f, 1.5f, 0.0f }, XMFLOAT3{ -1.80f, 0.0f, -2.0f }, quad, 0.04f);
+        assert(!hMiss.hit);
+    }
+
+    // 5. Trigger click hysteresis (0.55 press / 0.35 release) & strict in-window pixel clamp
+    {
+        bool pressed = false;
+        pressed = UpdateAnalogHysteresis(pressed, 0.50f);
+        assert(!pressed);
+        pressed = UpdateAnalogHysteresis(pressed, 0.55f);
+        assert(pressed);
+        pressed = UpdateAnalogHysteresis(pressed, 0.40f); // hysteresis band stays held
+        assert(pressed);
+        pressed = UpdateAnalogHysteresis(pressed, 0.35f); // release <= 0.35
+        assert(!pressed);
+
+        const ScreenPixelPoint pTL = ProjectUvToClampedWindowPixel(0.0f, 0.0f, 100, 50, 1380, 770, 2);
+        assert(pTL.x == 102 && pTL.y == 52);
+        const ScreenPixelPoint pBR = ProjectUvToClampedWindowPixel(1.0f, 1.0f, 100, 50, 1380, 770, 2);
+        assert(pBR.x == 1377 && pBR.y == 767);
+        const ScreenPixelPoint pOut = ProjectUvToClampedWindowPixel(-0.5f, 1.8f, 100, 50, 1380, 770, 2);
+        assert(pOut.x == 102 && pOut.y == 767);
+    }
+
+    // 6. Wave 8 Multiplayer Deploy Map StaticCamera classification (unspawned -> NoneOrMenu; mounted/occupied -> VehicleOrTurret3D)
+    {
+        using bf1::FrostbiteWeaponBridge;
+        using bf1::ActiveCameraKind;
+        assert(FrostbiteWeaponBridge::ClassifyStaticCameraWithSpawnContext(false, false) == ActiveCameraKind::NoneOrMenu);
+        assert(FrostbiteWeaponBridge::ClassifyStaticCameraWithSpawnContext(true,  false) == ActiveCameraKind::VehicleOrTurret3D);
+        assert(FrostbiteWeaponBridge::ClassifyStaticCameraWithSpawnContext(false, true)  == ActiveCameraKind::VehicleOrTurret3D);
+        assert(FrostbiteWeaponBridge::ClassifyStaticCameraWithSpawnContext(true,  true)  == ActiveCameraKind::VehicleOrTurret3D);
+    }
+
+    std::cout << "[PASS] TestWave8CinemaLaserRayQuadIntersection" << std::endl;
+}
+
+static void TestWave9PerformanceConfigAndThreadBudget() {
+    // 1. Default values & backwards compatibility with legacy INI lacking [Performance]
+    {
+        VRConfig defaults{};
+        assert(defaults.enableAsyncXrSubmit == true);
+        assert(defaults.unlockEngineMultithreading == true);
+        assert(defaults.reuseLeftEyeSunShadows == true);
+
+        const std::string legacyIni =
+            "[ComfortAndVisuals]\n"
+            "enableComfortVignette = false\n"
+            "[LocomotionAndStance]\n"
+            "snapTurnDegrees = 30.0\n";
+        VRConfig legacy{};
+        assert(legacy.ParseFromString(legacyIni));
+        assert(legacy.enableComfortVignette == false);
+        assert(FloatNear(legacy.snapTurnDegrees, 30.0f));
+        assert(legacy.enableAsyncXrSubmit == true);
+        assert(legacy.unlockEngineMultithreading == true);
+        assert(legacy.reuseLeftEyeSunShadows == true);
+    }
+
+    // 2. Parsing 0/1/true/false, SetKeyValue, and SerializeToString round-trip for [Performance]
+    {
+        const std::string perfIni =
+            "[Performance]\n"
+            "enableAsyncXrSubmit = 0 # fallback to sync TID_Dx\n"
+            "unlockEngineMultithreading = false\n"
+            "reuseLeftEyeSunShadows = 0 ; off\n";
+        VRConfig cfg{};
+        assert(cfg.ParseFromString(perfIni));
+        assert(cfg.enableAsyncXrSubmit == false);
+        assert(cfg.unlockEngineMultithreading == false);
+        assert(cfg.reuseLeftEyeSunShadows == false);
+
+        assert(cfg.SetKeyValue("EnableAsyncXrSubmit", "1"));
+        assert(cfg.SetKeyValue("unlockenginemultithreading", "true"));
+        assert(cfg.SetKeyValue("REUSELEFTEYESUNSHADOWS", "0"));
+        assert(cfg.enableAsyncXrSubmit == true);
+        assert(cfg.unlockEngineMultithreading == true);
+        assert(cfg.reuseLeftEyeSunShadows == false);
+
+        const std::string serialized = cfg.SerializeToString();
+        assert(serialized.find("[Performance]") != std::string::npos);
+        assert(serialized.find("enableAsyncXrSubmit = true") != std::string::npos);
+        assert(serialized.find("unlockEngineMultithreading = true") != std::string::npos);
+        assert(serialized.find("reuseLeftEyeSunShadows = false") != std::string::npos);
+
+        VRConfig rt{};
+        assert(rt.ParseFromString(serialized));
+        assert(rt.enableAsyncXrSubmit == true);
+        assert(rt.unlockEngineMultithreading == true);
+        assert(rt.reuseLeftEyeSunShadows == false);
+    }
+
+    // 3. Topology-aware Frostbite thread budget across 4C/4T..32C/64T with 8C/16T benchmark
+    {
+        const FrostbiteThreadBudget b4c4t   = ComputeFrostbiteThreadBudget(4, 4);
+        const FrostbiteThreadBudget b4c8t   = ComputeFrostbiteThreadBudget(8, 4);
+        const FrostbiteThreadBudget b6c12t  = ComputeFrostbiteThreadBudget(12, 6);
+        const FrostbiteThreadBudget b8c16t  = ComputeFrostbiteThreadBudget(16, 8);
+        const FrostbiteThreadBudget b12c24t = ComputeFrostbiteThreadBudget(24, 12);
+        const FrostbiteThreadBudget b16c32t = ComputeFrostbiteThreadBudget(32, 16);
+        const FrostbiteThreadBudget b32c64t = ComputeFrostbiteThreadBudget(64, 32);
+
+        // Primary 8C/16T benchmark invariants
+        assert(b8c16t.logicalThreads == 16u);
+        assert(b8c16t.physicalCores == 8u);
+        assert(b8c16t.maxProcessorCount == 16u);
+        assert(b8c16t.minFreeProcessorCount == 0u);
+        assert(b8c16t.workerJobCount == 14u);
+        assert(b8c16t.parallelDispatchers >= 8u && b8c16t.parallelDispatchers <= 12u);
+        assert(b8c16t.cullJobCount >= 8u && b8c16t.cullJobCount <= 12u);
+
+        // Bounds & monotonic scaling across all tested topologies
+        const FrostbiteThreadBudget all[] = { b4c4t, b4c8t, b6c12t, b8c16t, b12c24t, b16c32t, b32c64t };
+        for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); ++i) {
+            const auto& cur = all[i];
+            assert(cur.maxProcessorCount >= 4u && cur.maxProcessorCount <= 32u);
+            assert(cur.minFreeProcessorCount == 0u);
+            assert(cur.workerJobCount >= 2u && cur.workerJobCount <= cur.maxProcessorCount);
+            assert(cur.parallelDispatchers >= 2u && cur.parallelDispatchers <= cur.workerJobCount);
+            assert(cur.cullJobCount >= 2u && cur.cullJobCount <= cur.workerJobCount);
+            if (i > 0) {
+                const auto& prev = all[i - 1];
+                assert(cur.maxProcessorCount >= prev.maxProcessorCount);
+                assert(cur.workerJobCount >= prev.workerJobCount);
+                assert(cur.parallelDispatchers >= prev.parallelDispatchers);
+                assert(cur.cullJobCount >= prev.cullJobCount);
+            }
+        }
+
+        // Degenerate zero inputs fall back cleanly without underflow/zero jobs
+        const FrostbiteThreadBudget bFallback = ComputeFrostbiteThreadBudget(0, 0);
+        assert(bFallback.logicalThreads == 8u);
+        assert(bFallback.physicalCores == 4u);
+        assert(bFallback.workerJobCount >= 2u);
+    }
+
+    std::cout << "[PASS] TestWave9PerformanceConfigAndThreadBudget" << std::endl;
+}
+
 int main() {
     std::cout << "=== Running BF1VR Math, Input, IK & Telemetry Unit Tests ===" << std::endl;
     TestIdentityPose();
@@ -3513,6 +3741,8 @@ int main() {
     TestWave5_1ShotgunPelletConePickupHoldSwitchDebounceAndCinemaConfig();
     TestWave5_2PickupPreAlignHipZoneAndEmbeddedHudBinkGuard();
     TestWave6SteamVrExactResolutionCursorClipAndZeroLatencyTankSlot();
-    std::cout << "=== All 33 Unit Tests Passed! ===" << std::endl;
+    TestWave8CinemaLaserRayQuadIntersection();
+    TestWave9PerformanceConfigAndThreadBudget();
+    std::cout << "=== All 35 Unit Tests Passed! ===" << std::endl;
     return 0;
 }

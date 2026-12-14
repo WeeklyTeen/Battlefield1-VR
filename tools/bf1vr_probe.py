@@ -26,12 +26,13 @@ import ctypes
 import json
 import mmap
 import sys
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, List, Tuple
 
 PIPE_NAME = r"\\.\pipe\BF1VR_Telemetry"
 SHM_NAME = r"Local\BF1VR_SharedState"
 SHM_MAGIC = 0x31464256  # 'VBF1'
 SHM_VERSION = 2
+SUPPORTED_HOST_EXES = ("bf1.exe", "bf1offline.exe")
 
 KNOWN_ACTIONS = {
     "reload", "togglefiremode", "switchprimary", "switchsecondary",
@@ -98,6 +99,62 @@ class SharedTelemetryBlock(ctypes.Structure):
         ("rightProfile", ctypes.c_char * 64),
         ("lastAction", ctypes.c_char * 32),
     ]
+
+
+def discover_bf1_host_processes() -> List[Dict[str, Any]]:
+    """Enumerate running BF1 host processes (both bf1.exe and BF1OFFLINE.exe)."""
+    if sys.platform != "win32":
+        return []
+
+    TH32CS_SNAPPROCESS = 0x00000002
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", ctypes.c_uint32),
+            ("cntUsage", ctypes.c_uint32),
+            ("th32ProcessID", ctypes.c_uint32),
+            ("th32DefaultHeapID", ctypes.c_void_p),
+            ("th32ModuleID", ctypes.c_uint32),
+            ("cntThreads", ctypes.c_uint32),
+            ("th32ParentProcessID", ctypes.c_uint32),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", ctypes.c_uint32),
+            ("szExeFile", ctypes.c_wchar * 260),
+        ]
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    kernel32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    kernel32.Process32FirstW.restype = ctypes.c_int
+    kernel32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32NextW.restype = ctypes.c_int
+    kernel32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+
+    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snap in (None, 0, INVALID_HANDLE_VALUE):
+        return []
+
+    found: List[Dict[str, Any]] = []
+    try:
+        pe = PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        if kernel32.Process32FirstW(snap, ctypes.byref(pe)):
+            while True:
+                exe_name = pe.szExeFile
+                lower = exe_name.lower()
+                if lower in SUPPORTED_HOST_EXES:
+                    found.append({
+                        "pid": int(pe.th32ProcessID),
+                        "name": exe_name,
+                        "mode": "offline_mp" if lower == "bf1offline.exe" else "campaign",
+                    })
+                if not kernel32.Process32NextW(snap, ctypes.byref(pe)):
+                    break
+    finally:
+        kernel32.CloseHandle(snap)
+    return found
 
 
 def build_command_payload(cmd: str, **kwargs: Any) -> bytes:
@@ -320,8 +377,13 @@ def run_self_test() -> int:
     ok, resp = send_pipe_command("status")
     assert isinstance(resp, dict) and "ok" in resp
 
+    # 5. Verify dual-host process discovery (bf1.exe + BF1OFFLINE.exe) runs cleanly
+    hosts = discover_bf1_host_processes()
+    assert isinstance(hosts, list)
+    assert "bf1.exe" in SUPPORTED_HOST_EXES and "bf1offline.exe" in SUPPORTED_HOST_EXES
+
     print(f"[PASS] bf1vr_probe offline self-test passed (SharedTelemetryBlock={ctypes.sizeof(SharedTelemetryBlock)}B, "
-          f"actions={len(KNOWN_ACTIONS)}, configKeys={len(KNOWN_CONFIG_KEYS)}, liveConnected={ok}).")
+          f"actions={len(KNOWN_ACTIONS)}, configKeys={len(KNOWN_CONFIG_KEYS)}, liveConnected={ok}, hosts={len(hosts)}).")
     return 0
 
 
@@ -352,6 +414,7 @@ def main() -> int:
     p_act.add_argument("name")
 
     sub.add_parser("shm", help="Read lock-free Local\\BF1VR_SharedState directly")
+    sub.add_parser("hosts", help="List running BF1 host processes (bf1.exe / BF1OFFLINE.exe)")
 
     args = parser.parse_args()
 
@@ -361,6 +424,10 @@ def main() -> int:
     if not args.subcmd:
         parser.print_help()
         return 1
+
+    if args.subcmd == "hosts":
+        print(json.dumps({"ok": True, "hosts": discover_bf1_host_processes()}, indent=2))
+        return 0
 
     if args.subcmd == "shm":
         ok, data = read_shared_memory()

@@ -11,7 +11,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY};
 use winreg::RegKey;
 
-pub const LAUNCHER_VERSION: &str = "0.0.1";
+pub const LAUNCHER_VERSION: &str = "0.0.2";
 pub const LEGACY_BF1_EXE_SIZE: u64 = 208_568_744;
 pub const LEGACY_BF1_EXE_SHA256: &str =
     "85AB9372867DA52E0E490E315499A2B06281CB0A9B524C50CAE0BA41D59139AA";
@@ -21,6 +21,7 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
 pub const BLOCKING_PROCESS_NAMES: &[&str] = &[
     "bf1.exe",
+    "bf1offline.exe",
     "bf1trial.exe",
     "eaanticheat.gameservicelauncher.exe",
     "eaanticheat.installer.exe",
@@ -39,6 +40,9 @@ pub struct LauncherState {
     pub payload_ready: bool,
     pub game_running: bool,
     pub status_message: String,
+    pub offline_mp_installed: bool,
+    pub offline_mp_ai_mode: String,
+    pub offline_mp_running: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -104,9 +108,19 @@ pub fn resolve_junction_target(path: &Path) -> Option<PathBuf> {
     fs::canonicalize(path).ok().map(|p| strip_verbatim_prefix(&p))
 }
 
+pub fn has_bf1_executable(dir: &Path) -> bool {
+    dir.join("bf1.exe").is_file() || dir.join("BF1OFFLINE.exe").is_file()
+}
+
 pub fn is_legacy_vr_dir(dir: &Path) -> bool {
     if !dir.join("dxgi.dll").is_file() {
         return false;
+    }
+    if dir.join("EAAntiCheat.GameServiceLauncher.exe").exists() {
+        return false;
+    }
+    if dir.join("BF1OFFLINE.exe").is_file() {
+        return true;
     }
     match fs::metadata(dir.join("bf1.exe")) {
         Ok(meta) => meta.is_file() && meta.len() == LEGACY_BF1_EXE_SIZE,
@@ -118,16 +132,16 @@ pub fn is_valid_bf1_dir_or_sandbox(game_dir: &Path) -> bool {
     if game_dir.as_os_str().is_empty() {
         return false;
     }
-    if game_dir.join("bf1.exe").is_file() {
+    if has_bf1_executable(game_dir) {
         return true;
     }
     if let Some(vanilla) = sibling_vanilla_dir(game_dir) {
-        if vanilla.join("bf1.exe").is_file() {
+        if has_bf1_executable(&vanilla) {
             return true;
         }
     }
     if let Some(vr) = sibling_vr_dir(game_dir) {
-        if vr.join("bf1.exe").is_file() {
+        if has_bf1_executable(&vr) {
             return true;
         }
     }
@@ -167,8 +181,13 @@ pub fn detect_install_mode(game_dir: &Path) -> String {
         }
     }
 
+    // Standalone legacy VR or BF1OFFLINE.exe sandbox directory selected directly (no EAAC)
+    if game_dir.is_dir() && !is_reparse_point(game_dir) && is_legacy_vr_dir(game_dir) {
+        return "VRReady".to_string();
+    }
+
     let normal_game_present =
-        (game_dir.is_dir() && !is_reparse_point(game_dir) && game_dir.join("bf1.exe").is_file())
+        (game_dir.is_dir() && !is_reparse_point(game_dir) && has_bf1_executable(game_dir))
             || vanilla_exists;
 
     if normal_game_present {
@@ -515,6 +534,23 @@ pub fn discover_payload_paths_in(base_dir: &Path) -> Option<PayloadPaths> {
     })
 }
 
+pub fn resolve_active_vr_sandbox_dir(game_dir: &Path) -> Option<PathBuf> {
+    if let Some(target) = resolve_junction_target(game_dir) {
+        if target.is_dir() {
+            return Some(target);
+        }
+    }
+    if let Some(vr_dir) = sibling_vr_dir(game_dir) {
+        if vr_dir.is_dir() {
+            return Some(vr_dir);
+        }
+    }
+    if game_dir.is_dir() && !is_reparse_point(game_dir) {
+        return Some(game_dir.to_path_buf());
+    }
+    None
+}
+
 pub fn resolve_active_bf1vr_ini_path(game_dir: Option<&Path>) -> PathBuf {
     if let Some(dir) = game_dir {
         if let Some(target) = resolve_junction_target(dir) {
@@ -539,9 +575,8 @@ pub fn resolve_active_bf1vr_ini_path(game_dir: Option<&Path>) -> PathBuf {
     launcher_data_dir().join("bf1vr.ini")
 }
 
-pub fn find_running_blocking_processes() -> Vec<String> {
+pub fn find_running_pids_by_names(names_lower: &[&str]) -> Vec<(String, u32)> {
     let mut found = Vec::new();
-    let mut seen = HashSet::new();
 
     unsafe {
         let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
@@ -561,8 +596,8 @@ pub fn find_running_blocking_processes() -> Vec<String> {
                     .unwrap_or(entry.szExeFile.len());
                 let proc_name = String::from_utf16_lossy(&entry.szExeFile[..len]);
                 let lower = proc_name.to_ascii_lowercase();
-                if BLOCKING_PROCESS_NAMES.contains(&lower.as_str()) && seen.insert(lower) {
-                    found.push(proc_name);
+                if names_lower.contains(&lower.as_str()) {
+                    found.push((proc_name, entry.th32ProcessID));
                 }
                 if Process32NextW(snapshot, &mut entry).is_err() {
                     break;
@@ -572,6 +607,27 @@ pub fn find_running_blocking_processes() -> Vec<String> {
         let _ = CloseHandle(snapshot);
     }
 
+    found
+}
+
+pub fn find_bf1_offline_pids() -> Vec<u32> {
+    let mut pids: Vec<u32> = find_running_pids_by_names(&["bf1offline.exe"])
+        .into_iter()
+        .map(|(_, pid)| pid)
+        .collect();
+    pids.sort_unstable();
+    pids
+}
+
+pub fn find_running_blocking_processes() -> Vec<String> {
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    for (proc_name, _) in find_running_pids_by_names(BLOCKING_PROCESS_NAMES) {
+        let lower = proc_name.to_ascii_lowercase();
+        if seen.insert(lower) {
+            found.push(proc_name);
+        }
+    }
     found
 }
 
@@ -594,6 +650,9 @@ pub fn build_launcher_state(status_message: impl Into<String>) -> LauncherState 
     let dx11_ready = check_dx11_ready();
     let payload_ready = discover_payload_paths().is_some();
     let game_running = is_game_running();
+    let offline_mp_running = !find_bf1_offline_pids().is_empty();
+    let (offline_mp_installed, offline_mp_ai_mode) =
+        crate::offline_mp::detect_offline_mp_summary(game_dir_opt.as_deref());
 
     LauncherState {
         launcher_version: LAUNCHER_VERSION.to_string(),
@@ -606,6 +665,9 @@ pub fn build_launcher_state(status_message: impl Into<String>) -> LauncherState 
         payload_ready,
         game_running,
         status_message: status_message.into(),
+        offline_mp_installed,
+        offline_mp_ai_mode,
+        offline_mp_running,
     }
 }
 
@@ -680,5 +742,34 @@ mod tests {
             classify_openxr_runtime_path(r"C:\Program Files\Virtual Desktop Streamer\OpenXR\vdxr_win64.json"),
             "Virtual Desktop"
         );
+    }
+
+    #[test]
+    fn accepts_bf1offline_only_sandbox_and_classifies_vr_ready_vs_uninstalled() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "bf1vr_detector_offline_only_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("BF1OFFLINE.exe"), b"OFFLINE_HOST").unwrap();
+
+        // BF1OFFLINE.exe-only without dxgi.dll -> valid BF1 root, Uninstalled
+        assert!(is_valid_bf1_dir_or_sandbox(&root));
+        assert_eq!(detect_install_mode(&root), "Uninstalled");
+
+        // Add dxgi.dll (without EAAC) -> VRReady
+        fs::write(root.join("dxgi.dll"), b"VR_PROXY").unwrap();
+        assert_eq!(detect_install_mode(&root), "VRReady");
+
+        // If EAAntiCheat.GameServiceLauncher.exe is present -> must NOT report VRReady
+        fs::write(root.join("EAAntiCheat.GameServiceLauncher.exe"), b"EAAC").unwrap();
+        assert_eq!(detect_install_mode(&root), "Uninstalled");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

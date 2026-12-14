@@ -10,9 +10,250 @@ use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use windows::Win32::System::SystemInformation::{
+    GetLogicalProcessorInformationEx, RelationProcessorCore, GROUP_AFFINITY,
+    PROCESSOR_RELATIONSHIP, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const HEAVY_VANILLA_SUBDIRS: &[&str] = &["Data", "Patch", "__Installer", "Support", "__overlay"];
+const USER_CFG_MANAGED_BEGIN: &str = "// >>> BF1VR MANAGED MULTICORE BEGIN";
+const USER_CFG_MANAGED_END: &str = "// <<< BF1VR MANAGED MULTICORE END";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrostbiteThreadBudget {
+    pub logical_threads: u32,
+    pub physical_cores: u32,
+    pub max_processor_count: u32,
+    pub min_free_processor_count: u32,
+    pub worker_job_count: u32,
+    pub parallel_dispatchers: u32,
+    pub cull_job_count: u32,
+}
+
+/// Pure thread-budget formula mirrored 1:1 with `bf1vr::ComputeFrostbiteThreadBudget` in `VRConfig.cpp`.
+pub fn compute_frostbite_thread_budget(
+    mut logical_threads: u32,
+    mut physical_cores: u32,
+) -> FrostbiteThreadBudget {
+    if logical_threads == 0 {
+        logical_threads = if physical_cores > 0 { physical_cores } else { 8 };
+    }
+    logical_threads = logical_threads.clamp(2, 64);
+
+    if physical_cores == 0 {
+        physical_cores = (logical_threads / 2).max(1);
+    }
+    physical_cores = physical_cores.clamp(1, logical_threads);
+
+    let max_processor_count = logical_threads.clamp(4, 32);
+    let min_free_processor_count = 0u32;
+    let reserved_main_threads = if max_processor_count >= 8 { 2 } else { 1 };
+    let worker_job_count = (max_processor_count - reserved_main_threads).clamp(2, 24);
+    let scaled_jobs = (worker_job_count * 3) / 4;
+    let parallel_dispatchers = scaled_jobs.clamp(2, 16);
+    let cull_job_count = scaled_jobs.clamp(2, 16);
+
+    FrostbiteThreadBudget {
+        logical_threads,
+        physical_cores,
+        max_processor_count,
+        min_free_processor_count,
+        worker_job_count,
+        parallel_dispatchers,
+        cull_job_count,
+    }
+}
+
+pub fn parse_processor_core_topology_buffer(buf: &[u8]) -> (u32, u32) {
+    let mut physical_cores = 0u32;
+    let mut logical_threads = 0u32;
+
+    let header_sz = std::mem::offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous);
+    let group_count_off = header_sz + std::mem::offset_of!(PROCESSOR_RELATIONSHIP, GroupCount);
+    let group_mask_off = header_sz + std::mem::offset_of!(PROCESSOR_RELATIONSHIP, GroupMask);
+    let ga_sz = std::mem::size_of::<GROUP_AFFINITY>();
+    let mask_off = std::mem::offset_of!(GROUP_AFFINITY, Mask);
+    let mask_sz = std::mem::size_of::<usize>();
+
+    let total = buf.len();
+    let mut offset = 0usize;
+    while offset + header_sz <= total {
+        let rel = i32::from_ne_bytes([
+            buf[offset],
+            buf[offset + 1],
+            buf[offset + 2],
+            buf[offset + 3],
+        ]);
+        let rec_size = u32::from_ne_bytes([
+            buf[offset + 4],
+            buf[offset + 5],
+            buf[offset + 6],
+            buf[offset + 7],
+        ]) as usize;
+        if rec_size < header_sz || rec_size > total - offset {
+            break;
+        }
+        if rel == RelationProcessorCore.0 && rec_size >= group_mask_off {
+            let group_count = u16::from_ne_bytes([
+                buf[offset + group_count_off],
+                buf[offset + group_count_off + 1],
+            ]) as usize;
+            let needed = group_mask_off.saturating_add(group_count.saturating_mul(ga_sz));
+            if rec_size >= needed {
+                physical_cores += 1;
+                for g in 0..group_count {
+                    let ga_mask_off = offset + group_mask_off + g * ga_sz + mask_off;
+                    if let Ok(bytes) = buf[ga_mask_off..ga_mask_off + mask_sz].try_into() {
+                        let mask = usize::from_ne_bytes(bytes);
+                        logical_threads += mask.count_ones();
+                    }
+                }
+            }
+        }
+        offset += rec_size;
+    }
+
+    (physical_cores, logical_threads)
+}
+
+pub fn detect_host_cpu_topology() -> (u32, u32) {
+    let mut physical_cores = 0u32;
+    let mut logical_threads = 0u32;
+
+    unsafe {
+        let mut req_len: u32 = 0;
+        let _ = GetLogicalProcessorInformationEx(RelationProcessorCore, None, &mut req_len);
+        if req_len > 0 && req_len < 1024 * 1024 {
+            let mut buf = vec![0u8; req_len as usize];
+            if GetLogicalProcessorInformationEx(
+                RelationProcessorCore,
+                Some(buf.as_mut_ptr() as *mut SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX),
+                &mut req_len,
+            )
+            .is_ok()
+            {
+                let parsed = parse_processor_core_topology_buffer(&buf[..req_len as usize]);
+                physical_cores = parsed.0;
+                logical_threads = parsed.1;
+            }
+        }
+    }
+
+    if logical_threads == 0 {
+        logical_threads = std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(8);
+    }
+    if physical_cores == 0 {
+        physical_cores = (logical_threads / 2).max(1);
+    }
+    (physical_cores, logical_threads)
+}
+
+pub fn build_managed_user_cfg_block(budget: &FrostbiteThreadBudget) -> String {
+    // Frostbite 3 (BF1 Build 3779779) allocates fixed 8-slot per-worker pools in JobManager / render jobs:
+    // setting Thread.ProcessorCount / MaxProcessorCount > 8 (e.g. 16 -> worker #15 / 0x0F) overflows the
+    // per-worker pool array (0xC0000005 @ +0x8CE47E6). Cap strictly at min(physical_cores, 8) so all 8
+    // physical cores serve Frostbite while leaving remaining SMT threads for bf1bot, BF1VR_XrSubmit & SteamVR.
+    let safe_fb_threads = budget.physical_cores.clamp(4, 8);
+    format!(
+        "{USER_CFG_MANAGED_BEGIN}\r\n\
+// Auto-managed by BF1VRLauncher for host CPU ({}C/{}T) — 100% visually lossless (Frostbite BF1 safe <=8 worker cap)\r\n\
+Thread.ProcessorCount {}\r\n\
+Thread.MaxProcessorCount {}\r\n\
+Thread.MinFreeProcessorCount 0\r\n\
+Thread.JobThreadPriority 0\r\n\
+RenderDevice.RenderAheadLimit 1\r\n\
+RenderDevice.Dx11Enable 1\r\n\
+RenderDevice.Dx11Dot1Enable 1\r\n\
+RenderDevice.Dx11Dot1RuntimeEnable 1\r\n\
+{USER_CFG_MANAGED_END}",
+        budget.physical_cores,
+        budget.logical_threads,
+        safe_fb_threads,
+        safe_fb_threads,
+    )
+}
+
+pub fn strip_managed_user_cfg_block(existing: &str) -> String {
+    let newline = if existing.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut kept: Vec<&str> = Vec::new();
+    let mut in_block = false;
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed == USER_CFG_MANAGED_BEGIN {
+            in_block = true;
+            continue;
+        }
+        if in_block {
+            if trimmed == USER_CFG_MANAGED_END {
+                in_block = false;
+            }
+            continue;
+        }
+        kept.push(line);
+    }
+    while kept.last().is_some_and(|l| l.trim().is_empty()) {
+        kept.pop();
+    }
+    while kept.first().is_some_and(|l| l.trim().is_empty()) {
+        kept.remove(0);
+    }
+    if kept.is_empty() {
+        String::new()
+    } else {
+        format!("{}{newline}", kept.join(newline))
+    }
+}
+
+pub fn upsert_managed_user_cfg(
+    target_dir: &Path,
+    physical_cores: u32,
+    logical_threads: u32,
+) -> Result<(), String> {
+    let budget = compute_frostbite_thread_budget(logical_threads, physical_cores);
+    let block = build_managed_user_cfg_block(&budget);
+    let cfg_path = target_dir.join("user.cfg");
+    let custom_part = fs::read_to_string(&cfg_path)
+        .ok()
+        .map(|raw| strip_managed_user_cfg_block(&raw))
+        .unwrap_or_default();
+
+    let final_text = if custom_part.trim().is_empty() {
+        format!("{block}\r\n")
+    } else {
+        format!("{}\r\n\r\n{block}\r\n", custom_part.trim_end())
+    };
+    fs::write(&cfg_path, final_text)
+        .map_err(|e| format!("写入多核优化 user.cfg 失败 {}: {e}", cfg_path.display()))
+}
+
+pub fn upsert_managed_user_cfg_for_host(target_dir: &Path) -> Result<(), String> {
+    let (phys, logi) = detect_host_cpu_topology();
+    upsert_managed_user_cfg(target_dir, phys, logi)
+}
+
+pub fn strip_or_remove_managed_user_cfg(target_dir: &Path) -> Result<(), String> {
+    let cfg_path = target_dir.join("user.cfg");
+    if !cfg_path.is_file() {
+        return Ok(());
+    }
+    let raw = fs::read_to_string(&cfg_path)
+        .map_err(|e| format!("读取 user.cfg 失败 {}: {e}", cfg_path.display()))?;
+    if !raw.contains(USER_CFG_MANAGED_BEGIN) {
+        return Ok(());
+    }
+    let remaining = strip_managed_user_cfg_block(&raw);
+    if remaining.trim().is_empty() {
+        fs::remove_file(&cfg_path)
+            .map_err(|e| format!("清理托管 user.cfg 失败 {}: {e}", cfg_path.display()))?;
+    } else {
+        fs::write(&cfg_path, remaining)
+            .map_err(|e| format!("还原自定义 user.cfg 失败 {}: {e}", cfg_path.display()))?;
+    }
+    Ok(())
+}
 
 pub fn compute_file_sha256_upper(path: &Path) -> Result<String, String> {
     let mut file = File::open(path)
@@ -260,6 +501,14 @@ pub fn is_mod_residue_name(name: &str) -> bool {
         "dxgi.dll.old",
         "opengl32.dll",
         "dsound.dll",
+        // Wave 8 Offline Multiplayer (BF1BotAI-Full) zero-residue patterns
+        "bf1offline.exe",
+        "bf1bot.dll",
+        "2042lsx.dll",
+        "navigation.bf1pack",
+        "license_cache.txt",
+        "bf1offline.db",
+        "_fuck_ea_app.reg",
     ];
     if EXACT_PATTERNS.contains(&lower.as_str()) {
         return true;
@@ -267,7 +516,10 @@ pub fn is_mod_residue_name(name: &str) -> bool {
     if lower.starts_with("xinput") && lower.ends_with(".dll") {
         return true;
     }
-    if lower.starts_with("bf1vr") {
+    if lower.starts_with("bf1vr")
+        || lower.starts_with("bf1bot_")
+        || lower.starts_with("_bf1_ai_")
+    {
         return true;
     }
     if lower.ends_with(".log")
@@ -278,6 +530,71 @@ pub fn is_mod_residue_name(name: &str) -> bool {
         return true;
     }
     false
+}
+
+/// Clean any accidental offline MP files out of a restored vanilla game directory,
+/// safely backing up `config.txt` (user credentials) outside the game dir and restoring
+/// original `dbdata.dll` if an `_bf1_ai_online_backup/dbdata.dll` snapshot exists.
+pub fn cleanup_offline_mp_residue_preserving_config(
+    target_dir: &Path,
+    config_backup_dest: Option<&Path>,
+) -> Result<(), String> {
+    if !target_dir.is_dir() {
+        return Ok(());
+    }
+
+    // 1. Preserve user's config.txt credentials safely outside the vanilla directory if present
+    let cfg_src = target_dir.join("config.txt");
+    if cfg_src.is_file() {
+        if let Some(backup_dst) = config_backup_dest {
+            if let Some(parent) = backup_dst.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::copy(&cfg_src, backup_dst);
+        }
+    }
+
+    // 2. Restore original online dbdata.dll if an online backup snapshot exists
+    let online_bak_dbdata = target_dir.join("_bf1_ai_online_backup").join("dbdata.dll");
+    if online_bak_dbdata.is_file() {
+        fs::copy(&online_bak_dbdata, target_dir.join("dbdata.dll"))
+            .map_err(|e| format!("还原原版 dbdata.dll 失败: {e}"))?;
+    }
+
+    // 3. Remove offline MP files & _bf1_ai_* helper directories (never deleting non-mod files)
+    let entries = fs::read_dir(target_dir)
+        .map_err(|e| format!("扫描待清理目录失败 {}: {e}", target_dir.display()))?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| format!("枚举目录项失败: {e}"))?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        let lower = name.to_ascii_lowercase();
+        let is_offline_mp_artifact = matches!(
+            lower.as_str(),
+            "bf1offline.exe"
+                | "bf1bot.dll"
+                | "dinput8.dll"
+                | "2042lsx.dll"
+                | "navigation.bf1pack"
+                | "license_cache.txt"
+                | "bf1offline.db"
+                | "_fuck_ea_app.reg"
+        ) || lower.starts_with("bf1bot_")
+            || lower.starts_with("_bf1_ai_");
+
+        if is_offline_mp_artifact {
+            let p = entry.path();
+            if p.is_dir() && !is_reparse_point(&p) {
+                fs::remove_dir_all(&p)
+                    .map_err(|e| format!("清理离线目录失败 {}: {e}", p.display()))?;
+            } else if p.is_dir() && is_reparse_point(&p) {
+                let _ = remove_ntfs_junction_only(&p);
+            } else if p.exists() {
+                fs::remove_file(&p)
+                    .map_err(|e| format!("清理离线文件失败 {}: {e}", p.display()))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn ensure_bf1vr_ini_present(target_dir: &Path, mod_ini: Option<&Path>) -> Result<(), String> {
@@ -338,6 +655,7 @@ pub(crate) fn install_vr_mode_impl(
                 fs::copy(&payload.mod_dxgi, target.join("dxgi.dll"))
                     .map_err(|e| format!("更新 VR 沙盒 dxgi.dll 失败: {e}"))?;
                 ensure_bf1vr_ini_present(&target, payload.mod_ini.as_deref())?;
+                upsert_managed_user_cfg_for_host(&target)?;
                 let dx11_patched = match profsave_path {
                     Some(p) => enforce_profsave_dx11(p)?,
                     None => false,
@@ -354,6 +672,29 @@ pub(crate) fn install_vr_mode_impl(
     // Standard installation path: strictly verify legacy runtime/bf1.exe before touching directories
     if verify_runtime_hash {
         verify_runtime_bf1_exe(&payload.runtime_bf1_exe)?;
+    }
+
+    // Case B: Standalone BF1OFFLINE.exe sandbox directory (no EAAC) — deploy runtime/bf1.exe + mod/dxgi.dll + bf1vr.ini in place
+    if game_dir.is_dir()
+        && !is_reparse_point(game_dir)
+        && game_dir.join("BF1OFFLINE.exe").is_file()
+        && !game_dir.join("EAAntiCheat.GameServiceLauncher.exe").exists()
+    {
+        copy_dir_recursive_excluding_anticheat(&payload.runtime_dir, game_dir)?;
+        fs::copy(&payload.mod_dxgi, game_dir.join("dxgi.dll"))
+            .map_err(|e| format!("复制 mod/dxgi.dll 至离线沙盒失败: {e}"))?;
+        ensure_bf1vr_ini_present(game_dir, payload.mod_ini.as_deref())?;
+        upsert_managed_user_cfg_for_host(game_dir)?;
+        verify_and_strip_anticheat_in_vr_dir(game_dir)?;
+        let dx11_patched = match profsave_path {
+            Some(p) => enforce_profsave_dx11(p)?,
+            None => false,
+        };
+        return Ok(if dx11_patched {
+            "已向离线沙盒部署 VR 模组与战役运行依赖，并自动切换为 DX11 模式。".to_string()
+        } else {
+            "已向离线沙盒部署 VR 模组与战役运行依赖（支持单人战役与离线多人双启动）。".to_string()
+        });
     }
 
     let platform = detect_platform(game_dir);
@@ -406,6 +747,7 @@ pub(crate) fn install_vr_mode_impl(
     fs::copy(&payload.mod_dxgi, vr_dir.join("dxgi.dll"))
         .map_err(|e| format!("复制 mod/dxgi.dll 至 VR 沙盒失败: {e}"))?;
     ensure_bf1vr_ini_present(&vr_dir, payload.mod_ini.as_deref())?;
+    upsert_managed_user_cfg_for_host(&vr_dir)?;
 
     let ea_store_src = vanilla_dir.join("EAStore.ini");
     if ea_store_src.is_file() {
@@ -470,6 +812,7 @@ pub fn remount_existing_vr_sandbox(
     if let Some(p) = profsave_path {
         let _ = enforce_profsave_dx11(p)?;
     }
+    let _ = upsert_managed_user_cfg_for_host(&vr_dir);
 
     Ok("已切换至 VR 模式。".to_string())
 }
@@ -507,6 +850,12 @@ pub(crate) fn restore_vanilla_mode_impl(
             game_dir.display()
         )
     })?;
+
+    // Clean any accidental offline MP residue (if someone previously dropped files into vanilla),
+    // preserving config.txt credentials safely in launcher data dir before running purity audit.
+    let cfg_backup = crate::config::launcher_data_dir().join("offline_mp_config_backup.txt");
+    cleanup_offline_mp_residue_preserving_config(game_dir, Some(&cfg_backup))?;
+    strip_or_remove_managed_user_cfg(game_dir)?;
 
     let residues = audit_vanilla_purity(game_dir)?;
     if !residues.is_empty() {
@@ -735,5 +1084,89 @@ mod tests {
         let _ = remove_ntfs_junction_only(&vr_dir.join("Data"));
         let _ = remove_ntfs_junction_only(&vr_dir.join("Patch"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn managed_user_cfg_8c16t_generation_and_zero_residue_restore() {
+        let root = make_temp_test_root("managed_user_cfg");
+
+        // 1. Pure managed user.cfg on 8C/16T -> capped safely at <=8 Frostbite workers and deleted completely on strip
+        let dir_pure = root.join("pure");
+        fs::create_dir_all(&dir_pure).unwrap();
+        upsert_managed_user_cfg(&dir_pure, 8, 16).unwrap();
+        let txt = fs::read_to_string(dir_pure.join("user.cfg")).unwrap();
+        assert!(txt.contains("Thread.ProcessorCount 8"));
+        assert!(txt.contains("Thread.MaxProcessorCount 8"));
+        assert!(txt.contains("Thread.MinFreeProcessorCount 0"));
+        assert!(txt.contains("RenderDevice.RenderAheadLimit 1"));
+        assert!(!txt.contains("DriverInternalThreadingEnable"));
+        assert!(!txt.contains("RenderDevice.RenderAheadLimit 2"));
+        assert!(!txt.contains("Thread.MaxProcessorCount 16"));
+        assert!(!txt.contains("EndFrameJobEnable"));
+        assert!(!txt.contains("ReleaseCmdJobsEnable"));
+
+        strip_or_remove_managed_user_cfg(&dir_pure).unwrap();
+        assert!(!dir_pure.join("user.cfg").exists());
+        assert!(audit_vanilla_purity(&dir_pure).unwrap().is_empty());
+
+        // 2. Existing user custom lines -> preserved verbatim across upsert & strip!
+        let dir_custom = root.join("custom");
+        fs::create_dir_all(&dir_custom).unwrap();
+        fs::write(dir_custom.join("user.cfg"), "PerfOverlay.DrawFps 1\r\nGameTime.MaxVariableFps 144\r\n").unwrap();
+        upsert_managed_user_cfg(&dir_custom, 8, 16).unwrap();
+        let merged = fs::read_to_string(dir_custom.join("user.cfg")).unwrap();
+        assert!(merged.contains("PerfOverlay.DrawFps 1"));
+        assert!(merged.contains("GameTime.MaxVariableFps 144"));
+        assert!(merged.contains("Thread.MaxProcessorCount 8"));
+
+        // Re-upsert with 6C/12T replaces block cleanly without duplicating
+        upsert_managed_user_cfg(&dir_custom, 6, 12).unwrap();
+        let merged2 = fs::read_to_string(dir_custom.join("user.cfg")).unwrap();
+        assert_eq!(merged2.matches(USER_CFG_MANAGED_BEGIN).count(), 1);
+        assert!(merged2.contains("Thread.MaxProcessorCount 6"));
+
+        // Strip removes ONLY managed block, keeping custom lines intact
+        strip_or_remove_managed_user_cfg(&dir_custom).unwrap();
+        let restored = fs::read_to_string(dir_custom.join("user.cfg")).unwrap();
+        assert!(restored.contains("PerfOverlay.DrawFps 1"));
+        assert!(restored.contains("GameTime.MaxVariableFps 144"));
+        assert!(!restored.contains(USER_CFG_MANAGED_BEGIN));
+        assert!(!restored.contains("Thread.MaxProcessorCount"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_synthetic_8c16t_48byte_processor_core_topology_buffer() {
+        let header_sz = std::mem::offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous);
+        let group_count_off = header_sz + std::mem::offset_of!(PROCESSOR_RELATIONSHIP, GroupCount);
+        let group_mask_off = header_sz + std::mem::offset_of!(PROCESSOR_RELATIONSHIP, GroupMask);
+        let ga_sz = std::mem::size_of::<GROUP_AFFINITY>();
+        let rec_size = group_mask_off + ga_sz;
+        assert_eq!(rec_size, 48);
+
+        let mut buf = vec![0u8; 8 * rec_size];
+        for core in 0..8usize {
+            let base = core * rec_size;
+            buf[base..base + 4].copy_from_slice(&RelationProcessorCore.0.to_ne_bytes());
+            buf[base + 4..base + 8].copy_from_slice(&(rec_size as u32).to_ne_bytes());
+            buf[base + group_count_off..base + group_count_off + 2]
+                .copy_from_slice(&1u16.to_ne_bytes());
+            let smt_mask: usize = 0b11usize << (core * 2);
+            let mask_off = base + group_mask_off + std::mem::offset_of!(GROUP_AFFINITY, Mask);
+            buf[mask_off..mask_off + std::mem::size_of::<usize>()]
+                .copy_from_slice(&smt_mask.to_ne_bytes());
+        }
+
+        let (phys, logi) = parse_processor_core_topology_buffer(&buf);
+        assert_eq!((phys, logi), (8, 16));
+
+        let budget = compute_frostbite_thread_budget(logi, phys);
+        let block = build_managed_user_cfg_block(&budget);
+        assert!(block.contains("(8C/16T)"));
+        assert!(block.contains("Thread.ProcessorCount 8"));
+        assert!(block.contains("Thread.MaxProcessorCount 8"));
+        assert!(block.contains("RenderDevice.RenderAheadLimit 1"));
+        assert!(!block.contains("DriverInternalThreadingEnable"));
     }
 }

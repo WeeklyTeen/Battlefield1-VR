@@ -46,6 +46,15 @@ public:
 
     // 沿 ClassInfoData::super_ti_va (+0x20) 继承链安全向上追溯，判断对象是否派生自指定祖先 InfoData RVA
     static bool InheritsFromInfoDataRva(uintptr_t objectPtr, uintptr_t ancestorInfoDataRva, int maxDepth = 8);
+
+    // Wave 9: 100% 视觉无损多核并行任务与 DX11 命令分发加速（幂等、SEH 保护、零代码补丁、退出/关闭 100% 还原引擎原值）
+    static void ApplyLosslessMulticoreOverrides(bool enable);
+
+    // Wave 9.3.1: 若 frame 180 早期快照时部分 Settings 尚未实例化，按需轻量补扫缺失单例（不重扫 .rdata/.link）
+    static bool RefreshMissingSettingsInstances();
+
+    // 返回核心多核 Settings（ShaderSystemSettings / GameRenderSettings）是否已缓存且 VTable 校验有效
+    static bool HasCoreMulticoreSettings();
 };
 
 } // namespace bf1vr::bf1

@@ -3,11 +3,13 @@
 #include "FrostbiteTypeProbe.hpp"
 #include "../module/Logger.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
 #include <cstring>
 #include <iomanip>
+#include <mutex>
 #include <sstream>
 
 namespace bf1vr::bf1 {
@@ -216,12 +218,38 @@ float g_lastAppliedResolutionScale = 0.0f;
 uint32_t g_binkCooldownFrames = 0;
 uint32_t g_fpReadyStableFrames = 0;
 uint32_t g_leave3DCameraMissFrames = 0;
+uint32_t g_lazySettingsProbeCooldown = 0;
+uint32_t g_lazyMulticoreRetryCount = 0;
 ActiveCameraKind g_lastStable3DCamKind = ActiveCameraKind::NoneOrMenu;
 bool g_loggedMovieHold = false;
 bool g_loggedIgnoredHudBink = false;
+bool g_loggedShadowReuseGated = false;
 uint64_t g_stereoTicksRendered = 0;
 uint32_t g_weaponBridgeTickCounter = 0;
 ActiveCameraKind g_lastLoggedCamKind = ActiveCameraKind::NoneOrMenu;
+
+// Wave 8.1: Lightweight zero-overhead QPC CPU sub-stage timers
+std::mutex g_perfStatsMutex;
+StereoPerfSubStageStats g_perfStats{};
+int64_t g_perfLastRenderEndQpc = 0;
+double g_perfPendingEye0PrepMs = 0.0;
+
+inline int64_t NowQpc() noexcept {
+    LARGE_INTEGER q{};
+    QueryPerformanceCounter(&q);
+    return q.QuadPart;
+}
+
+double QpcDeltaMs(int64_t startQpc, int64_t endQpc) noexcept {
+    static double s_qpcToMs = 0.0;
+    if (s_qpcToMs == 0.0) {
+        LARGE_INTEGER freq{};
+        if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
+            s_qpcToMs = 1000.0 / static_cast<double>(freq.QuadPart);
+        }
+    }
+    return (endQpc > startQpc) ? static_cast<double>(endQpc - startQpc) * s_qpcToMs : 0.0;
+}
 
 bool SafeReadMem(uintptr_t addr, void* dst, size_t len) noexcept {
     if (addr < 0x10000 || addr > 0x00007FFFFFFF0000ULL) return false;
@@ -288,7 +316,9 @@ bool DidEngineDispatchRenderFrame(void* rendererPtr, float prevSavedVal) noexcep
     return true;
 }
 
-void SetWorldRenderStereoOverrides(bool enableForStereo) {
+void SetWorldRenderStereoOverrides(bool enableForStereo, bool unlockEngineMultithreading = false) {
+    FrostbiteTypeProbe::ApplyLosslessMulticoreOverrides(enableForStereo && unlockEngineMultithreading);
+
     const uintptr_t wrs = FrostbiteTypeProbe::GetVerifiedWorldRenderSettings();
 
     if (!enableForStereo) {
@@ -760,6 +790,26 @@ StereoReadinessResult EvaluateRealtime3DStereoReady(void* thisPtr, bool hasIncom
 
     bool wrsRenderEnabled = true;
     uintptr_t wrs = FrostbiteTypeProbe::GetVerifiedWorldRenderSettings();
+    if (raw3DCam && wrs == 0) {
+        if (g_lazySettingsProbeCooldown == 0) {
+            g_lazySettingsProbeCooldown = 120;
+            FrostbiteTypeProbe::RefreshMissingSettingsInstances();
+            wrs = FrostbiteTypeProbe::GetVerifiedWorldRenderSettings();
+        } else {
+            --g_lazySettingsProbeCooldown;
+        }
+    } else if (raw3DCam && !FrostbiteTypeProbe::HasCoreMulticoreSettings() && g_lazyMulticoreRetryCount < 3) {
+        if (g_lazySettingsProbeCooldown == 0) {
+            g_lazySettingsProbeCooldown = 120;
+            ++g_lazyMulticoreRetryCount;
+            FrostbiteTypeProbe::RefreshMissingSettingsInstances();
+        } else {
+            --g_lazySettingsProbeCooldown;
+        }
+    } else if (wrs != 0) {
+        g_lazySettingsProbeCooldown = 0;
+    }
+
     if (wrs != 0) {
         uint8_t wrsEnByte = 1;
         if (SafeReadMem(wrs + kOffWrsBaseEnable, &wrsEnByte, 1)) {
@@ -986,9 +1036,10 @@ void __fastcall Hooked_GameRenderer_PrepareViews(
     }
 
     if (!canRunVrPrepare || !stereoLatched || !tickSnap.hasValidPoses || tickSnap.activeMode == VRStereoMode::CinemaFlat) {
+        g_perfPendingEye0PrepMs = 0.0;
         SetInactiveSkipFrameOverride(thisPtr, false);
         SetGameRenderResolutionScaleOverride(thisPtr, false, 1.0f);
-        SetWorldRenderStereoOverrides(false);
+        SetWorldRenderStereoOverrides(false, false);
         g_hasPrevEyeView[0] = false;
         g_hasPrevEyeView[1] = false;
         g_decoupledRigYaw.Reset();
@@ -1058,7 +1109,11 @@ void __fastcall Hooked_GameRenderer_PrepareViews(
         thisPtr,
         tickSnap.desiredEngineResolutionScale >= 0.5f,
         tickSnap.desiredEngineResolutionScale);
-    SetWorldRenderStereoOverrides(true);
+    SetWorldRenderStereoOverrides(true, tickSnap.unlockEngineMultithreading);
+    if (tickSnap.reuseLeftEyeSunShadows && !g_loggedShadowReuseGated) {
+        g_loggedShadowReuseGated = true;
+        bf1vr::Log("[GameRendererHook] Pass-1 sun shadow skip (+0x0164) safely gated OFF pending live decrypted WorldRenderModule RenderGraph verification (keeping 100% lossless dual-eye shadows).");
+    }
 
     // 在 TID_Client 主线程执行 FrostbiteWeaponBridge（与相机完全同帧同坐标系，零跨线程竞态）：
     //   - InfantryFirstPerson：驱动 6DoF 武器、双手护木协同、弹道解耦、近墙防穿模射线与 HUD 显隐；
@@ -1150,6 +1205,7 @@ void __fastcall Hooked_GameRenderer_PrepareViews(
     }
 
     // 在 WorldRenderModule::vtable[2] 运行前直接向 m_views[0] 注入 Pass 0 (左眼 / 单遍中心眼) 6DoF 与对称包络视锥
+    const int64_t tEye0PrepStart = NowQpc();
     PrepareEngineModulesForEye(
         thisPtr,
         viewCount,
@@ -1158,6 +1214,7 @@ void __fastcall Hooked_GameRenderer_PrepareViews(
         g_tickStereo.currentEyePose,
         g_tickStereo.currentEyeFov,
         true);
+    g_perfPendingEye0PrepMs = QpcDeltaMs(tEye0PrepStart, NowQpc());
 }
 
 uint64_t __fastcall Hooked_GameRenderer_GetAffinity(void* thisPtr) {
@@ -1208,10 +1265,13 @@ void __fastcall Hooked_GameRenderer_Render(
         return;
     }
 
+    const int64_t tRenderEntry = NowQpc();
+
     IStereoFrameController* ctrl = g_controller.load(std::memory_order_relaxed);
     if (!ctrl) {
         g_tickStereo.active = false;
         g_origRender(thisPtr, simDeltaTime, renderDeltaTime, viewCount, viewInfos, outSyncJob, outDispatchJob);
+        g_perfLastRenderEndQpc = NowQpc();
         return;
     }
 
@@ -1224,12 +1284,14 @@ void __fastcall Hooked_GameRenderer_Render(
         }
         g_tickStereo.active = false;
         g_tickStereo.latchedThisTick = false;
+        g_perfPendingEye0PrepMs = 0.0;
         ctrl->EnqueueSubmittedEnginePass(EnginePassKind::CinemaFlat, cinemaSnap);
         const float savedDt = MarkRenderDispatchSentinel(thisPtr);
         g_origRender(thisPtr, simDeltaTime, renderDeltaTime, viewCount, viewInfos, outSyncJob, outDispatchJob);
         if (!DidEngineDispatchRenderFrame(thisPtr, savedDt)) {
             ctrl->CancelEnqueuedEnginePassIfUntouched(EnginePassKind::CinemaFlat, cinemaSnap.pairId);
         }
+        g_perfLastRenderEndQpc = NowQpc();
         return;
     }
 
@@ -1265,11 +1327,18 @@ void __fastcall Hooked_GameRenderer_Render(
         if (!DidEngineDispatchRenderFrame(thisPtr, savedDt)) {
             ctrl->CancelEnqueuedEnginePassIfUntouched(EnginePassKind::Mono6DoF, g_tickStereo.snap.pairId);
         }
+        g_perfPendingEye0PrepMs = 0.0;
+        g_perfLastRenderEndQpc = NowQpc();
         return;
     }
 
     // ==== 分支 B：复刻 Client::update (+0x0B4B2AB..+0x0B4B347) 原生同 Tick 双眼多通道立体渲染协议 ====
     // Pass 0 (左眼 StereoLeft)：已在 Hooked_GameRenderer_PrepareViews 中通过 sub_F698A0 + WorldRenderModule::vtable[2] 完成构建准备
+    const double eye0PrepMs = g_perfPendingEye0PrepMs;
+    g_perfPendingEye0PrepMs = 0.0;
+    const double rawGapMs = (g_perfLastRenderEndQpc > 0) ? QpcDeltaMs(g_perfLastRenderEndQpc, tRenderEntry) : -1.0;
+    const double netSimGapMs = (rawGapMs >= 0.0 && rawGapMs <= 250.0) ? (std::max)(0.0, rawGapMs - eye0PrepMs) : -1.0;
+
     FrostbiteJobHandle pass0SyncJob{};
     g_pfnJobHandleCtor(&pass0SyncJob);
 
@@ -1282,9 +1351,13 @@ void __fastcall Hooked_GameRenderer_Render(
     }
     ctrl->EnqueueSubmittedEnginePass(EnginePassKind::StereoLeft, g_tickStereo.snap);
     const float savedDt0 = MarkRenderDispatchSentinel(thisPtr);
+    const int64_t tEye0RenderStart = NowQpc();
     g_origRender(thisPtr, simDeltaTime, renderDeltaTime, viewCount, viewInfos, &pass0SyncJob, outDispatchJob);
+    const int64_t tEye0RenderEnd = NowQpc();
+    const double eye0RenderMs = QpcDeltaMs(tEye0RenderStart, tEye0RenderEnd);
     const bool pass0Dispatched = DidEngineDispatchRenderFrame(thisPtr, savedDt0);
 
+    const int64_t tEye0SyncStart = NowQpc();
     const char* waitRenderSyncStr = reinterpret_cast<const char*>(g_imgBase + kRvaWaitRenderSyncStr);
     g_pfnWaitForJob(&pass0SyncJob, waitRenderSyncStr, 0);
 
@@ -1293,6 +1366,7 @@ void __fastcall Hooked_GameRenderer_Render(
         if (outSyncJob) {
             g_pfnJobHandleCtor(reinterpret_cast<FrostbiteJobHandle*>(outSyncJob));
         }
+        g_perfLastRenderEndQpc = NowQpc();
         return;
     }
 
@@ -1301,6 +1375,7 @@ void __fastcall Hooked_GameRenderer_Render(
     if (g_origWaitPrevDispatch) {
         g_origWaitPrevDispatch(thisPtr);
     }
+    const double eye0SyncWaitMs = QpcDeltaMs(tEye0SyncStart, NowQpc());
 
     // Pass 1 (右眼 StereoRight)：完整执行 vtable[5] (sub_F698A0 + 右眼注入 + WorldRenderModule::vtable[2]) -> vtable[7]
     g_tickStereo.currentEyeSlot = 1;
@@ -1310,6 +1385,7 @@ void __fastcall Hooked_GameRenderer_Render(
     if (refreshSkeletonRender) {
         FrostbiteWeaponBridge::Instance().RefreshPostAntSkeletonBeforeRender();
     }
+    const int64_t tEye1PrepStart = NowQpc();
     PrepareEngineModulesForEye(
         thisPtr,
         viewCount,
@@ -1318,17 +1394,39 @@ void __fastcall Hooked_GameRenderer_Render(
         g_tickStereo.currentEyePose,
         g_tickStereo.currentEyeFov,
         true);
+    const double eye1PrepMs = QpcDeltaMs(tEye1PrepStart, NowQpc());
 
     if (refreshSkeletonRender) {
         FrostbiteWeaponBridge::Instance().RefreshPostAntSkeletonBeforeRender();
     }
     ctrl->EnqueueSubmittedEnginePass(EnginePassKind::StereoRight, g_tickStereo.snap);
     const float savedDt1 = MarkRenderDispatchSentinel(thisPtr);
+    const int64_t tEye1RenderStart = NowQpc();
     g_origRender(thisPtr, 0.0f, 0.0f, viewCount, viewInfos, outSyncJob, outDispatchJob);
+    const int64_t tEye1RenderEnd = NowQpc();
+    const double eye1RenderMs = QpcDeltaMs(tEye1RenderStart, tEye1RenderEnd);
     const bool pass1Dispatched = DidEngineDispatchRenderFrame(thisPtr, savedDt1);
     if (!pass1Dispatched) {
         ctrl->CancelEnqueuedEnginePassIfUntouched(EnginePassKind::StereoRight, g_tickStereo.snap.pairId);
+        g_perfLastRenderEndQpc = NowQpc();
         return;
+    }
+
+    const int64_t tRenderExit = NowQpc();
+    g_perfLastRenderEndQpc = tRenderExit;
+    {
+        std::lock_guard<std::mutex> lock(g_perfStatsMutex);
+        ++g_perfStats.stereoTicks;
+        if (netSimGapMs >= 0.0) {
+            g_perfStats.simGapSumMs += netSimGapMs;
+            ++g_perfStats.simGapTicks;
+        }
+        g_perfStats.eye0PrepSumMs     += eye0PrepMs;
+        g_perfStats.eye0RenderSumMs   += eye0RenderMs;
+        g_perfStats.eye0SyncWaitSumMs += eye0SyncWaitMs;
+        g_perfStats.eye1PrepSumMs     += eye1PrepMs;
+        g_perfStats.eye1RenderSumMs   += eye1RenderMs;
+        g_perfStats.renderTid          = static_cast<uint32_t>(GetCurrentThreadId());
     }
 
     ++g_stereoTicksRendered;
@@ -1353,6 +1451,15 @@ bool FrostbiteGameRendererHook::IsFirstPersonCameraActive() {
 
 bool FrostbiteGameRendererHook::IsInstalled() {
     return g_installed.load(std::memory_order_relaxed);
+}
+
+bool FrostbiteGameRendererHook::ConsumePerfSubStageStats(StereoPerfSubStageStats& out) {
+    std::lock_guard<std::mutex> lock(g_perfStatsMutex);
+    out = g_perfStats;
+    const uint32_t savedTid = g_perfStats.renderTid;
+    g_perfStats = StereoPerfSubStageStats{};
+    g_perfStats.renderTid = savedTid;
+    return out.stereoTicks > 0;
 }
 
 bool FrostbiteGameRendererHook::EnsureInstalled(IStereoFrameController* controller) {
@@ -1435,7 +1542,7 @@ void FrostbiteGameRendererHook::Uninstall() {
         SetInactiveSkipFrameOverride(reinterpret_cast<void*>(g_hookedInstance), false);
         SetGameRenderResolutionScaleOverride(reinterpret_cast<void*>(g_hookedInstance), false, 1.0f);
     }
-    SetWorldRenderStereoOverrides(false);
+    SetWorldRenderStereoOverrides(false, false);
     FrostbiteWeaponBridge::Instance().RestoreVanillaHudDrawEnable();
     g_controller.store(nullptr, std::memory_order_relaxed);
 
@@ -1457,9 +1564,18 @@ void FrostbiteGameRendererHook::Uninstall() {
     g_binkCooldownFrames = 0;
     g_fpReadyStableFrames = 0;
     g_leave3DCameraMissFrames = 0;
+    g_lazySettingsProbeCooldown = 0;
+    g_lazyMulticoreRetryCount = 0;
     g_lastStable3DCamKind = ActiveCameraKind::NoneOrMenu;
     g_loggedMovieHold = false;
     g_loggedIgnoredHudBink = false;
+    g_loggedShadowReuseGated = false;
+    g_perfLastRenderEndQpc = 0;
+    g_perfPendingEye0PrepMs = 0.0;
+    {
+        std::lock_guard<std::mutex> lock(g_perfStatsMutex);
+        g_perfStats = StereoPerfSubStageStats{};
+    }
     g_installed.store(false, std::memory_order_relaxed);
 }
 
