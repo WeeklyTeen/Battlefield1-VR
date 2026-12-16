@@ -8,6 +8,8 @@
     turretStickSensitivity: 1.0,
     oneHandedWeightDamping: 1.0,
     weaponAimPitchOffsetDeg: 0.0,
+    resolutionScale: 1.0,
+    openxrRuntime: 'auto',
   });
 
   const DEFAULT_OFFLINE_SETTINGS = Object.freeze({
@@ -77,7 +79,7 @@
   });
 
   const PREVIEW_STATE = Object.freeze({
-    launcherVersion: '0.0.3',
+    launcherVersion: '0.0.4-beta1',
     gameDir: '',
     platform: 'Unknown',
     installMode: 'Uninstalled',
@@ -90,6 +92,51 @@
     offlineMpAiMode: 'UNINSTALLED',
     offlineMpRunning: false,
     statusMessage: '当前为浏览器静态预览模式，请通过 Tauri 启动器运行完整功能。',
+  });
+
+  const PREVIEW_DOCTOR = Object.freeze({
+    gpuName: '预览模式显卡（示例 12.0 GB）',
+    gpuVramMb: 12288,
+    gpuVramGb: 12.0,
+    gpuAdapters: [],
+    isDualGpuOptimus: false,
+    dgpuPreferenceBound: false,
+    recommendedResolutionScale: 0.9,
+    cpuPhysicalCores: 8,
+    cpuPCores: 8,
+    cpuECores: 0,
+    cpuLogicalThreads: 16,
+    cpuIsHybrid: false,
+    frostbiteWorkerCount: 8,
+    activeOpenxrRuntime: '未检测到',
+    openxrReady: false,
+    configuredOpenxrRuntime: 'auto',
+    profsaveExists: false,
+    profsaveDx11Ready: true,
+    profsaveWindowedReady: false,
+    profsaveVsyncOff: true,
+    profsaveHdrOff: true,
+    profsaveVrReady: false,
+    profsaveBackupExists: false,
+    runningVrProcesses: [],
+    runningConflictProcesses: [],
+    frameGenWarningDetected: false,
+    overallStatus: 'warn',
+    hints: [
+      {
+        severity: 'info',
+        title: '驱动插帧与覆盖层提醒',
+        detail: '如使用 RTX 50 系 Smooth Motion、AMD AFMF 或 Lossless Scaling，建议在驱动中为 bf1.exe 关闭全局插帧。',
+      },
+    ],
+  });
+
+  const OPENXR_RUNTIME_LABELS = Object.freeze({
+    auto: '自动识别',
+    vdxr: 'Virtual Desktop (VDXR)',
+    steamvr: 'SteamVR',
+    oculus: 'Meta Quest Link',
+    pico: 'PICO Connect',
   });
 
   const DIFFICULTY_LABELS = Object.freeze(['萌新', '休闲', '无限制', '硬核', '地狱']);
@@ -113,6 +160,7 @@
     activeTab: 'launch',
     busy: false,
     launcher: null,
+    doctor: null,
     config: { ...DEFAULT_CONFIG },
     configLoaded: false,
     configDirty: false,
@@ -125,6 +173,7 @@
     offlinePollTimer: null,
     offlinePollInFlight: false,
     prevDownloadState: 'idle',
+    prevMonitorState: 'idle',
 
     launchNotice: null, // { tone: 'neutral' | 'ok' | 'warn' | 'err', text: string }
     offlineNotice: null,
@@ -152,6 +201,18 @@
     envDx11Status: document.getElementById('env-dx11-status'),
     envOpenxrStatus: document.getElementById('env-openxr-status'),
     envOfflineStatus: document.getElementById('env-offline-status'),
+    doctorOverallTag: document.getElementById('doctor-overall-tag'),
+    btnDoctorRefresh: document.getElementById('btn-doctor-refresh'),
+    btnExportDiag: document.getElementById('btn-export-diag'),
+    doctorGpuText: document.getElementById('doctor-gpu-text'),
+    doctorGpuTag: document.getElementById('doctor-gpu-tag'),
+    doctorCpuText: document.getElementById('doctor-cpu-text'),
+    doctorCpuTag: document.getElementById('doctor-cpu-tag'),
+    doctorOpenxrText: document.getElementById('doctor-openxr-text'),
+    doctorOpenxrTag: document.getElementById('doctor-openxr-tag'),
+    doctorProfsaveTag: document.getElementById('doctor-profsave-tag'),
+    doctorProfsaveBakTag: document.getElementById('doctor-profsave-bak-tag'),
+    doctorHintsList: document.getElementById('doctor-hints-list'),
     launchNotice: document.getElementById('launch-notice'),
     launchFooterHint: document.getElementById('launch-footer-hint'),
     btnTertiaryAction: document.getElementById('btn-tertiary-action'),
@@ -170,6 +231,7 @@
     btnOfflineDownload: document.getElementById('btn-offline-download'),
     btnOfflineDownloadMirror: document.getElementById('btn-offline-download-mirror'),
     btnOfflineImport: document.getElementById('btn-offline-import'),
+    btnOfflineDeployCached: document.getElementById('btn-offline-deploy-cached'),
     offlineMonitorRow: document.getElementById('offline-monitor-row'),
     offlineMonitorTag: document.getElementById('offline-monitor-tag'),
     offlineMonitorMsg: document.getElementById('offline-monitor-msg'),
@@ -239,6 +301,12 @@
     btnOfflineLaunch: document.getElementById('btn-offline-launch'),
 
     // Settings tab
+    ctrlOpenxrRuntime: document.getElementById('ctrl-openxr-runtime'),
+    valOpenxrRuntime: document.getElementById('val-openxr-runtime'),
+    tagResRecommend: document.getElementById('tag-res-recommend'),
+    valResScale: document.getElementById('val-res-scale'),
+    ctrlResScalePresets: document.getElementById('ctrl-res-scale-presets'),
+    ctrlResScale: document.getElementById('ctrl-res-scale'),
     ctrlSnapTurn: document.getElementById('ctrl-snap-turn'),
     valSnapTurn: document.getElementById('val-snap-turn'),
     ctrlTurretSens: document.getElementById('ctrl-turret-sens'),
@@ -267,6 +335,16 @@
       if (cmd === 'get_launcher_state') {
         return { ...PREVIEW_STATE };
       }
+      if (cmd === 'get_environment_doctor') {
+        return { ...PREVIEW_DOCTOR };
+      }
+      if (cmd === 'export_diagnostic_bundle') {
+        return {
+          savedPath: '<USER>\\Desktop\\BF1VR_Diagnostic_preview.txt',
+          fileSizeBytes: 2048,
+          summary: '预览模式下已模拟生成脱敏诊断包（正式运行将写入桌面）。',
+        };
+      }
       if (cmd === 'load_vr_config' || cmd === 'reset_vr_config') {
         return { ...DEFAULT_CONFIG };
       }
@@ -275,6 +353,15 @@
       }
       if (cmd === 'get_offline_mp_status') {
         return { ...DEFAULT_OFFLINE_STATUS };
+      }
+      if (cmd === 'deploy_offline_mp_to_sandbox') {
+        return {
+          ...DEFAULT_OFFLINE_STATUS,
+          extensionDownloaded: true,
+          extensionDeployed: true,
+          downloadState: 'ready',
+          statusMessage: '预览模式下已模拟将缓存扩展部署至 VR 沙盒。',
+        };
       }
       if (cmd === 'get_offline_mp_account') {
         return { ...DEFAULT_OFFLINE_ACCOUNT };
@@ -416,7 +503,7 @@
       return;
     }
 
-    els.version.textContent = info.launcherVersion || '0.0.3';
+    els.version.textContent = info.launcherVersion || '0.0.4-beta1';
 
     // Platform badge
     const platformLabel =
@@ -554,6 +641,8 @@
 
     els.btnRefresh.disabled = state.busy;
     els.btnPickDir.disabled = state.busy;
+    els.btnDoctorRefresh.disabled = state.busy;
+    els.btnExportDiag.disabled = state.busy;
 
     if (mode === 'VRReady' || mode === 'VanillaOnline') {
       els.btnTertiaryAction.disabled = cannotMutate;
@@ -564,6 +653,143 @@
       els.btnPrimaryAction.disabled = cannotMutate || needsPayloadForInstall;
       els.btnSecondaryAction.disabled = cannotMutate || needsPayloadForInstall;
     }
+
+    renderDoctorCard();
+  }
+
+  function renderDoctorCard() {
+    const doc = state.doctor;
+    if (!doc) {
+      els.doctorOverallTag.textContent = '检测中';
+      els.doctorOverallTag.className = 'tag tag-neutral';
+      return;
+    }
+
+    if (doc.overallStatus === 'ok') {
+      els.doctorOverallTag.textContent = '状态良好';
+      els.doctorOverallTag.className = 'tag tag-ok';
+    } else if (doc.overallStatus === 'err') {
+      els.doctorOverallTag.textContent = '需处理';
+      els.doctorOverallTag.className = 'tag tag-err';
+    } else {
+      els.doctorOverallTag.textContent = '建议关注';
+      els.doctorOverallTag.className = 'tag tag-warn';
+    }
+
+    // GPU & VRAM + Optimus dGPU binding status
+    const vramStr = doc.gpuVramMb > 0 ? ` · ${Number(doc.gpuVramGb).toFixed(1)} GB` : '';
+    els.doctorGpuText.textContent = `${doc.gpuName || '未检测到硬件显卡'}${vramStr}`;
+    if (doc.isDualGpuOptimus) {
+      els.doctorGpuTag.classList.remove('is-hidden');
+      if (doc.dgpuPreferenceBound) {
+        els.doctorGpuTag.textContent = '双显卡 · 独显已绑定';
+        els.doctorGpuTag.className = 'tag tag-ok';
+      } else {
+        els.doctorGpuTag.textContent = '双显卡 · 待绑定独显';
+        els.doctorGpuTag.className = 'tag tag-warn';
+      }
+    } else if (doc.dgpuPreferenceBound) {
+      els.doctorGpuTag.classList.remove('is-hidden');
+      els.doctorGpuTag.textContent = '已绑定高性能独显';
+      els.doctorGpuTag.className = 'tag tag-ok';
+    } else {
+      els.doctorGpuTag.classList.add('is-hidden');
+    }
+
+    // CPU Topology & Frostbite worker count
+    const workerCount = Number(doc.frostbiteWorkerCount) || 4;
+    if (doc.cpuIsHybrid) {
+      els.doctorCpuText.textContent = `${doc.cpuPhysicalCores}核 / ${doc.cpuLogicalThreads}线程（${doc.cpuPCores}P + ${doc.cpuECores}E）`;
+      els.doctorCpuTag.classList.remove('is-hidden');
+      els.doctorCpuTag.textContent = `寒霜 ${workerCount} P核线程`;
+      els.doctorCpuTag.className = 'tag tag-ok';
+    } else {
+      els.doctorCpuText.textContent = `${doc.cpuPhysicalCores}核 / ${doc.cpuLogicalThreads}线程`;
+      els.doctorCpuTag.classList.remove('is-hidden');
+      els.doctorCpuTag.textContent = `寒霜 ${workerCount} 线程`;
+      els.doctorCpuTag.className = 'tag tag-neutral';
+    }
+
+    // OpenXR runtime + route preference
+    const cfgRt = OPENXR_RUNTIME_LABELS[doc.configuredOpenxrRuntime] || doc.configuredOpenxrRuntime || '自动识别';
+    els.doctorOpenxrText.textContent = `${doc.activeOpenxrRuntime || '未检测到'} · 策略: ${cfgRt}`;
+    if (Array.isArray(doc.runningVrProcesses) && doc.runningVrProcesses.length > 0) {
+      els.doctorOpenxrTag.classList.remove('is-hidden');
+      els.doctorOpenxrTag.textContent = `运行中: ${doc.runningVrProcesses.slice(0, 2).join(', ')}`;
+      els.doctorOpenxrTag.className = 'tag tag-ok';
+    } else if (!doc.openxrReady) {
+      els.doctorOpenxrTag.classList.remove('is-hidden');
+      els.doctorOpenxrTag.textContent = '未就绪';
+      els.doctorOpenxrTag.className = 'tag tag-err';
+    } else {
+      els.doctorOpenxrTag.classList.add('is-hidden');
+    }
+
+    // PROFSAVE_profile VR health
+    if (!doc.profsaveExists) {
+      els.doctorProfsaveTag.textContent = '未生成配置文件（首次启动游戏后创建）';
+      els.doctorProfsaveTag.className = 'tag tag-neutral';
+    } else if (doc.profsaveVrReady) {
+      els.doctorProfsaveTag.textContent = 'DX11 + 窗口化 + 无锁帧已就绪';
+      els.doctorProfsaveTag.className = 'tag tag-ok';
+    } else {
+      const missing = [];
+      if (!doc.profsaveDx11Ready) missing.push('DX12');
+      if (!doc.profsaveWindowedReady) missing.push('全屏/无边框');
+      if (!doc.profsaveVsyncOff) missing.push('垂直同步');
+      if (!doc.profsaveHdrOff) missing.push('HDR');
+      els.doctorProfsaveTag.textContent = `启动时自动规范化（${missing.join(' / ')}）`;
+      els.doctorProfsaveTag.className = 'tag tag-warn';
+    }
+    if (doc.profsaveBackupExists) {
+      els.doctorProfsaveBakTag.classList.remove('is-hidden');
+      els.doctorProfsaveBakTag.className = 'tag tag-ok';
+    } else {
+      els.doctorProfsaveBakTag.classList.add('is-hidden');
+    }
+
+    // Actionable hints list
+    const hints = Array.isArray(doc.hints) ? doc.hints : [];
+    els.doctorHintsList.textContent = '';
+    if (hints.length === 0) {
+      els.doctorHintsList.classList.add('is-hidden');
+      return;
+    }
+
+    els.doctorHintsList.classList.remove('is-hidden');
+    const severityLabels = {
+      ok: { text: '就绪', cls: 'tag-ok', itemCls: 'is-ok' },
+      warn: { text: '注意', cls: 'tag-warn', itemCls: 'is-warn' },
+      err: { text: '异常', cls: 'tag-err', itemCls: 'is-err' },
+      info: { text: '建议', cls: 'tag-neutral', itemCls: '' },
+    };
+
+    hints.forEach((hint) => {
+      const meta = severityLabels[hint.severity] || severityLabels.info;
+      const li = document.createElement('li');
+      li.className = meta.itemCls ? `doctor-hint-item ${meta.itemCls}` : 'doctor-hint-item';
+
+      const badge = document.createElement('span');
+      badge.className = `tag ${meta.cls} doctor-hint-badge`;
+      badge.textContent = meta.text;
+
+      const copy = document.createElement('div');
+      copy.className = 'doctor-hint-copy';
+
+      const title = document.createElement('span');
+      title.className = 'doctor-hint-title';
+      title.textContent = hint.title || '';
+
+      const detail = document.createElement('span');
+      detail.className = 'doctor-hint-detail';
+      detail.textContent = hint.detail || '';
+
+      copy.appendChild(title);
+      copy.appendChild(detail);
+      li.appendChild(badge);
+      li.appendChild(copy);
+      els.doctorHintsList.appendChild(li);
+    });
   }
 
   function renderOfflinePanel() {
@@ -641,6 +867,9 @@
     els.btnOfflineDownload.disabled = disabledAll || !hasDir;
     els.btnOfflineDownloadMirror.disabled = disabledAll || !hasDir;
     els.btnOfflineImport.disabled = disabledAll || !hasDir;
+    const showDeployCached = Boolean(st.extensionDownloaded && (!st.extensionDeployed || dlState === 'error'));
+    els.btnOfflineDeployCached.classList.toggle('is-hidden', !showDeployCached);
+    els.btnOfflineDeployCached.disabled = disabledAll || !hasDir;
 
     // AI Engine Mode segmented toggle
     const activeAiMode = cfg.aiMode === 'VANILLA_BF1BOT' ? 'VANILLA_BF1BOT' : 'OFFLINE_AI_READY';
@@ -785,19 +1014,58 @@
       ? '检测到 BF1OFFLINE.exe 运行中，保存后将自动热应用步兵与载具大脑参数。'
       : '参数写入本地配置文件，运行期间支持保存并热应用。';
 
+    // Never allow a stale ok/neutral notice to mask an active deployment or AI monitor error!
     let activeNotice = state.offlineNotice;
-    if (!activeNotice) {
-      if (dlState === 'error' && st.downloadMessage) {
+    if (dlState === 'error' && st.downloadMessage) {
+      if (!activeNotice || activeNotice.tone !== 'err') {
         activeNotice = { tone: 'err', text: st.downloadMessage };
-      } else if (st.statusMessage) {
-        activeNotice = { tone: 'neutral', text: st.statusMessage };
       }
+    } else if (monState === 'error' && st.aiMonitorMessage) {
+      if (!activeNotice || activeNotice.tone !== 'err') {
+        activeNotice = { tone: 'err', text: st.aiMonitorMessage };
+      }
+    } else if (!activeNotice && st.statusMessage) {
+      activeNotice = { tone: 'neutral', text: st.statusMessage };
     }
     setNotice(els.offlineNotice, activeNotice);
   }
 
   function renderSettingsPanel() {
     const cfg = state.config;
+
+    const runtimeVal = OPENXR_RUNTIME_LABELS[cfg.openxrRuntime] ? cfg.openxrRuntime : 'auto';
+    els.ctrlOpenxrRuntime.value = runtimeVal;
+    els.ctrlOpenxrRuntime.disabled = state.busy;
+    els.valOpenxrRuntime.textContent = OPENXR_RUNTIME_LABELS[runtimeVal] || runtimeVal;
+
+    const resRaw = Number(cfg.resolutionScale);
+    const resScale = Number.isFinite(resRaw) ? Math.min(2.0, Math.max(0.5, resRaw)) : 1.0;
+    els.ctrlResScale.value = resScale.toFixed(2);
+    els.valResScale.textContent = `${resScale.toFixed(2)}x`;
+    els.ctrlResScale.disabled = state.busy;
+
+    const recScale = state.doctor && Number.isFinite(Number(state.doctor.recommendedResolutionScale))
+      ? Number(state.doctor.recommendedResolutionScale)
+      : null;
+    if (recScale !== null && state.doctor && state.doctor.gpuVramMb > 0) {
+      els.tagResRecommend.textContent = `本机显存推荐 ${recScale.toFixed(2)}x`;
+      els.tagResRecommend.classList.remove('is-hidden');
+    } else {
+      els.tagResRecommend.classList.add('is-hidden');
+    }
+
+    const resPresetButtons = els.ctrlResScalePresets.querySelectorAll('.seg-btn');
+    resPresetButtons.forEach((btn) => {
+      const btnVal = Number(btn.dataset.value);
+      const selected = Math.abs(btnVal - resScale) < 0.015;
+      const recommended = recScale !== null && state.doctor && state.doctor.gpuVramMb > 0
+        && Math.abs(btnVal - recScale) < 0.015;
+      btn.classList.toggle('is-selected', selected);
+      btn.classList.toggle('is-recommended', recommended);
+      btn.setAttribute('aria-checked', String(selected));
+      btn.disabled = state.busy;
+    });
+
     const snapValue = Math.round(Number(cfg.snapTurnDegrees) || 45);
     els.valSnapTurn.textContent = `${snapValue}°`;
     updateSegmentedGroup(els.ctrlSnapTurn, snapValue, state.busy);
@@ -861,20 +1129,35 @@
       try {
         const next = await invokeCommand('get_offline_mp_status');
         const wasDownloading = isDownloadActive(state.prevDownloadState);
+        const wasMonitoring = isMonitorActive(state.prevMonitorState);
         state.offlineStatus = { ...DEFAULT_OFFLINE_STATUS, ...next };
         state.prevDownloadState = state.offlineStatus.downloadState;
+        state.prevMonitorState = state.offlineStatus.aiMonitorState;
 
         if (wasDownloading && state.offlineStatus.downloadState === 'ready') {
           state.offlineNotice = {
-            tone: 'ok',
-            text: state.offlineStatus.downloadMessage || '离线多人扩展包已下载校验并部署完成。',
+            tone: state.offlineStatus.extensionDeployed ? 'ok' : 'warn',
+            text: state.offlineStatus.downloadMessage
+              || (state.offlineStatus.extensionDeployed
+                ? '离线多人扩展包已下载校验并部署完成。'
+                : '扩展包已解压至本地缓存，请选择游戏目录后点击「部署已缓存扩展」。'),
           };
           await refreshLauncherState(true);
           await loadOfflineData(false);
         } else if (wasDownloading && state.offlineStatus.downloadState === 'error') {
           state.offlineNotice = {
             tone: 'err',
-            text: state.offlineStatus.downloadMessage || '扩展包下载或校验失败，可尝试镜像源下载或导入本地压缩包。',
+            text: state.offlineStatus.downloadMessage || '扩展包下载、校验或部署失败，请检查错误详情或导出诊断包。',
+          };
+        } else if (wasMonitoring && state.offlineStatus.aiMonitorState === 'error') {
+          state.offlineNotice = {
+            tone: 'err',
+            text: state.offlineStatus.aiMonitorMessage || '双大脑 AI 挂载异常，请检查离线账号或 409 排障。',
+          };
+        } else if (wasMonitoring && state.offlineStatus.aiMonitorState === 'active') {
+          state.offlineNotice = {
+            tone: 'ok',
+            text: state.offlineStatus.aiMonitorMessage || '双大脑 30 钩已自动挂载并激活。',
           };
         }
 
@@ -898,8 +1181,14 @@
       setBusy(true, '正在刷新本地环境与目录状态…');
     }
     try {
-      const next = await invokeCommand('get_launcher_state');
+      const [next, doctor] = await Promise.all([
+        invokeCommand('get_launcher_state'),
+        invokeCommand('get_environment_doctor').catch(() => state.doctor),
+      ]);
       state.launcher = next;
+      if (doctor) {
+        state.doctor = doctor;
+      }
       if (!silent) {
         state.launchNotice = next.statusMessage
           ? { tone: 'neutral', text: next.statusMessage }
@@ -917,6 +1206,53 @@
     }
   }
 
+  async function refreshDoctorReport(showFeedback) {
+    if (state.busy && showFeedback) {
+      return;
+    }
+    if (showFeedback) {
+      setBusy(true, '正在执行显卡、CPU 大小核、OpenXR 与画质配置体检…');
+    }
+    try {
+      const report = await invokeCommand('get_environment_doctor');
+      state.doctor = report;
+      if (showFeedback) {
+        state.launchNotice = {
+          tone: report.overallStatus === 'ok' ? 'ok' : report.overallStatus === 'err' ? 'err' : 'warn',
+          text: `环境体检完成：${report.gpuName}（${Number(report.gpuVramGb).toFixed(1)} GB）· 推荐分辨率倍率 ${Number(report.recommendedResolutionScale).toFixed(2)}x`,
+        };
+      }
+    } catch (err) {
+      if (showFeedback) {
+        state.launchNotice = { tone: 'err', text: formatError(err) };
+      }
+    } finally {
+      if (showFeedback) {
+        state.busy = false;
+      }
+      renderAllPanels();
+    }
+  }
+
+  async function handleExportDiagnosticBundle() {
+    if (state.busy) {
+      return;
+    }
+    setBusy(true, '正在收集日志与硬件摘要并执行用户名脱敏导出…');
+    try {
+      const res = await invokeCommand('export_diagnostic_bundle');
+      state.launchNotice = {
+        tone: 'ok',
+        text: (res && res.summary) ? res.summary : `已导出脱敏诊断包：${res && res.savedPath ? res.savedPath : ''}`,
+      };
+    } catch (err) {
+      state.launchNotice = { tone: 'err', text: formatError(err) };
+    } finally {
+      state.busy = false;
+      renderAllPanels();
+    }
+  }
+
   async function loadOfflineData(showErrors) {
     try {
       const [status, account, settings] = await Promise.all([
@@ -926,6 +1262,7 @@
       ]);
       state.offlineStatus = { ...DEFAULT_OFFLINE_STATUS, ...status };
       state.prevDownloadState = state.offlineStatus.downloadState;
+      state.prevMonitorState = state.offlineStatus.aiMonitorState;
       state.offlineAccount = { ...DEFAULT_OFFLINE_ACCOUNT, ...account };
       state.offlineSettings = { ...DEFAULT_OFFLINE_SETTINGS, ...settings };
       if (state.offlineStatus.aiMode === 'OFFLINE_AI_READY' || state.offlineStatus.aiMode === 'VANILLA_BF1BOT') {
@@ -958,6 +1295,7 @@
         };
         state.configLoaded = false;
         state.offlineLoaded = false;
+        refreshDoctorReport(false);
       } else {
         state.launchNotice = null;
       }
@@ -986,6 +1324,7 @@
       const status = await invokeCommand('launch_offline_mp_vr');
       state.offlineStatus = { ...DEFAULT_OFFLINE_STATUS, ...status };
       state.prevDownloadState = state.offlineStatus.downloadState;
+      state.prevMonitorState = state.offlineStatus.aiMonitorState;
       const okNotice = {
         tone: 'ok',
         text: status.statusMessage || '已启动离线多人 VR，后台监控将在进入游戏后自动挂载双大脑 AI。',
@@ -1040,6 +1379,7 @@
         };
         state.configLoaded = false;
         state.offlineLoaded = false;
+        refreshDoctorReport(false);
       } catch (err) {
         state.launchNotice = { tone: 'err', text: formatError(err) };
       } finally {
@@ -1059,6 +1399,7 @@
           text: updated.statusMessage || '已恢复纯净官方原版，可安全进行在线联机。',
         };
         state.offlineLoaded = false;
+        refreshDoctorReport(false);
       } catch (err) {
         state.launchNotice = { tone: 'err', text: formatError(err) };
       } finally {
@@ -1145,16 +1486,52 @@
       if (status) {
         state.offlineStatus = { ...DEFAULT_OFFLINE_STATUS, ...status };
         state.prevDownloadState = state.offlineStatus.downloadState;
-        state.offlineNotice = {
-          tone: status.downloadState === 'error' ? 'err' : 'ok',
-          text: status.statusMessage || status.downloadMessage || '已导入并部署离线多人扩展包。',
-        };
-        ensureOfflineStatusPolling();
-        await refreshLauncherState(true);
-        await loadOfflineData(false);
+        if (isDownloadActive(state.offlineStatus.downloadState)) {
+          // Let background polling own progress and surface any async verification/deploy errors cleanly
+          state.offlineNotice = null;
+          ensureOfflineStatusPolling();
+        } else if (state.offlineStatus.downloadState === 'error') {
+          state.offlineNotice = {
+            tone: 'err',
+            text: status.downloadMessage || status.statusMessage || '本地压缩包校验或部署失败。',
+          };
+        } else {
+          state.offlineNotice = {
+            tone: state.offlineStatus.extensionDeployed ? 'ok' : 'warn',
+            text: status.downloadMessage || status.statusMessage || '已导入并部署离线多人扩展包。',
+          };
+          await refreshLauncherState(true);
+          await loadOfflineData(false);
+        }
       } else {
         state.offlineNotice = null;
       }
+    } catch (err) {
+      state.offlineNotice = { tone: 'err', text: formatError(err) };
+    } finally {
+      state.busy = false;
+      renderAllPanels();
+    }
+  }
+
+  async function handleDeployCachedOfflineExtension() {
+    if (state.busy || isDownloadActive(state.offlineStatus.downloadState)) {
+      return;
+    }
+    state.busy = true;
+    state.offlineNotice = { tone: 'neutral', text: '正在将本地缓存的离线多人组件部署至 VR 沙盒…' };
+    renderAllPanels();
+
+    try {
+      const status = await invokeCommand('deploy_offline_mp_to_sandbox');
+      state.offlineStatus = { ...DEFAULT_OFFLINE_STATUS, ...status };
+      state.prevDownloadState = state.offlineStatus.downloadState;
+      state.offlineNotice = {
+        tone: 'ok',
+        text: status.statusMessage || status.downloadMessage || '已将本地缓存的离线多人组件部署至 VR 沙盒。',
+      };
+      await refreshLauncherState(true);
+      await loadOfflineData(false);
     } catch (err) {
       state.offlineNotice = { tone: 'err', text: formatError(err) };
     } finally {
@@ -1416,6 +1793,8 @@
       turretStickSensitivity: Number(state.config.turretStickSensitivity),
       oneHandedWeightDamping: Number(state.config.oneHandedWeightDamping),
       weaponAimPitchOffsetDeg: Number(state.config.weaponAimPitchOffsetDeg),
+      resolutionScale: Number(state.config.resolutionScale),
+      openxrRuntime: String(state.config.openxrRuntime || 'auto'),
     };
 
     try {
@@ -1427,6 +1806,7 @@
         tone: 'ok',
         text: '已保存至 bf1vr.ini（支持游戏内热重载）',
       };
+      refreshDoctorReport(false);
     } catch (err) {
       state.settingsNotice = { tone: 'err', text: formatError(err) };
     } finally {
@@ -1452,6 +1832,7 @@
         tone: 'ok',
         text: '已恢复默认设置并保存至 bf1vr.ini（支持游戏内热重载）',
       };
+      refreshDoctorReport(false);
     } catch (err) {
       state.settingsNotice = { tone: 'err', text: formatError(err) };
     } finally {
@@ -1478,6 +1859,8 @@
     // Launch tab
     els.btnRefresh.addEventListener('click', () => refreshLauncherState(false));
     els.btnPickDir.addEventListener('click', handlePickFolder);
+    els.btnDoctorRefresh.addEventListener('click', () => refreshDoctorReport(true));
+    els.btnExportDiag.addEventListener('click', handleExportDiagnosticBundle);
     els.btnTertiaryAction.addEventListener('click', () => runLaunchAction(els.btnTertiaryAction.dataset.action));
     els.btnSecondaryAction.addEventListener('click', () => runLaunchAction(els.btnSecondaryAction.dataset.action));
     els.btnPrimaryAction.addEventListener('click', () => runLaunchAction(els.btnPrimaryAction.dataset.action));
@@ -1487,6 +1870,7 @@
     els.btnOfflineDownload.addEventListener('click', () => handleDownloadOfflineExtension(false));
     els.btnOfflineDownloadMirror.addEventListener('click', () => handleDownloadOfflineExtension(true));
     els.btnOfflineImport.addEventListener('click', handleImportOfflineZip);
+    els.btnOfflineDeployCached.addEventListener('click', handleDeployCachedOfflineExtension);
 
     els.ctrlAiEngineMode.addEventListener('click', (event) => {
       const btn = event.target.closest('.seg-btn');
@@ -1636,6 +2020,31 @@
     els.btnOfflineLaunch.addEventListener('click', () => handleLaunchOfflineMp(false));
 
     // Settings tab
+    els.ctrlOpenxrRuntime.addEventListener('change', () => {
+      state.config.openxrRuntime = els.ctrlOpenxrRuntime.value || 'auto';
+      state.configDirty = true;
+      state.settingsNotice = null;
+      renderSettingsPanel();
+    });
+
+    els.ctrlResScalePresets.addEventListener('click', (event) => {
+      const btn = event.target.closest('.seg-btn');
+      if (!btn || state.busy) {
+        return;
+      }
+      state.config.resolutionScale = Number(btn.dataset.value);
+      state.configDirty = true;
+      state.settingsNotice = null;
+      renderSettingsPanel();
+    });
+
+    els.ctrlResScale.addEventListener('input', () => {
+      state.config.resolutionScale = Number(els.ctrlResScale.value);
+      state.configDirty = true;
+      state.settingsNotice = null;
+      renderSettingsPanel();
+    });
+
     els.ctrlSnapTurn.addEventListener('click', (event) => {
       const btn = event.target.closest('.seg-btn');
       if (!btn || state.busy) {

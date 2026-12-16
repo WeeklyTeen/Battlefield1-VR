@@ -59,6 +59,12 @@ struct VRConfig {
     bool unlockEngineMultithreading = true;  // Runtime Frostbite parallel cull & DX11 command-list dispatcher job scaling
     bool reuseLeftEyeSunShadows = true;      // Same-tick Pass-1 reuse of Pass-0 directional shadowmaps when verified lossless
 
+    // ---- OpenXR Runtime Selection ----
+    std::string openxrRuntime = "auto";      // "auto" (default), "vdxr", "steamvr", "oculus", "pico"
+
+    // Normalize openxrRuntime string (case-insensitive) to one of the supported values, falling back to "auto".
+    static std::string NormalizeOpenXrRuntime(const std::string& raw);
+
     // Clamp all numeric fields into valid runtime bounds and enforce ordering invariants
     // (outerRadius > innerRadius, foregripReleaseRadius >= foregripSnapRadius).
     void Sanitize();

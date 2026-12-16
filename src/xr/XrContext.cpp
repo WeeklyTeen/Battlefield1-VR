@@ -1,5 +1,6 @@
 #include "XrContext.hpp"
 #include "../module/Logger.hpp"
+#include "../module/VRConfig.hpp"
 #include <tlhelp32.h>
 #include <algorithm>
 #include <cctype>
@@ -11,6 +12,7 @@
 #include <vector>
 
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "dxgi.lib")
 
 namespace bf1vr::xr {
 
@@ -25,6 +27,15 @@ std::string WideToUtf8(const std::wstring& wstr) {
     return out;
 }
 
+std::wstring Utf8ToWide(const std::string& utf8) {
+    if (utf8.empty()) return {};
+    int needed = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (needed <= 0) return {};
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), needed);
+    return out;
+}
+
 std::string ToLowerAscii(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
@@ -32,10 +43,44 @@ std::string ToLowerAscii(std::string s) {
     return s;
 }
 
+std::string TrimAscii(std::string s) {
+    auto isSpace = [](unsigned char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    while (!s.empty() && isSpace(static_cast<unsigned char>(s.front()))) {
+        s.erase(s.begin());
+    }
+    while (!s.empty() && isSpace(static_cast<unsigned char>(s.back()))) {
+        s.pop_back();
+    }
+    return s;
+}
+
 bool FileExistsWide(const std::wstring& path) {
     if (path.empty()) return false;
     DWORD attr = GetFileAttributesW(path.c_str());
     return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0);
+}
+
+std::wstring QueryRegistryStringValue(HKEY root, const wchar_t* subKey, const wchar_t* valueName) {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(root, subKey, 0, KEY_READ, &hKey) != ERROR_SUCCESS) {
+        return {};
+    }
+
+    DWORD type = 0;
+    DWORD byteSize = 0;
+    std::wstring result;
+    if (RegQueryValueExW(hKey, valueName, nullptr, &type, nullptr, &byteSize) == ERROR_SUCCESS &&
+        (type == REG_SZ || type == REG_EXPAND_SZ) && byteSize >= sizeof(wchar_t))
+    {
+        std::vector<wchar_t> buf(byteSize / sizeof(wchar_t) + 1, L'\0');
+        if (RegQueryValueExW(hKey, valueName, nullptr, &type, reinterpret_cast<LPBYTE>(buf.data()), &byteSize) == ERROR_SUCCESS) {
+            result = buf.data();
+        }
+    }
+    RegCloseKey(hKey);
+    return result;
 }
 
 bool IsCurrentProcessHighIntegrity() {
@@ -65,49 +110,104 @@ bool IsCurrentProcessHighIntegrity() {
     return isHigh;
 }
 
-bool IsSteamVrProcessRunning() {
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return false;
+ActiveCompositorSnapshot SnapshotActiveCompositors() {
+    ActiveCompositorSnapshot snap{};
+    HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (hSnap == INVALID_HANDLE_VALUE) return snap;
 
     PROCESSENTRY32W pe{};
     pe.dwSize = sizeof(pe);
-    bool running = false;
-    if (Process32FirstW(snap, &pe)) {
+    if (Process32FirstW(hSnap, &pe)) {
         do {
-            if (_wcsicmp(pe.szExeFile, L"vrserver.exe") == 0 ||
-                _wcsicmp(pe.szExeFile, L"vrcompositor.exe") == 0)
+            if (_wcsicmp(pe.szExeFile, L"VirtualDesktop.Streamer.exe") == 0) {
+                snap.virtualDesktopRunning = true;
+            } else if (_wcsicmp(pe.szExeFile, L"vrserver.exe") == 0 ||
+                       _wcsicmp(pe.szExeFile, L"vrcompositor.exe") == 0)
             {
-                running = true;
-                break;
+                snap.steamVrRunning = true;
+            } else if (_wcsicmp(pe.szExeFile, L"OculusDash.exe") == 0 ||
+                       _wcsicmp(pe.szExeFile, L"OVRServer_x64.exe") == 0)
+            {
+                snap.oculusRunning = true;
+            } else if (_wcsicmp(pe.szExeFile, L"PICO Connect.exe") == 0 ||
+                       _wcsicmp(pe.szExeFile, L"PICOConnectService.exe") == 0 ||
+                       _wcsicmp(pe.szExeFile, L"PicoStreamingAssistant.exe") == 0 ||
+                       _wcsicmp(pe.szExeFile, L"StreamingAssistant.exe") == 0)
+            {
+                snap.picoConnectRunning = true;
             }
-        } while (Process32NextW(snap, &pe));
+        } while (Process32NextW(hSnap, &pe));
     }
-    CloseHandle(snap);
-    return running;
+    CloseHandle(hSnap);
+    return snap;
 }
 
 std::wstring QueryRegistryActiveRuntime() {
-    HKEY hKey = nullptr;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Khronos\\OpenXR\\1", 0, KEY_READ, &hKey) != ERROR_SUCCESS) {
-        return {};
-    }
-
-    DWORD type = 0;
-    DWORD byteSize = 0;
-    std::wstring result;
-    if (RegQueryValueExW(hKey, L"ActiveRuntime", nullptr, &type, nullptr, &byteSize) == ERROR_SUCCESS &&
-        (type == REG_SZ || type == REG_EXPAND_SZ) && byteSize >= sizeof(wchar_t))
-    {
-        std::vector<wchar_t> buf(byteSize / sizeof(wchar_t) + 1, L'\0');
-        if (RegQueryValueExW(hKey, L"ActiveRuntime", nullptr, &type, reinterpret_cast<LPBYTE>(buf.data()), &byteSize) == ERROR_SUCCESS) {
-            result = buf.data();
-        }
-    }
-    RegCloseKey(hKey);
-    return result;
+    return QueryRegistryStringValue(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Khronos\\OpenXR\\1", L"ActiveRuntime");
 }
 
-std::wstring FindSteamXrManifestPath() {
+std::wstring GetEnvVarWide(const wchar_t* name) {
+    DWORD len = GetEnvironmentVariableW(name, nullptr, 0);
+    if (len <= 1) return {};
+    std::wstring val(len - 1, L'\0');
+    GetEnvironmentVariableW(name, val.data(), len);
+    return val;
+}
+
+std::wstring NormalizeSlashesWide(std::wstring p) {
+    for (wchar_t& ch : p) {
+        if (ch == L'/') ch = L'\\';
+    }
+    return p;
+}
+
+std::vector<std::wstring> ParseSteamLibraryFoldersVdf(const std::wstring& vdfPath) {
+    std::vector<std::wstring> roots;
+    if (!FileExistsWide(vdfPath)) return roots;
+
+    std::ifstream ifs(vdfPath, std::ios::in | std::ios::binary);
+    if (!ifs.is_open()) return roots;
+
+    std::string line;
+    while (std::getline(ifs, line)) {
+        const std::string lower = ToLowerAscii(line);
+        const size_t keyPos = lower.find("\"path\"");
+        if (keyPos == std::string::npos) continue;
+
+        const size_t firstQuote = line.find('"', keyPos + 6);
+        if (firstQuote == std::string::npos) continue;
+
+        std::string rawPath;
+        for (size_t i = firstQuote + 1; i < line.size(); ++i) {
+            if (line[i] == '\\' && i + 1 < line.size() && (line[i + 1] == '\\' || line[i + 1] == '"')) {
+                rawPath.push_back(line[i + 1]);
+                ++i;
+            } else if (line[i] == '"') {
+                break;
+            } else {
+                rawPath.push_back(line[i]);
+            }
+        }
+        if (!rawPath.empty()) {
+            roots.push_back(NormalizeSlashesWide(Utf8ToWide(rawPath)));
+        }
+    }
+    return roots;
+}
+
+std::wstring FindRuntimeManifestInRegistry(OpenXrRuntimeKind kind) {
+    if (kind == OpenXrRuntimeKind::Unknown) return {};
+
+    // 1. Check ActiveRuntime first if it matches the requested kind
+    const std::wstring active = QueryRegistryActiveRuntime();
+    if (!active.empty() &&
+        ClassifyOpenXrRuntimePath(WideToUtf8(active)) == kind &&
+        FileExistsWide(active))
+    {
+        return active;
+    }
+
+    // 2. Scan HKLM\SOFTWARE\Khronos\OpenXR\1\AvailableRuntimes (prefer enabled REG_DWORD == 0)
     std::wstring fallbackExisting;
     HKEY hKey = nullptr;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Khronos\\OpenXR\\1\\AvailableRuntimes", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
@@ -121,8 +221,7 @@ std::wstring FindSteamXrManifestPath() {
             if (rc != ERROR_SUCCESS) break;
 
             std::wstring candidate(valueName, valueNameChars);
-            std::string lowerUtf8 = ToLowerAscii(WideToUtf8(candidate));
-            if (lowerUtf8.find("steamxr_win64.json") != std::string::npos && FileExistsWide(candidate)) {
+            if (ClassifyOpenXrRuntimePath(WideToUtf8(candidate)) == kind && FileExistsWide(candidate)) {
                 if (type == REG_DWORD && data == 0) {
                     RegCloseKey(hKey);
                     return candidate;
@@ -135,44 +234,118 @@ std::wstring FindSteamXrManifestPath() {
         RegCloseKey(hKey);
     }
 
-    if (!fallbackExisting.empty()) {
-        return fallbackExisting;
+    return fallbackExisting;
+}
+
+std::wstring FindSteamXrManifestPath() {
+    if (const std::wstring regFound = FindRuntimeManifestInRegistry(OpenXrRuntimeKind::SteamVR); !regFound.empty()) {
+        return regFound;
     }
 
-    // Check HKCU\Software\Valve\Steam -> SteamPath
-    HKEY hSteam = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", 0, KEY_READ, &hSteam) == ERROR_SUCCESS) {
-        wchar_t steamPath[MAX_PATH]{};
-        DWORD byteSize = sizeof(steamPath);
-        DWORD type = 0;
-        if (RegQueryValueExW(hSteam, L"SteamPath", nullptr, &type, reinterpret_cast<LPBYTE>(steamPath), &byteSize) == ERROR_SUCCESS &&
-            (type == REG_SZ || type == REG_EXPAND_SZ))
-        {
-            std::wstring candidate = std::wstring(steamPath) + L"\\steamapps\\common\\SteamVR\\steamxr_win64.json";
-            for (wchar_t& ch : candidate) {
-                if (ch == L'/') ch = L'\\';
-            }
-            if (FileExistsWide(candidate)) {
-                RegCloseKey(hSteam);
-                return candidate;
-            }
+    std::vector<std::wstring> steamRoots;
+    const std::wstring steamPath = NormalizeSlashesWide(
+        QueryRegistryStringValue(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath"));
+    if (!steamPath.empty()) {
+        steamRoots.push_back(steamPath);
+        auto vdfLibs = ParseSteamLibraryFoldersVdf(steamPath + L"\\steamapps\\libraryfolders.vdf");
+        steamRoots.insert(steamRoots.end(), vdfLibs.begin(), vdfLibs.end());
+    }
+
+    const std::wstring progFilesX86 = GetEnvVarWide(L"ProgramFiles(x86)");
+    if (!progFilesX86.empty()) {
+        const std::wstring defRoot = progFilesX86 + L"\\Steam";
+        steamRoots.push_back(defRoot);
+        auto vdfLibs = ParseSteamLibraryFoldersVdf(defRoot + L"\\steamapps\\libraryfolders.vdf");
+        steamRoots.insert(steamRoots.end(), vdfLibs.begin(), vdfLibs.end());
+    }
+    steamRoots.push_back(L"C:\\Program Files (x86)\\Steam");
+    steamRoots.push_back(L"C:\\Program Files\\Steam");
+
+    for (const auto& root : steamRoots) {
+        if (root.empty()) continue;
+        const std::wstring candidate = root + L"\\steamapps\\common\\SteamVR\\steamxr_win64.json";
+        if (FileExistsWide(candidate)) {
+            return candidate;
         }
-        RegCloseKey(hSteam);
-    }
-
-    const std::wstring defaultPath = L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\SteamVR\\steamxr_win64.json";
-    if (FileExistsWide(defaultPath)) {
-        return defaultPath;
     }
     return {};
 }
 
-std::wstring GetEnvVarWide(const wchar_t* name) {
-    DWORD len = GetEnvironmentVariableW(name, nullptr, 0);
-    if (len <= 1) return {};
-    std::wstring val(len - 1, L'\0');
-    GetEnvironmentVariableW(name, val.data(), len);
-    return val;
+std::wstring FindRuntimeManifestPath(OpenXrRuntimeKind kind) {
+    if (kind == OpenXrRuntimeKind::Unknown) return {};
+    if (kind == OpenXrRuntimeKind::SteamVR) {
+        return FindSteamXrManifestPath();
+    }
+
+    if (const std::wstring regFound = FindRuntimeManifestInRegistry(kind); !regFound.empty()) {
+        return regFound;
+    }
+
+    const std::wstring progFiles = GetEnvVarWide(L"ProgramFiles");
+    std::vector<std::wstring> candidates;
+
+    switch (kind) {
+    case OpenXrRuntimeKind::VDXR: {
+        const std::wstring vdReg = QueryRegistryStringValue(
+            HKEY_LOCAL_MACHINE, L"SOFTWARE\\Virtual Desktop, Inc.\\Virtual Desktop Streamer", L"InstallPath");
+        if (!vdReg.empty()) {
+            candidates.push_back(NormalizeSlashesWide(vdReg) + L"\\OpenXR\\virtualdesktop-openxr.json");
+            candidates.push_back(NormalizeSlashesWide(vdReg) + L"\\virtualdesktop-openxr.json");
+        }
+        if (!progFiles.empty()) {
+            candidates.push_back(progFiles + L"\\Virtual Desktop Streamer\\OpenXR\\virtualdesktop-openxr.json");
+            candidates.push_back(progFiles + L"\\Virtual Desktop Streamer\\virtualdesktop-openxr.json");
+        }
+        candidates.push_back(L"C:\\Program Files\\Virtual Desktop Streamer\\OpenXR\\virtualdesktop-openxr.json");
+        candidates.push_back(L"C:\\Program Files\\Virtual Desktop Streamer\\virtualdesktop-openxr.json");
+        break;
+    }
+    case OpenXrRuntimeKind::Oculus: {
+        const std::wstring oculusBaseWow = QueryRegistryStringValue(
+            HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Oculus VR, LLC\\Oculus", L"Base");
+        if (!oculusBaseWow.empty()) {
+            candidates.push_back(NormalizeSlashesWide(oculusBaseWow) + L"Support\\oculus-runtime\\oculus_openxr_64.json");
+            candidates.push_back(NormalizeSlashesWide(oculusBaseWow) + L"\\Support\\oculus-runtime\\oculus_openxr_64.json");
+        }
+        const std::wstring oculusBase = QueryRegistryStringValue(
+            HKEY_LOCAL_MACHINE, L"SOFTWARE\\Oculus VR, LLC\\Oculus", L"Base");
+        if (!oculusBase.empty()) {
+            candidates.push_back(NormalizeSlashesWide(oculusBase) + L"Support\\oculus-runtime\\oculus_openxr_64.json");
+            candidates.push_back(NormalizeSlashesWide(oculusBase) + L"\\Support\\oculus-runtime\\oculus_openxr_64.json");
+        }
+        if (!progFiles.empty()) {
+            candidates.push_back(progFiles + L"\\Oculus\\Support\\oculus-runtime\\oculus_openxr_64.json");
+            candidates.push_back(progFiles + L"\\Meta Horizon\\Support\\oculus-runtime\\oculus_openxr_64.json");
+        }
+        candidates.push_back(L"C:\\Program Files\\Oculus\\Support\\oculus-runtime\\oculus_openxr_64.json");
+        candidates.push_back(L"C:\\Program Files\\Meta Horizon\\Support\\oculus-runtime\\oculus_openxr_64.json");
+        break;
+    }
+    case OpenXrRuntimeKind::Pico: {
+        if (!progFiles.empty()) {
+            candidates.push_back(progFiles + L"\\PICO Connect\\openxr\\picostreaming-openxr.json");
+            candidates.push_back(progFiles + L"\\PICO Connect\\picostreaming-openxr.json");
+            candidates.push_back(progFiles + L"\\PICO Connect TMP\\openxr\\picostreaming-openxr.json");
+            candidates.push_back(progFiles + L"\\PICO Connect TMP\\picostreaming-openxr.json");
+            candidates.push_back(progFiles + L"\\PICO\\PICO Connect\\openxr\\picostreaming-openxr.json");
+        }
+        candidates.push_back(L"C:\\Program Files\\PICO Connect\\openxr\\picostreaming-openxr.json");
+        candidates.push_back(L"C:\\Program Files\\PICO Connect\\picostreaming-openxr.json");
+        candidates.push_back(L"C:\\Program Files\\PICO Connect TMP\\openxr\\picostreaming-openxr.json");
+        candidates.push_back(L"C:\\Program Files\\PICO Connect TMP\\picostreaming-openxr.json");
+        candidates.push_back(L"C:\\Program Files\\Streaming Assistant\\openxr\\picostreaming-openxr.json");
+        break;
+    }
+    default:
+        break;
+    }
+
+    for (const auto& candidate : candidates) {
+        if (FileExistsWide(candidate)) {
+            return candidate;
+        }
+    }
+    return {};
 }
 
 bool DirectoryExistsWide(const std::wstring& path) {
@@ -294,60 +467,273 @@ void EnsureOpenVrPathRegistryHealthy() {
                (ok ? "succeeded via vrpathreg.exe." : "attempted (check vrpathreg output)."));
 }
 
-// 若检测到 SteamVR (vrserver / vrcompositor) 正在运行，但注册表默认 OpenXR Runtime 指向其他运行时
-// （例如 PICO Connect 直连 picostreaming-openxr.json 会强杀正在运行的 SteamVR 抢占串流通道），
-// 则在调用任何 xr* Loader 函数之前自动通过 XR_RUNTIME_JSON 路由至 SteamVR OpenXR (steamxr_win64.json)。
-void ConfigureRuntimeSelectionForActiveCompositor() {
-    static bool s_autoOverrodeRuntimeEnv = false;
+struct InitialRuntimePreflight {
+    OpenXrRuntimeKind attemptedKind = OpenXrRuntimeKind::Unknown;
+    ActiveCompositorSnapshot compositors{};
+    bool highIntegrity = false;
+    bool hasExternalUserEnv = false;
+};
+
+static bool g_autoOverrodeRuntimeEnv = false;
+
+// 智能多运行时路由：
+// 1) 若 bf1vr.ini [OpenXR] openxrRuntime 显式指定了 vdxr/steamvr/oculus/pico，则定位对应清单并设置进程级 XR_RUNTIME_JSON；
+// 2) 若为 auto（默认），严格尊重系统注册表 ActiveRuntime（VDXR / Meta Quest Link / WMR / SteamVR 绝不因后台残留 vrserver.exe 被篡改）；
+// 3) 仅当 ActiveRuntime 指向 PICO Connect 且 SteamVR (vrserver/vrcompositor) 正在活跃运行时，才自动纠偏路由至 steamxr_win64.json。
+InitialRuntimePreflight ConfigureRuntimeSelectionForActiveCompositor() {
+    InitialRuntimePreflight result{};
 
     DisarmEaIgoSharedMemoryBeforeXrSpawn();
-    EnsureOpenVrPathRegistryHealthy();
+
+    VRConfig cfg{};
+    cfg.LoadFromFile(VRConfig::GetDefaultIniPath(), false);
 
     const std::wstring currentEnv = GetEnvVarWide(L"XR_RUNTIME_JSON");
-    if (!currentEnv.empty() && !s_autoOverrodeRuntimeEnv) {
-        bf1vr::Log("[OpenXR] Respecting user-defined XR_RUNTIME_JSON: " + WideToUtf8(currentEnv));
-        return;
-    }
+    result.hasExternalUserEnv = (!currentEnv.empty() && !g_autoOverrodeRuntimeEnv);
 
     const std::wstring activeRuntime = QueryRegistryActiveRuntime();
     const std::string activeRuntimeUtf8 = WideToUtf8(activeRuntime);
-    const bool steamVrRunning = IsSteamVrProcessRunning();
-    const bool highIntegrity = IsCurrentProcessHighIntegrity();
+    const OpenXrRuntimeKind activeKind = ClassifyOpenXrRuntimePath(activeRuntimeUtf8);
+    result.compositors = SnapshotActiveCompositors();
+    result.highIntegrity = IsCurrentProcessHighIntegrity();
 
-    bf1vr::Log(std::string("[OpenXR] Runtime preflight: ActiveRuntime='") +
-               (activeRuntimeUtf8.empty() ? "<unset>" : activeRuntimeUtf8) +
-               "', SteamVRRunning=" + (steamVrRunning ? "1" : "0") +
-               ", HighIntegrity=" + (highIntegrity ? "1" : "0"));
+    bf1vr::Log(std::string("[OpenXR] Runtime preflight: config.openxrRuntime='") + cfg.openxrRuntime +
+               "', ActiveRuntime='" + (activeRuntimeUtf8.empty() ? "<unset>" : activeRuntimeUtf8) +
+               "' (" + OpenXrRuntimeKindToString(activeKind) +
+               "), Compositors[VD=" + (result.compositors.virtualDesktopRunning ? "1" : "0") +
+               " SteamVR=" + (result.compositors.steamVrRunning ? "1" : "0") +
+               " Oculus=" + (result.compositors.oculusRunning ? "1" : "0") +
+               " PICO=" + (result.compositors.picoConnectRunning ? "1" : "0") +
+               "], HighIntegrity=" + (result.highIntegrity ? "1" : "0"));
 
-    if (steamVrRunning) {
-        const bool alreadySteamXr = (ToLowerAscii(activeRuntimeUtf8).find("steamxr_win64.json") != std::string::npos);
-        if (!alreadySteamXr) {
-            const std::wstring steamXrJson = FindSteamXrManifestPath();
-            if (!steamXrJson.empty()) {
-                SetEnvironmentVariableW(L"XR_RUNTIME_JSON", steamXrJson.c_str());
-                s_autoOverrodeRuntimeEnv = true;
-                bf1vr::Log("[OpenXR] Active SteamVR session detected while registry ActiveRuntime points elsewhere! "
-                           "Auto-routing XR_RUNTIME_JSON -> " + WideToUtf8(steamXrJson));
-                if (highIntegrity) {
-                    bf1vr::Log("[OpenXR WARNING] Process is running Elevated (High Integrity): Khronos OpenXR Loader "
-                               "ignores XR_RUNTIME_JSON in elevated processes. Please set SteamVR as Default OpenXR Runtime "
-                               "in SteamVR Settings -> OpenXR!");
-                }
-            } else {
-                bf1vr::Log("[OpenXR WARNING] SteamVR is running, but steamxr_win64.json was not found on disk.");
-            }
-        } else if (s_autoOverrodeRuntimeEnv) {
-            SetEnvironmentVariableW(L"XR_RUNTIME_JSON", nullptr);
-            s_autoOverrodeRuntimeEnv = false;
-        }
-    } else if (s_autoOverrodeRuntimeEnv) {
-        SetEnvironmentVariableW(L"XR_RUNTIME_JSON", nullptr);
-        s_autoOverrodeRuntimeEnv = false;
-        bf1vr::Log("[OpenXR] SteamVR is no longer running; cleared auto XR_RUNTIME_JSON override.");
+    const RuntimeRoutingDecision decision = DecideInitialRuntimeRouting(
+        cfg.openxrRuntime,
+        activeRuntimeUtf8,
+        result.compositors,
+        result.hasExternalUserEnv);
+
+    if (decision.targetRuntime == OpenXrRuntimeKind::SteamVR ||
+        (!decision.shouldSetEnv && activeKind == OpenXrRuntimeKind::SteamVR))
+    {
+        EnsureOpenVrPathRegistryHealthy();
     }
+
+    if (decision.shouldSetEnv) {
+        const std::wstring manifestPath = FindRuntimeManifestPath(decision.targetRuntime);
+        if (!manifestPath.empty()) {
+            SetEnvironmentVariableW(L"XR_RUNTIME_JSON", manifestPath.c_str());
+            g_autoOverrodeRuntimeEnv = true;
+            result.attemptedKind = decision.targetRuntime;
+            bf1vr::Log(std::string("[OpenXR] Routing XR_RUNTIME_JSON -> ") + WideToUtf8(manifestPath) +
+                       " (" + OpenXrRuntimeKindToString(decision.targetRuntime) + ": " + decision.reason + ")");
+            if (result.highIntegrity) {
+                bf1vr::Log("[OpenXR WARNING] Process is running Elevated (High Integrity): Khronos OpenXR Loader "
+                           "ignores XR_RUNTIME_JSON in elevated processes. Please set your target runtime as Default "
+                           "OpenXR Runtime or run BF1 without Administrator elevation.");
+            }
+        } else {
+            result.attemptedKind = activeKind;
+            bf1vr::Log(std::string("[OpenXR WARNING] Requested OpenXR runtime '") +
+                       OpenXrRuntimeKindToString(decision.targetRuntime) +
+                       "' manifest JSON was not found on disk; falling back to system ActiveRuntime.");
+        }
+    } else {
+        if (result.hasExternalUserEnv) {
+            result.attemptedKind = ClassifyOpenXrRuntimePath(WideToUtf8(currentEnv));
+            bf1vr::Log("[OpenXR] Respecting user-defined XR_RUNTIME_JSON: " + WideToUtf8(currentEnv));
+        } else {
+            if (g_autoOverrodeRuntimeEnv) {
+                SetEnvironmentVariableW(L"XR_RUNTIME_JSON", nullptr);
+                g_autoOverrodeRuntimeEnv = false;
+            }
+            result.attemptedKind = activeKind;
+            bf1vr::Log(std::string("[OpenXR] ") + decision.reason +
+                       " (" + OpenXrRuntimeKindToString(activeKind) + ").");
+        }
+    }
+
+    return result;
+}
+
+struct DxgiAdapterInfo {
+    std::string description;
+    LUID luid{};
+    uint64_t dedicatedVramMB = 0;
+    bool isSoftware = false;
+};
+
+std::vector<DxgiAdapterInfo> EnumerateDxgiAdapters() {
+    std::vector<DxgiAdapterInfo> list;
+    ComPtr<IDXGIFactory1> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || !factory) {
+        return list;
+    }
+
+    for (UINT idx = 0;; ++idx) {
+        ComPtr<IDXGIAdapter1> adapter1;
+        if (factory->EnumAdapters1(idx, &adapter1) == DXGI_ERROR_NOT_FOUND) {
+            break;
+        }
+        if (!adapter1) continue;
+
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(adapter1->GetDesc1(&desc))) {
+            DxgiAdapterInfo info{};
+            info.description = WideToUtf8(desc.Description);
+            info.luid = desc.AdapterLuid;
+            info.dedicatedVramMB = static_cast<uint64_t>(desc.DedicatedVideoMemory) / (1024ull * 1024ull);
+            info.isSoftware = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+            list.push_back(std::move(info));
+        }
+    }
+    return list;
+}
+
+bool LuidEquals(const LUID& a, const LUID& b) noexcept {
+    return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+}
+
+bool LuidIsZero(const LUID& luid) noexcept {
+    return luid.LowPart == 0 && luid.HighPart == 0;
+}
+
+const DxgiAdapterInfo* FindAdapterByLuid(const std::vector<DxgiAdapterInfo>& adapters, const LUID& luid) {
+    for (const auto& a : adapters) {
+        if (LuidEquals(a.luid, luid)) {
+            return &a;
+        }
+    }
+    return nullptr;
 }
 
 } // namespace
+
+const char* OpenXrRuntimeKindToString(OpenXrRuntimeKind kind) noexcept {
+    switch (kind) {
+    case OpenXrRuntimeKind::VDXR:    return "VDXR";
+    case OpenXrRuntimeKind::SteamVR: return "SteamVR";
+    case OpenXrRuntimeKind::Oculus:  return "Oculus";
+    case OpenXrRuntimeKind::Pico:    return "PICO Connect";
+    case OpenXrRuntimeKind::WMR:     return "WMR";
+    case OpenXrRuntimeKind::Unknown:
+    default:                         return "Unknown";
+    }
+}
+
+OpenXrRuntimeKind ClassifyOpenXrRuntimePath(const std::string& runtimePathUtf8) {
+    const std::string lower = ToLowerAscii(runtimePathUtf8);
+    if (lower.empty()) {
+        return OpenXrRuntimeKind::Unknown;
+    }
+    if (lower.find("virtualdesktop-openxr") != std::string::npos ||
+        lower.find("virtualdesktop") != std::string::npos ||
+        lower.find("vdxr") != std::string::npos)
+    {
+        return OpenXrRuntimeKind::VDXR;
+    }
+    if (lower.find("steamxr_win64") != std::string::npos ||
+        lower.find("steamvr") != std::string::npos)
+    {
+        return OpenXrRuntimeKind::SteamVR;
+    }
+    if (lower.find("oculus_openxr") != std::string::npos ||
+        lower.find("oculus") != std::string::npos ||
+        lower.find("meta horizon") != std::string::npos)
+    {
+        return OpenXrRuntimeKind::Oculus;
+    }
+    if (lower.find("picostreaming-openxr") != std::string::npos ||
+        lower.find("pico_openxr") != std::string::npos ||
+        lower.find("pico") != std::string::npos)
+    {
+        return OpenXrRuntimeKind::Pico;
+    }
+    if (lower.find("mixedrealityruntime") != std::string::npos ||
+        lower.find("windows.mixedreality") != std::string::npos ||
+        lower.find("wmr") != std::string::npos)
+    {
+        return OpenXrRuntimeKind::WMR;
+    }
+    return OpenXrRuntimeKind::Unknown;
+}
+
+OpenXrRuntimeKind ParseOpenXrRuntimeConfig(const std::string& configValue) {
+    const std::string lower = ToLowerAscii(TrimAscii(configValue));
+    if (lower == "vdxr")    return OpenXrRuntimeKind::VDXR;
+    if (lower == "steamvr") return OpenXrRuntimeKind::SteamVR;
+    if (lower == "oculus")  return OpenXrRuntimeKind::Oculus;
+    if (lower == "pico")    return OpenXrRuntimeKind::Pico;
+    return OpenXrRuntimeKind::Unknown; // "auto" or invalid -> auto
+}
+
+RuntimeRoutingDecision DecideInitialRuntimeRouting(
+    const std::string& configOpenXrRuntime,
+    const std::string& registryActiveRuntimePath,
+    const ActiveCompositorSnapshot& compositors,
+    bool hasUserEnvOverride)
+{
+    RuntimeRoutingDecision decision{};
+    const OpenXrRuntimeKind explicitKind = ParseOpenXrRuntimeConfig(configOpenXrRuntime);
+
+    if (explicitKind != OpenXrRuntimeKind::Unknown) {
+        decision.shouldSetEnv = true;
+        decision.targetRuntime = explicitKind;
+        decision.reason = std::string("Explicit bf1vr.ini [OpenXR] openxrRuntime=") +
+                          ToLowerAscii(TrimAscii(configOpenXrRuntime));
+        return decision;
+    }
+
+    if (hasUserEnvOverride) {
+        decision.shouldSetEnv = false;
+        decision.targetRuntime = OpenXrRuntimeKind::Unknown;
+        decision.reason = "Respecting external user-defined XR_RUNTIME_JSON";
+        return decision;
+    }
+
+    const OpenXrRuntimeKind activeKind = ClassifyOpenXrRuntimePath(registryActiveRuntimePath);
+
+    // Narrow auto-override rule: ONLY reroute to SteamVR when registry ActiveRuntime points to
+    // PICO Connect AND SteamVR (vrserver/vrcompositor) is actively running.
+    // NEVER override VDXR, Meta Quest Link (Oculus), WMR, or SteamVR just because vrserver.exe is lingering!
+    if (activeKind == OpenXrRuntimeKind::Pico && compositors.steamVrRunning) {
+        decision.shouldSetEnv = true;
+        decision.targetRuntime = OpenXrRuntimeKind::SteamVR;
+        decision.reason = "PICO Connect ActiveRuntime with active SteamVR compositor detected; "
+                          "auto-routing to SteamVR OpenXR to prevent stream hijack";
+        return decision;
+    }
+
+    decision.shouldSetEnv = false;
+    decision.targetRuntime = activeKind;
+    decision.reason = "Respecting system registry ActiveRuntime";
+    return decision;
+}
+
+std::vector<OpenXrRuntimeKind> BuildFallbackRuntimeCandidates(
+    OpenXrRuntimeKind failedRuntime,
+    const ActiveCompositorSnapshot& compositors)
+{
+    std::vector<OpenXrRuntimeKind> candidates;
+    auto PushIfEligible = [&](bool running, OpenXrRuntimeKind kind) {
+        if (!running || kind == failedRuntime) return;
+        if (std::find(candidates.begin(), candidates.end(), kind) == candidates.end()) {
+            candidates.push_back(kind);
+        }
+    };
+
+    // Priority order: Virtual Desktop -> SteamVR -> Oculus/Meta Link -> PICO Connect
+    PushIfEligible(compositors.virtualDesktopRunning, OpenXrRuntimeKind::VDXR);
+    PushIfEligible(compositors.steamVrRunning,        OpenXrRuntimeKind::SteamVR);
+    PushIfEligible(compositors.oculusRunning,         OpenXrRuntimeKind::Oculus);
+    PushIfEligible(compositors.picoConnectRunning,    OpenXrRuntimeKind::Pico);
+    return candidates;
+}
+
+bool ShouldRetryWithFallbackRuntime(XrResult failureResult) noexcept {
+    return failureResult == XR_ERROR_FORM_FACTOR_UNAVAILABLE || // -35
+           failureResult == XR_ERROR_RUNTIME_FAILURE ||         // -2
+           failureResult == XR_ERROR_RUNTIME_UNAVAILABLE;       // -51
+}
 
 #define XR_CHECK(cmd) \
     do { \
@@ -364,10 +750,12 @@ XrContext::~XrContext() {
     Shutdown();
 }
 
-bool XrContext::CheckExtensionSupported(const char* extensionName) {
+bool XrContext::CheckExtensionSupported(const char* extensionName, XrResult* outLastError) {
+    if (outLastError) *outLastError = XR_SUCCESS;
     uint32_t extensionCount = 0;
     XrResult res = xrEnumerateInstanceExtensionProperties(nullptr, 0, &extensionCount, nullptr);
     if (XR_FAILED(res)) {
+        if (outLastError) *outLastError = res;
         bf1vr::Log(std::string("[OpenXR ERROR] xrEnumerateInstanceExtensionProperties(count) failed with code: ") +
                    std::to_string(res));
         return false;
@@ -378,6 +766,7 @@ bool XrContext::CheckExtensionSupported(const char* extensionName) {
     std::vector<XrExtensionProperties> extensions(extensionCount, { XR_TYPE_EXTENSION_PROPERTIES });
     res = xrEnumerateInstanceExtensionProperties(nullptr, extensionCount, &extensionCount, extensions.data());
     if (XR_FAILED(res)) {
+        if (outLastError) *outLastError = res;
         bf1vr::Log(std::string("[OpenXR ERROR] xrEnumerateInstanceExtensionProperties(list) failed with code: ") +
                    std::to_string(res));
         return false;
@@ -391,13 +780,15 @@ bool XrContext::CheckExtensionSupported(const char* extensionName) {
     return false;
 }
 
-bool XrContext::InitializeInstanceAndSystem() {
-    // 必须在任何 xr* 函数触发 Khronos OpenXR Loader 加载运行时 DLL 之前完成当前活跃合成器路由
-    ConfigureRuntimeSelectionForActiveCompositor();
+bool XrContext::TryInitializeInstanceAndSystemOnce(XrResult& outFailureResult) {
+    outFailureResult = XR_SUCCESS;
 
     // 检查是否支持 XR_KHR_D3D11_enable 扩展
-    if (!CheckExtensionSupported(XR_KHR_D3D11_ENABLE_EXTENSION_NAME)) {
-        bf1vr::Log(std::string("[OpenXR ERROR] Runtime does not support ") + XR_KHR_D3D11_ENABLE_EXTENSION_NAME);
+    XrResult extErr = XR_SUCCESS;
+    if (!CheckExtensionSupported(XR_KHR_D3D11_ENABLE_EXTENSION_NAME, &extErr)) {
+        outFailureResult = XR_FAILED(extErr) ? extErr : XR_ERROR_EXTENSION_NOT_PRESENT;
+        bf1vr::Log(std::string("[OpenXR ERROR] Runtime does not support ") + XR_KHR_D3D11_ENABLE_EXTENSION_NAME +
+                   " (code=" + std::to_string(outFailureResult) + ")");
         return false;
     }
 
@@ -405,10 +796,12 @@ bool XrContext::InitializeInstanceAndSystem() {
         XR_KHR_D3D11_ENABLE_EXTENSION_NAME
     };
 
-    // 枚举并按运行时支持情况启用可选手柄交互扩展 (PICO 4 / HP Reverb G2 等)
+    // 枚举并按运行时支持情况启用可选手柄交互扩展 (PICO / HP Reverb G2 / HTC Vive Cosmos & Focus 3)
     const char* optionalControllerExtensions[] = {
         XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME,
-        XR_EXT_HP_MIXED_REALITY_CONTROLLER_EXTENSION_NAME
+        XR_EXT_HP_MIXED_REALITY_CONTROLLER_EXTENSION_NAME,
+        XR_HTC_VIVE_COSMOS_CONTROLLER_INTERACTION_EXTENSION_NAME,
+        XR_HTC_VIVE_FOCUS3_CONTROLLER_INTERACTION_EXTENSION_NAME
     };
     for (const char* extName : optionalControllerExtensions) {
         if (CheckExtensionSupported(extName)) {
@@ -434,10 +827,16 @@ bool XrContext::InitializeInstanceAndSystem() {
     createInfo.enabledExtensionCount = static_cast<uint32_t>(enabledExtensions.size());
     createInfo.enabledExtensionNames = enabledExtensions.data();
 
-    XR_CHECK(xrCreateInstance(&createInfo, &m_instance));
+    XrResult res = xrCreateInstance(&createInfo, &m_instance);
+    if (XR_FAILED(res)) {
+        outFailureResult = res;
+        bf1vr::Log(std::string("[OpenXR ERROR] xrCreateInstance failed with code: ") + std::to_string(res));
+        return false;
+    }
 
     XrInstanceProperties instanceProps{ XR_TYPE_INSTANCE_PROPERTIES };
     if (XR_SUCCEEDED(xrGetInstanceProperties(m_instance, &instanceProps))) {
+        m_runtimeName = instanceProps.runtimeName;
         std::ostringstream oss;
         oss << "[OpenXR] XrInstance created. Loaded Runtime: '" << instanceProps.runtimeName
             << "' (v" << XR_VERSION_MAJOR(instanceProps.runtimeVersion) << "."
@@ -445,13 +844,19 @@ bool XrContext::InitializeInstanceAndSystem() {
             << XR_VERSION_PATCH(instanceProps.runtimeVersion) << ")";
         bf1vr::Log(oss.str());
     } else {
+        m_runtimeName.clear();
         bf1vr::Log("[OpenXR] XrInstance created successfully.");
     }
 
     // 获取 System
     XrSystemGetInfo systemGetInfo{ XR_TYPE_SYSTEM_GET_INFO };
     systemGetInfo.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
-    XR_CHECK(xrGetSystem(m_instance, &systemGetInfo, &m_systemId));
+    res = xrGetSystem(m_instance, &systemGetInfo, &m_systemId);
+    if (XR_FAILED(res)) {
+        outFailureResult = res;
+        bf1vr::Log(std::string("[OpenXR ERROR] xrGetSystem failed with code: ") + std::to_string(res));
+        return false;
+    }
 
     XrSystemProperties systemProps{ XR_TYPE_SYSTEM_PROPERTIES };
     XR_CHECK(xrGetSystemProperties(m_instance, m_systemId, &systemProps));
@@ -500,6 +905,71 @@ bool XrContext::InitializeInstanceAndSystem() {
     return true;
 }
 
+bool XrContext::InitializeInstanceAndSystem() {
+    // 必须在任何 xr* 函数触发 Khronos OpenXR Loader 加载运行时 DLL 之前完成当前活跃合成器路由
+    const InitialRuntimePreflight preflight = ConfigureRuntimeSelectionForActiveCompositor();
+
+    XrResult firstFailure = XR_SUCCESS;
+    if (TryInitializeInstanceAndSystemOnce(firstFailure)) {
+        return true;
+    }
+
+    // 清理可能已部分创建的 XrInstance，确保 Khronos OpenXR Loader 卸载旧运行时后再按需重连
+    OpenXrRuntimeKind failedKind = preflight.attemptedKind;
+    if (failedKind == OpenXrRuntimeKind::Unknown && !m_runtimeName.empty()) {
+        failedKind = ClassifyOpenXrRuntimePath(m_runtimeName);
+    }
+    Shutdown();
+
+    if (!ShouldRetryWithFallbackRuntime(firstFailure)) {
+        return false;
+    }
+
+    const ActiveCompositorSnapshot liveCompositors = SnapshotActiveCompositors();
+    const std::vector<OpenXrRuntimeKind> fallbackCandidates =
+        BuildFallbackRuntimeCandidates(failedKind, liveCompositors);
+
+    for (OpenXrRuntimeKind cand : fallbackCandidates) {
+        const std::wstring manifestPath = FindRuntimeManifestPath(cand);
+        if (manifestPath.empty()) {
+            bf1vr::Log(std::string("[OpenXR] Fallback candidate ") + OpenXrRuntimeKindToString(cand) +
+                       " is running, but its OpenXR manifest JSON was not found on disk.");
+            continue;
+        }
+
+        if (cand == OpenXrRuntimeKind::SteamVR) {
+            EnsureOpenVrPathRegistryHealthy();
+        }
+
+        bf1vr::Log(std::string("[OpenXR] Initial OpenXR runtime (") + OpenXrRuntimeKindToString(failedKind) +
+                   ") failed with code " + std::to_string(firstFailure) +
+                   " (headset unavailable or runtime load error). Detected live compositor '" +
+                   OpenXrRuntimeKindToString(cand) + "'; falling back via XR_RUNTIME_JSON -> " +
+                   WideToUtf8(manifestPath) + " and retrying once.");
+        if (preflight.highIntegrity) {
+            bf1vr::Log("[OpenXR WARNING] Process is elevated (High Integrity): Khronos OpenXR Loader ignores "
+                       "XR_RUNTIME_JSON fallback in elevated processes.");
+        }
+
+        SetEnvironmentVariableW(L"XR_RUNTIME_JSON", manifestPath.c_str());
+        g_autoOverrodeRuntimeEnv = true;
+
+        XrResult retryFailure = XR_SUCCESS;
+        if (TryInitializeInstanceAndSystemOnce(retryFailure)) {
+            bf1vr::Log(std::string("[OpenXR] Automatic runtime fallback to ") +
+                       OpenXrRuntimeKindToString(cand) + " succeeded!");
+            return true;
+        }
+
+        bf1vr::Log(std::string("[OpenXR ERROR] Fallback retry on ") + OpenXrRuntimeKindToString(cand) +
+                   " also failed with code: " + std::to_string(retryFailure));
+        Shutdown();
+        return false; // Retry once only
+    }
+
+    return false;
+}
+
 bool XrContext::InitializeSessionAndSwapchains(render::D3D11Device& d3d11) {
     return InitializeSessionAndSwapchains(d3d11.GetDevice());
 }
@@ -507,22 +977,61 @@ bool XrContext::InitializeSessionAndSwapchains(render::D3D11Device& d3d11) {
 bool XrContext::InitializeSessionAndSwapchains(ID3D11Device* device) {
     if (!device) return false;
 
-    // 校验并记录 BF1 D3D11Device 所在显卡 LUID 与 OpenXR 头显显卡 LUID
+    // 校验并记录系统中所有 DXGI 适配器、BF1 D3D11Device 所在显卡 LUID 与 OpenXR 头显要求显卡 LUID
+    const std::vector<DxgiAdapterInfo> allAdapters = EnumerateDxgiAdapters();
+    for (size_t i = 0; i < allAdapters.size(); ++i) {
+        const auto& a = allAdapters[i];
+        std::ostringstream aoss;
+        aoss << "[OpenXR] DXGI Adapter[" << i << "]: '" << a.description
+             << "' VRAM=" << a.dedicatedVramMB << " MB"
+             << " LUID=(" << a.luid.HighPart << ":" << a.luid.LowPart << ")"
+             << (a.isSoftware ? " [Software]" : " [Hardware]");
+        bf1vr::Log(aoss.str());
+    }
+
     ComPtr<IDXGIDevice> dxgiDevice;
     if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgiDevice))) && dxgiDevice) {
         ComPtr<IDXGIAdapter> adapter;
         if (SUCCEEDED(dxgiDevice->GetAdapter(&adapter)) && adapter) {
             DXGI_ADAPTER_DESC desc{};
             if (SUCCEEDED(adapter->GetDesc(&desc))) {
-                const bool luidMatch =
-                    (desc.AdapterLuid.LowPart == m_graphicsRequirements.adapterLuid.LowPart) &&
-                    (desc.AdapterLuid.HighPart == m_graphicsRequirements.adapterLuid.HighPart);
+                const std::string bf1GpuName = WideToUtf8(desc.Description);
+                const uint64_t bf1VramMB = static_cast<uint64_t>(desc.DedicatedVideoMemory) / (1024ull * 1024ull);
+                const bool xrLuidNonZero = !LuidIsZero(m_graphicsRequirements.adapterLuid);
+                const bool luidMatch = LuidEquals(desc.AdapterLuid, m_graphicsRequirements.adapterLuid);
+                const DxgiAdapterInfo* xrAdapter = xrLuidNonZero
+                    ? FindAdapterByLuid(allAdapters, m_graphicsRequirements.adapterLuid)
+                    : nullptr;
+
                 std::ostringstream oss;
-                oss << "[OpenXR] D3D11 Adapter: '" << WideToUtf8(desc.Description)
-                    << "' LUID=(" << desc.AdapterLuid.HighPart << ":" << desc.AdapterLuid.LowPart
-                    << "), XR Required LUID=(" << m_graphicsRequirements.adapterLuid.HighPart << ":"
+                oss << "[OpenXR] D3D11 Adapter: '" << bf1GpuName << "' (" << bf1VramMB << " MB)"
+                    << " LUID=(" << desc.AdapterLuid.HighPart << ":" << desc.AdapterLuid.LowPart
+                    << "), XR Required Adapter: '";
+                if (xrAdapter) {
+                    oss << xrAdapter->description << "' (" << xrAdapter->dedicatedVramMB << " MB)";
+                } else if (!xrLuidNonZero) {
+                    oss << "<unspecified/any>'";
+                } else {
+                    oss << "<unresolved>'";
+                }
+                oss << " LUID=(" << m_graphicsRequirements.adapterLuid.HighPart << ":"
                     << m_graphicsRequirements.adapterLuid.LowPart << "), Match=" << (luidMatch ? "YES" : "NO");
                 bf1vr::Log(oss.str());
+
+                if (xrLuidNonZero && !luidMatch) {
+                    const std::string xrGpuLabel = xrAdapter
+                        ? (xrAdapter->description + " (" + std::to_string(xrAdapter->dedicatedVramMB) + " MB)")
+                        : ("LUID " + std::to_string(m_graphicsRequirements.adapterLuid.HighPart) + ":" +
+                           std::to_string(m_graphicsRequirements.adapterLuid.LowPart));
+                    bf1vr::Log(
+                        "[OpenXR ERROR] Dual-GPU / Optimus LUID MISMATCH detected! "
+                        "BF1 D3D11 device is bound to '" + bf1GpuName + "' (" + std::to_string(bf1VramMB) + " MB), "
+                        "but OpenXR runtime '" + (m_runtimeName.empty() ? "<unknown>" : m_runtimeName) +
+                        "' requires '" + xrGpuLabel + "'. "
+                        "Action required: enable dGPU Direct / MUX Switch on hybrid laptops, set High-Performance GPU "
+                        "preference for bf1.exe in Windows Settings -> System -> Display -> Graphics (or via BF1VRLauncher), "
+                        "and ensure your VR streaming runtime runs on the same discrete GPU.");
+                }
             }
         }
     }
@@ -814,9 +1323,14 @@ void XrContext::Shutdown() {
         xrDestroyInstance(m_instance);
         m_instance = XR_NULL_HANDLE;
     }
+    m_systemId = XR_NULL_SYSTEM_ID;
+    m_pfnGetD3D11GraphicsRequirementsKHR = nullptr;
+    m_graphicsRequirements = { XR_TYPE_GRAPHICS_REQUIREMENTS_D3D11_KHR };
+    m_viewConfigViews.clear();
     m_isSessionRunning = false;
     m_interactionProfileChanged = false;
     m_sessionState = XR_SESSION_STATE_UNKNOWN;
+    m_runtimeName.clear();
     m_enabledExtensions.clear();
 }
 

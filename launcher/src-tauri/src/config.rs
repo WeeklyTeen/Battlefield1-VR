@@ -9,7 +9,7 @@ pub struct LauncherSettings {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct VrUserConfig {
     pub snap_turn_degrees: f64,
     #[serde(rename = "enableDynamic3DReticle")]
@@ -18,6 +18,8 @@ pub struct VrUserConfig {
     pub turret_stick_sensitivity: f64,
     pub one_handed_weight_damping: f64,
     pub weapon_aim_pitch_offset_deg: f64,
+    pub resolution_scale: f64,
+    pub openxr_runtime: String,
 }
 
 impl Default for VrUserConfig {
@@ -29,7 +31,20 @@ impl Default for VrUserConfig {
             turret_stick_sensitivity: 1.0,
             one_handed_weight_damping: 1.0,
             weapon_aim_pitch_offset_deg: 0.0,
+            resolution_scale: 1.0,
+            openxr_runtime: "auto".to_string(),
         }
+    }
+}
+
+pub fn normalize_openxr_runtime_setting(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "vdxr" => "vdxr".to_string(),
+        "steamvr" => "steamvr".to_string(),
+        "oculus" => "oculus".to_string(),
+        "pico" => "pico".to_string(),
+        "auto" => "auto".to_string(),
+        _ => "auto".to_string(),
     }
 }
 
@@ -55,6 +70,8 @@ impl VrUserConfig {
                 -60.0,
                 60.0,
             ),
+            resolution_scale: sanitize_f64(self.resolution_scale, 1.0, 0.50, 2.00),
+            openxr_runtime: normalize_openxr_runtime_setting(&self.openxr_runtime),
         }
     }
 }
@@ -143,6 +160,14 @@ pub fn parse_bf1vr_ini(content: &str) -> VrUserConfig {
                     cfg.weapon_aim_pitch_offset_deg = n;
                 }
             }
+            "resolutionscale" => {
+                if let Ok(n) = val.parse::<f64>() {
+                    cfg.resolution_scale = n;
+                }
+            }
+            "openxrruntime" => {
+                cfg.openxr_runtime = normalize_openxr_runtime_setting(val);
+            }
             _ => {}
         }
     }
@@ -163,8 +188,8 @@ comfortVignetteInnerRadius = 0.380\n\
 comfortVignetteOuterRadius = 0.780\n\
 # Toggle 3D hit-depth dynamic reticle (false = pure hardcore iron sights)\n\
 enableDynamic3DReticle = {}\n\
-# Multiplier on SteamVR recommended per-eye square resolution [0.50..2.00]\n\
-resolutionScale = 1.000\n\
+# Multiplier on OpenXR recommended per-eye square resolution [0.50..2.00]\n\
+resolutionScale = {:.3}\n\
 # Cinema screen horizontal gaze deadzone (degrees) before lazy-follow recentering [10.0..60.0]\n\
 cinemaFollowYawThresholdDeg = 28.000\n\
 # Cinema screen vertical gaze deadzone (degrees) before lazy-follow recentering [8.0..45.0]\n\
@@ -227,13 +252,19 @@ enableAsyncXrSubmit = true\n\
 # Runtime Frostbite parallel culling & DX11 command-list dispatcher job scaling across logical CPU threads\n\
 unlockEngineMultithreading = true\n\
 # Reuse Pass-0 directional shadowmaps on same-tick Pass-1 right eye when verified visually lossless\n\
-reuseLeftEyeSunShadows = true\n",
+reuseLeftEyeSunShadows = true\n\
+\n\
+[OpenXR]\n\
+# Explicit OpenXR runtime selection: auto | vdxr | steamvr | oculus | pico\n\
+openxrRuntime = {}\n",
         if c.enable_comfort_vignette { "true" } else { "false" },
         if c.enable_dynamic_3d_reticle { "true" } else { "false" },
+        c.resolution_scale,
         c.snap_turn_degrees,
         c.one_handed_weight_damping,
         c.weapon_aim_pitch_offset_deg,
         c.turret_stick_sensitivity,
+        c.openxr_runtime,
     )
 }
 
@@ -248,7 +279,7 @@ pub fn update_bf1vr_ini_preserving_all(existing: Option<&str>, config: &VrUserCo
 
     let line_ending = if raw.contains("\r\n") { "\r\n" } else { "\n" };
 
-    let entries: [(&str, &str, &str, String); 6] = [
+    let entries: [(&str, &str, &str, String); 8] = [
         (
             "enablecomfortvignette",
             "enableComfortVignette",
@@ -260,6 +291,12 @@ pub fn update_bf1vr_ini_preserving_all(existing: Option<&str>, config: &VrUserCo
             "enableDynamic3DReticle",
             "ComfortAndVisuals",
             if c.enable_dynamic_3d_reticle { "true" } else { "false" }.to_string(),
+        ),
+        (
+            "resolutionscale",
+            "resolutionScale",
+            "ComfortAndVisuals",
+            format!("{:.3}", c.resolution_scale),
         ),
         (
             "snapturndegrees",
@@ -285,9 +322,15 @@ pub fn update_bf1vr_ini_preserving_all(existing: Option<&str>, config: &VrUserCo
             "MountedWeaponsAndTurrets",
             format!("{:.3}", c.turret_stick_sensitivity),
         ),
+        (
+            "openxrruntime",
+            "openxrRuntime",
+            "OpenXR",
+            c.openxr_runtime.clone(),
+        ),
     ];
 
-    let mut seen = [false; 6];
+    let mut seen = [false; 8];
     let mut lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
 
     for line in &mut lines {
@@ -397,7 +440,29 @@ mod tests {
             obj.get("weaponAimPitchOffsetDeg").and_then(|v| v.as_f64()),
             Some(0.0)
         );
+        assert_eq!(
+            obj.get("resolutionScale").and_then(|v| v.as_f64()),
+            Some(1.0)
+        );
+        assert_eq!(
+            obj.get("openxrRuntime").and_then(|v| v.as_str()),
+            Some("auto")
+        );
         assert!(obj.get("enableDynamic3dReticle").is_none());
+
+        // Backward-compatible deserialization when older clients omit new fields
+        let legacy_json = r#"{
+            "snapTurnDegrees": 60.0,
+            "enableDynamic3DReticle": false,
+            "enableComfortVignette": true,
+            "turretStickSensitivity": 1.2,
+            "oneHandedWeightDamping": 0.8,
+            "weaponAimPitchOffsetDeg": -4.0
+        }"#;
+        let parsed_legacy: VrUserConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed_legacy.snap_turn_degrees, 60.0);
+        assert_eq!(parsed_legacy.resolution_scale, 1.0);
+        assert_eq!(parsed_legacy.openxr_runtime, "auto");
     }
 
     #[test]
@@ -410,6 +475,8 @@ mod tests {
             turret_stick_sensitivity: 1.75,
             one_handed_weight_damping: 0.45,
             weapon_aim_pitch_offset_deg: -6.5,
+            resolution_scale: 0.90,
+            openxr_runtime: "vdxr".to_string(),
         };
 
         let updated = update_bf1vr_ini_preserving_all(Some(&initial), &custom);
@@ -425,8 +492,11 @@ mod tests {
         assert!(updated.contains("hide1pTorsoMesh = true"));
         assert!(updated.contains("enable1pArmIk = true"));
         assert!(updated.contains("showInHmdDebugPanel = false"));
+        assert!(updated.contains("resolutionScale = 0.900"));
+        assert!(updated.contains("[OpenXR]"));
+        assert!(updated.contains("openxrRuntime = vdxr"));
 
-        // Updated 6 keys must round-trip cleanly
+        // Updated 8 keys must round-trip cleanly
         let parsed = parse_bf1vr_ini(&updated);
         assert_eq!(parsed, custom);
     }
@@ -441,10 +511,45 @@ mod tests {
             turret_stick_sensitivity: 1.25,
             one_handed_weight_damping: 1.5,
             weapon_aim_pitch_offset_deg: 3.5,
+            resolution_scale: 0.75,
+            openxr_runtime: "oculus".to_string(),
         };
         let out = update_bf1vr_ini_preserving_all(Some(partial), &cfg);
         assert!(out.contains("# user custom file"));
-        assert!(out.contains("resolutionScale = 1.000"));
+        assert!(out.contains("resolutionScale = 0.750"));
+        assert!(out.contains("[OpenXR]"));
+        assert!(out.contains("openxrRuntime = oculus"));
         assert_eq!(parse_bf1vr_ini(&out), cfg);
+    }
+
+    #[test]
+    fn bf1vr_ini_clamps_resolution_scale_and_normalizes_openxr_runtime() {
+        let raw = "\
+[ComfortAndVisuals]
+resolutionScale = 3.5
+[OpenXR]
+openxrRuntime = VDXR
+";
+        let parsed = parse_bf1vr_ini(raw);
+        assert_eq!(parsed.resolution_scale, 2.0);
+        assert_eq!(parsed.openxr_runtime, "vdxr");
+
+        let raw_low = "\
+[ComfortAndVisuals]
+resolutionScale = 0.1
+[OpenXR]
+openxrRuntime = PICO
+";
+        let parsed_low = parse_bf1vr_ini(raw_low);
+        assert_eq!(parsed_low.resolution_scale, 0.5);
+        assert_eq!(parsed_low.openxr_runtime, "pico");
+
+        let raw_bad = "\
+[OpenXR]
+openxrRuntime = unsupported_runtime
+";
+        assert_eq!(parse_bf1vr_ini(raw_bad).openxr_runtime, "auto");
+        assert_eq!(normalize_openxr_runtime_setting("  SteamVR "), "steamvr");
+        assert_eq!(normalize_openxr_runtime_setting("OCULUS"), "oculus");
     }
 }

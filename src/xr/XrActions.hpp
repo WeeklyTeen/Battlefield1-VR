@@ -39,6 +39,7 @@ struct HandPoseState {
     bool isActive = false;
     bool isPoseValid = false;
     XrPosef pose{ { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } };
+    float naturalBarrelPitchDeg = -45.0f; // Calibrated preset base pitch for active (runtime, interactionProfile)
 };
 
 struct ControllerInputState {
@@ -49,6 +50,7 @@ struct ControllerInputState {
     bool primaryButton = false;   // X (左) / A (右)
     bool secondaryButton = false; // Y (左) / B (右)
     bool menuButton = false;
+    float naturalBarrelPitchDeg = -45.0f; // Calibrated preset base pitch for active (runtime, interactionProfile)
 };
 
 class XrActions {
@@ -79,6 +81,17 @@ public:
     // (例如 "/interaction_profiles/bytedance/pico4_controller" 或 "/interaction_profiles/oculus/touch_controller")
     void RefreshActiveInteractionProfiles();
     std::string GetActiveInteractionProfile(HandIndex hand) const;
+    const std::string& GetRuntimeName() const { return m_runtimeName; }
+    float GetActiveNaturalBarrelPitchDeg(HandIndex hand) const;
+
+    // 按 (OpenXR 运行时名, 活跃手柄 Interaction Profile) 计算人体工学基准枪口俯仰角（单位：度，围绕 /input/grip/pose 局部 +X）
+    // 符号约定与 VRInputMapper::kDefaultNaturalBarrelPitchDeg (-45.0f) 保持一致
+    static float ComputeNaturalBarrelPitchPresetDeg(
+        const std::string& runtimeName,
+        const std::string& interactionProfile) noexcept;
+
+    // HTC Vive Wand 触控板分区映射：点击触控板下方区域触发 primaryButton（右 A 跳跃 / 左 X 地图），避免与 R3/L3 冲突
+    static void ApplyViveWandTrackpadPartition(ControllerInputState& inOutState) noexcept;
 
     // 发送单手 OpenXR 触觉震动脉冲 (xrApplyHapticFeedback)
     bool ApplyHapticPulse(HandIndex hand, float amplitude, float frequencyHz, float durationSeconds);
@@ -132,7 +145,9 @@ private:
     HandPoseState m_gripPoseStates[2];
     HandPoseState m_aimPoseStates[2];
     ControllerInputState m_inputStates[2];
+    std::string m_runtimeName;
     std::string m_activeInteractionProfiles[2]{ "<none>", "<none>" };
+    float m_activeNaturalBarrelPitchDeg[2]{ -45.0f, -45.0f };
     uint32_t m_syncCounter = 0;
 };
 

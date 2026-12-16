@@ -51,8 +51,11 @@ float4 PSMain(PS_INPUT input) : SV_TARGET
 const char* g_vignetteShaderHLSL = R"(
 cbuffer VignetteCB : register(b0)
 {
-    float4 Params; // x = vignetteStrength, y = innerRadius, z = outerRadius, w = headWallFadeAlpha
-    float4 Center; // xy = optical axis (0.5, 0.5)
+    float4 Params;        // x = vignetteStrength, y = innerRadius, z = outerRadius, w = headWallFadeAlpha
+    float4 Center;        // xy = optical axis (0.5, 0.5), z = opticalShapeMode (0..4), w = opticalShapeAlpha
+    float4 EyeFovTan;     // (tanLeft, tanRight, tanUp, tanDown)
+    float4 ScopeXform;    // (centerTanX, centerTanY, cosRoll, sinRoll)
+    float4 OpticalParams; // x = tanEyepieceHalf, y = magnification, z = unused, w = pulsePhase
 };
 
 struct VS_INPUT
@@ -81,8 +84,203 @@ float4 PSMain(PS_INPUT input) : SV_TARGET
     float dist = length(delta);
     float outerR = max(Params.y + 0.003f, Params.z);
     float vig = smoothstep(Params.y, outerR, dist) * saturate(Params.x);
-    float alpha = saturate(max(vig, saturate(Params.w)));
-    return float4(0.0f, 0.0f, 0.0f, alpha);
+    float baseAlpha = saturate(max(vig, saturate(Params.w)));
+
+    if (Center.z < 0.5f || Center.w <= 0.002f)
+    {
+        return float4(0.0f, 0.0f, 0.0f, baseAlpha);
+    }
+
+    // Horizon-stabilized eyepiece coordinates (zero head-roll reticle tilt)
+    float tanX = lerp(EyeFovTan.x, EyeFovTan.y, input.uv.x);
+    float tanY = lerp(EyeFovTan.z, EyeFovTan.w, input.uv.y);
+    float dx = tanX - ScopeXform.x;
+    float dy = tanY - ScopeXform.y;
+    float localX = dx * ScopeXform.z - dy * ScopeXform.w;
+    float localY = dx * ScopeXform.w + dy * ScopeXform.z;
+    float tanR = max(OpticalParams.x, 0.08f);
+    float2 e = float2(localX, localY) / tanR;
+    float ax = abs(e.x);
+    float ay = abs(e.y);
+    float shapeAlpha = saturate(Center.w);
+
+    float3 optCol = float3(0.0f, 0.0f, 0.0f);
+    float optAlpha = 0.0f;
+
+    if (Center.z < 1.5f)
+    {
+        // Shape 1: CircularTelescopic (BF1 Artillery / Tank Optical Scope + Windage Ticks + Ballistic Drop Stadia)
+        float r = length(e);
+        float outside = smoothstep(0.955f, 1.000f, r);
+        float glassVig = smoothstep(0.68f, 0.96f, r) * 0.28f;
+        float inGlass = 1.0f - outside;
+
+        float fineH = (1.0f - smoothstep(0.0016f, 0.0032f, ay)) * step(0.018f, ax) * step(ax, 0.95f);
+        float fineV = (1.0f - smoothstep(0.0016f, 0.0032f, ax)) * step(0.018f, ay) * step(e.y, 0.56f) * step(-0.95f, e.y);
+        float postH = (1.0f - smoothstep(0.0058f, 0.0080f, ay)) * smoothstep(0.40f, 0.42f, ax) * step(ax, 0.96f);
+        float postV = (1.0f - smoothstep(0.0056f, 0.0076f, ax)) * smoothstep(0.66f, 0.68f, -e.y) * step(-0.96f, e.y);
+
+        float ticks = 0.0f;
+        [unroll]
+        for (int k = 1; k <= 4; ++k)
+        {
+            float d = 0.095f * (float)k;
+            float tickH = ((k & 1) == 0) ? 0.026f : 0.015f;
+            float th = (1.0f - smoothstep(0.0016f, 0.0032f, abs(ax - d))) * (1.0f - smoothstep(tickH, tickH + 0.003f, ay));
+            ticks = max(ticks, th);
+        }
+        [unroll]
+        for (int m = 1; m <= 5; ++m)
+        {
+            float yd = -0.095f * (float)m;
+            float halfW = 0.072f - 0.009f * (float)m;
+            float dropBar = (1.0f - smoothstep(0.0016f, 0.0032f, abs(e.y - yd))) * (1.0f - smoothstep(halfW, halfW + 0.003f, ax));
+            ticks = max(ticks, dropBar);
+        }
+
+        float coreMask = saturate(max(max(fineH, fineV), max(max(postH, postV), ticks))) * inGlass;
+        float haloH = (1.0f - smoothstep(0.0032f, 0.0060f, ay)) * step(0.018f, ax) * step(ax, 0.44f);
+        float haloV = (1.0f - smoothstep(0.0032f, 0.0060f, ax)) * step(0.018f, ay) * step(e.y, 0.56f) * step(-0.68f, e.y);
+        float haloMask = saturate(max(haloH, haloV)) * (1.0f - coreMask) * inGlass;
+
+        float bezel = (1.0f - smoothstep(0.010f, 0.024f, abs(r - 0.965f))) * 0.45f;
+        float maskA = max(outside, glassVig);
+        float retA = saturate(coreMask * 0.94f + haloMask * 0.24f);
+        optAlpha = saturate(max(maskA, max(retA, bezel)));
+        float3 retCol = lerp(float3(0.94f, 0.90f, 0.78f), float3(0.02f, 0.02f, 0.02f), saturate(coreMask * 1.15f));
+        float3 bezelCol = float3(0.10f, 0.09f, 0.06f);
+        optCol = lerp(float3(0.0f, 0.0f, 0.0f), bezelCol, bezel * (1.0f - outside));
+        optCol = lerp(optCol, retCol, saturate(retA / max(optAlpha, 0.001f)));
+    }
+    else if (Center.z < 2.5f)
+    {
+        // Shape 2: RectangularVisorSlit (Armored WWI Tank Horizontal Visor Slit + Subtle Tank Stadia Ticks)
+        float2 halfExt = float2(0.96f, 0.34f);
+        float cornerR = 0.055f;
+        float2 q = abs(e) - (halfExt - cornerR);
+        float sdf = length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - cornerR;
+
+        float outside = smoothstep(-0.008f, 0.012f, sdf);
+        float bevelBand = (1.0f - smoothstep(0.000f, 0.024f, abs(sdf + 0.010f))) * (1.0f - outside);
+        float innerEdgeShadow = smoothstep(-0.085f, -0.006f, sdf) * (1.0f - outside) * 0.26f;
+        float inSlit = 1.0f - outside;
+
+        // Subtle vanilla tank center stadia & range ticks
+        float fineH = (1.0f - smoothstep(0.0018f, 0.0036f, ay)) * step(0.024f, ax) * step(ax, 0.36f);
+        float fineV = (1.0f - smoothstep(0.0018f, 0.0036f, ax)) * step(-0.23f, e.y) * step(e.y, -0.024f);
+        float ticks = 0.0f;
+        [unroll]
+        for (int k = 1; k <= 3; ++k)
+        {
+            float dxT = 0.10f * (float)k;
+            float th = (1.0f - smoothstep(0.0018f, 0.0036f, abs(ax - dxT))) * (1.0f - smoothstep(0.014f, 0.018f, ay));
+            ticks = max(ticks, th);
+        }
+        float drop1 = (1.0f - smoothstep(0.0018f, 0.0036f, abs(e.y + 0.10f))) * (1.0f - smoothstep(0.032f, 0.036f, ax));
+        float drop2 = (1.0f - smoothstep(0.0018f, 0.0036f, abs(e.y + 0.18f))) * (1.0f - smoothstep(0.022f, 0.026f, ax));
+        ticks = max(ticks, max(drop1, drop2));
+
+        float coreMask = saturate(max(max(fineH, fineV), ticks)) * inSlit;
+        float haloMask = saturate(
+            (1.0f - smoothstep(0.0034f, 0.0062f, ay)) * step(0.024f, ax) * step(ax, 0.36f) +
+            (1.0f - smoothstep(0.0034f, 0.0062f, ax)) * step(-0.23f, e.y) * step(e.y, -0.024f)) * (1.0f - coreMask) * inSlit;
+
+        float plateA = max(outside, max(innerEdgeShadow, bevelBand * 0.85f));
+        float retA = saturate(coreMask * 0.90f + haloMask * 0.25f);
+        optAlpha = saturate(max(plateA, retA));
+        float3 steelCol = lerp(float3(0.012f, 0.014f, 0.015f), float3(0.075f, 0.078f, 0.072f), bevelBand);
+        float3 retCol = lerp(float3(0.95f, 0.92f, 0.82f), float3(0.02f, 0.02f, 0.02f), saturate(coreMask * 1.15f));
+        optCol = lerp(steelCol, retCol, saturate(retA / max(optAlpha, 0.001f)));
+    }
+    else if (Center.z < 3.5f)
+    {
+        // Shape 3: DualTubeBinocular (Dual Overlapping Figure-8 Binoculars + Rangefinder Graduation Ticks)
+        float rLeft  = length(e - float2(-0.21f, 0.0f)) / 0.79f;
+        float rRight = length(e - float2( 0.21f, 0.0f)) / 0.79f;
+        float r = min(rLeft, rRight);
+        float outside = smoothstep(0.955f, 1.000f, r);
+        float glassVig = smoothstep(0.72f, 0.96f, r) * 0.24f;
+        float inGlass = 1.0f - outside;
+
+        float fineH = (1.0f - smoothstep(0.0015f, 0.0030f, ay)) * step(ax, 0.82f);
+        float fineV = (1.0f - smoothstep(0.0015f, 0.0030f, ax)) * step(e.y, 0.48f) * step(-0.26f, e.y);
+
+        float stadia = 0.0f;
+        [unroll]
+        for (int k = 1; k <= 9; ++k)
+        {
+            float d = 0.085f * (float)k;
+            float halfH = ((k & 1) == 0) ? 0.030f : 0.016f;
+            float th = (1.0f - smoothstep(0.0015f, 0.0030f, abs(ax - d))) * (1.0f - smoothstep(halfH, halfH + 0.003f, ay));
+            stadia = max(stadia, th);
+        }
+        [unroll]
+        for (int m = 1; m <= 5; ++m)
+        {
+            float dv = 0.080f * (float)m;
+            float tv = (1.0f - smoothstep(0.0015f, 0.0030f, abs(ay - dv))) *
+                       step(-0.25f, e.y) * step(e.y, 0.45f) *
+                       (1.0f - smoothstep(0.016f, 0.020f, ax));
+            stadia = max(stadia, tv);
+        }
+
+        float coreMask = saturate(max(max(fineH, fineV), stadia)) * inGlass;
+        float haloMask = saturate(
+            (1.0f - smoothstep(0.0030f, 0.0056f, ay)) * step(ax, 0.82f) +
+            (1.0f - smoothstep(0.0030f, 0.0056f, ax)) * step(e.y, 0.48f) * step(-0.26f, e.y)) * (1.0f - coreMask) * inGlass;
+
+        float maskA = max(outside, glassVig);
+        float retA = saturate(coreMask * 0.94f + haloMask * 0.26f);
+        optAlpha = saturate(max(maskA, retA));
+        float3 retCol = lerp(float3(0.95f, 0.93f, 0.84f), float3(0.02f, 0.02f, 0.02f), saturate(coreMask * 1.15f));
+        optCol = lerp(float3(0.0f, 0.0f, 0.0f), retCol, saturate(retA / max(optAlpha, 0.001f)));
+    }
+    else
+    {
+        // Shape 4: DownwardBombSight (Zeppelin / Airship Circular Downward Bomb-Sight Ring, Cross-Wires & Drift Ladder)
+        float r = length(e);
+        float outside = smoothstep(0.960f, 1.000f, r);
+        float glassVig = smoothstep(0.74f, 0.96f, r) * 0.22f;
+        float inGlass = 1.0f - outside;
+        float brassRim = (1.0f - smoothstep(0.008f, 0.020f, abs(r - 0.968f))) * 0.85f;
+
+        float ringCenter = 1.0f - smoothstep(0.0020f, 0.0040f, abs(r - 0.042f));
+        float ringInner  = 1.0f - smoothstep(0.0022f, 0.0044f, abs(r - 0.280f));
+        float ringOuter  = 1.0f - smoothstep(0.0024f, 0.0046f, abs(r - 0.620f));
+        float crossH     = (1.0f - smoothstep(0.0018f, 0.0036f, ay)) * step(ax, 0.94f);
+        float crossV     = (1.0f - smoothstep(0.0018f, 0.0036f, ax)) * step(ay, 0.94f);
+        float driftRails = (1.0f - smoothstep(0.0016f, 0.0032f, abs(ax - 0.095f))) * step(ay, 0.56f);
+
+        float ladder = 0.0f;
+        [unroll]
+        for (int n = 1; n <= 3; ++n)
+        {
+            float yRung = 0.18f * (float)n;
+            float halfW = 0.175f - 0.022f * (float)n;
+            float rung = (1.0f - smoothstep(0.0018f, 0.0036f, abs(ay - yRung))) * (1.0f - smoothstep(halfW, halfW + 0.004f, ax));
+            ladder = max(ladder, rung);
+        }
+
+        float coreMask = saturate(max(max(max(ringCenter, ringInner), ringOuter), max(max(crossH, crossV), max(driftRails, ladder)))) * inGlass;
+        float haloMask = saturate(
+            (1.0f - smoothstep(0.0036f, 0.0068f, ay)) * step(ax, 0.94f) +
+            (1.0f - smoothstep(0.0036f, 0.0068f, ax)) * step(ay, 0.94f) +
+            (1.0f - smoothstep(0.0044f, 0.0076f, abs(r - 0.280f)))) * (1.0f - coreMask) * inGlass;
+
+        float maskA = max(outside, max(glassVig, brassRim));
+        float retA = saturate(coreMask * 0.92f + haloMask * 0.30f);
+        optAlpha = saturate(max(maskA, retA));
+        float3 housingCol = lerp(float3(0.0f, 0.0f, 0.0f), float3(0.32f, 0.25f, 0.12f), brassRim * (1.0f - outside));
+        float3 wireCol = lerp(float3(0.96f, 0.90f, 0.72f), float3(0.04f, 0.04f, 0.03f), saturate(coreMask * 1.10f));
+        optCol = lerp(housingCol, wireCol, saturate(retA / max(optAlpha, 0.001f)));
+    }
+
+    float effOptAlpha = saturate(optAlpha * shapeAlpha);
+    float finalAlpha = saturate(max(baseAlpha, effOptAlpha));
+    float3 finalCol = (finalAlpha > 0.001f)
+        ? lerp(float3(0.0f, 0.0f, 0.0f), optCol, saturate(effOptAlpha / finalAlpha))
+        : float3(0.0f, 0.0f, 0.0f);
+    return float4(finalCol, finalAlpha);
 }
 )";
 
@@ -152,6 +350,8 @@ uint16_t GetMiniGlyph3x5(char ch) noexcept {
     case 'Y': return 0b101'101'010'010'010;
     case 'Z': return 0b111'001'010'100'111;
     case '-': return 0b000'000'111'000'000;
+    case '+': return 0b000'010'111'010'000;
+    case '.': return 0b000'000'000'000'010;
     case ':': return 0b000'010'000'010'000;
     case '/': return 0b001'001'010'100'100;
     case '%': return 0b101'001'010'100'101;
@@ -357,6 +557,7 @@ void VRHudOverlay::Shutdown() {
     m_triVerts.clear();
     m_vertexCount = 0;
     m_vignetteCurrentAlpha = 0.0f;
+    m_rollVignetteCurrentAlpha = 0.0f;
     m_opticalScopeVignetteAlpha = 0.0f;
     m_wristVisibilityAlpha = 0.22f;
     m_initialized = false;
@@ -575,19 +776,139 @@ void VRHudOverlay::BuildFloatingDebugPanel(const HudOverlayFrameData& data) {
     BuildInHmdDebugPanel(data, virtualWrist);
 }
 
+void VRHudOverlay::BuildVehicleChordCrossOverlay(
+    const HudOverlayFrameData& data,
+    const XMMATRIX& panelToStage,
+    bool placeOnRightSide)
+{
+    if (!data.vehicleRightChordHeld && !data.vehicleLeftChordHeld) return;
+
+    auto formatSlotCard = [&](int slotIdx, const char* fallback) -> std::string {
+        std::string s = std::to_string(slotIdx + 1) + ":";
+        const char* raw = (slotIdx >= 0 && slotIdx < 4) ? data.vehicleSlotLabels[slotIdx] : "";
+        const char* src = (raw != nullptr && raw[0] != '\0') ? raw : fallback;
+        size_t count = 0;
+        while (src[count] != '\0' && count < 5) {
+            s.push_back(src[count]);
+            ++count;
+        }
+        return s;
+    };
+
+    auto drawCross = [&](
+        const XMMATRIX& crossToStage,
+        const char* hubTag,
+        uint8_t activeDir,
+        const std::string& upLabel,
+        const std::string& rightLabel,
+        const std::string& downLabel,
+        const std::string& leftLabel,
+        bool downDimmed,
+        bool downPulsingAmber)
+    {
+        const XMFLOAT4 hubBg      = XMFLOAT4(0.045f, 0.050f, 0.048f, 0.92f);
+        const XMFLOAT4 brassRim   = XMFLOAT4(0.84f, 0.68f, 0.30f, 0.95f);
+        const XMFLOAT4 dimBorder  = XMFLOAT4(0.54f, 0.46f, 0.26f, 0.84f);
+        const XMFLOAT4 cardBg     = XMFLOAT4(0.032f, 0.038f, 0.040f, 0.90f);
+        const XMFLOAT4 litBg      = XMFLOAT4(0.88f, 0.68f, 0.22f, 0.96f);
+        const XMFLOAT4 litBorder  = XMFLOAT4(1.00f, 0.95f, 0.80f, 1.00f);
+        const XMFLOAT4 ivoryText  = XMFLOAT4(0.93f, 0.90f, 0.81f, 0.96f);
+        const XMFLOAT4 dimText    = XMFLOAT4(0.46f, 0.46f, 0.44f, 0.72f);
+        const XMFLOAT4 darkText   = XMFLOAT4(0.03f, 0.03f, 0.03f, 1.00f);
+        const XMFLOAT4 arrowDim   = XMFLOAT4(0.68f, 0.56f, 0.28f, 0.82f);
+        const XMFLOAT4 arrowLit   = XMFLOAT4(1.00f, 0.86f, 0.34f, 1.00f);
+
+        // Center hub medallion ("RG" or "LG")
+        const float hubH = 0.0105f;
+        AppendPanelQuad(crossToStage, -hubH, -hubH, hubH, hubH, 0.0002f, hubBg);
+        AppendPanelBorder(crossToStage, -hubH, -hubH, hubH, hubH, 0.0012f, 0.0005f, brassRim);
+        const float hubPx = 0.00145f;
+        const float hubTxtW = static_cast<float>(std::strlen(hubTag)) * (hubPx * 4.0f) - hubPx;
+        AppendMiniText(crossToStage, hubTag, -hubTxtW * 0.5f, -hubPx * 2.5f, hubPx, 0.0009f, ivoryText);
+
+        // Tiny directional pointer bars connecting hub -> 4 cards
+        AppendPanelQuad(crossToStage, -0.0014f,  hubH + 0.0015f,  0.0014f,  hubH + 0.0068f, 0.0005f, (activeDir == 1u) ? arrowLit : arrowDim); // Up
+        AppendPanelQuad(crossToStage, -0.0014f, -hubH - 0.0068f,  0.0014f, -hubH - 0.0015f, 0.0005f, (activeDir == 3u) ? arrowLit : arrowDim); // Down
+        AppendPanelQuad(crossToStage,  hubH + 0.0015f, -0.0014f,  hubH + 0.0068f,  0.0014f, 0.0005f, (activeDir == 2u) ? arrowLit : arrowDim); // Right
+        AppendPanelQuad(crossToStage, -hubH - 0.0068f, -0.0014f, -hubH - 0.0015f,  0.0014f, 0.0005f, (activeDir == 4u) ? arrowLit : arrowDim); // Left
+
+        const float cardHW = 0.0285f;
+        const float cardHH = 0.0092f;
+        const float txtPx  = 0.00135f;
+
+        auto drawDirCard = [&](float cx, float cy, uint8_t dirCode, const std::string& lbl, bool dimmed, bool pulsing) {
+            const bool isLit = (activeDir == dirCode);
+            XMFLOAT4 bg = isLit ? litBg : cardBg;
+            XMFLOAT4 bd = isLit ? litBorder : dimBorder;
+            XMFLOAT4 tc = isLit ? darkText : (dimmed ? dimText : ivoryText);
+            if (pulsing) {
+                const float p = 0.72f + 0.28f * std::sin(m_pulseClockSeconds * 11.0f);
+                bg = XMFLOAT4(0.96f, 0.68f, 0.16f, p);
+                bd = litBorder;
+                tc = darkText;
+            }
+
+            AppendPanelQuad(crossToStage, cx - cardHW, cy - cardHH, cx + cardHW, cy + cardHH, 0.0002f, bg);
+            AppendPanelBorder(crossToStage, cx - cardHW, cy - cardHH, cx + cardHW, cy + cardHH, 0.0011f, 0.0005f, bd);
+
+            const float textW = static_cast<float>(lbl.size()) * (txtPx * 4.0f) - txtPx;
+            AppendMiniText(crossToStage, lbl.c_str(), cx - textW * 0.5f, cy - txtPx * 2.5f, txtPx, 0.0009f, tc);
+        };
+
+        drawDirCard( 0.0f,    0.0280f, 1u, upLabel,    false,      false);
+        drawDirCard( 0.0470f, 0.0f,    2u, rightLabel, false,      false);
+        drawDirCard( 0.0f,   -0.0280f, 3u, downLabel,  downDimmed, downPulsingAmber);
+        drawDirCard(-0.0470f, 0.0f,    4u, leftLabel,  false,      false);
+    };
+
+    const float sideX = placeOnRightSide ? 0.132f : -0.132f;
+    float curY = 0.004f;
+
+    if (data.vehicleRightChordHeld) {
+        const XMMATRIX rightCross = XMMatrixTranslation(sideX, curY, 0.002f) * panelToStage;
+        drawCross(
+            rightCross,
+            "RG",
+            data.vehicleRightChordDir,
+            formatSlotCard(0, "PRI"),
+            formatSlotCard(2, "GDG"),
+            formatSlotCard(1, "SEC"),
+            formatSlotCard(3, "UTL"),
+            false,
+            false);
+        curY -= 0.088f;
+    }
+
+    if (data.vehicleLeftChordHeld) {
+        const XMMATRIX leftCross = XMMatrixTranslation(sideX, curY, 0.002f) * panelToStage;
+        drawCross(
+            leftCross,
+            "LG",
+            data.vehicleLeftChordDir,
+            "SPOT",
+            "SEAT+",
+            "REPAIR",
+            "SEAT-",
+            !data.vehicleCanSelfRepair,
+            data.vehicleSelfRepairHeld);
+    }
+}
+
 void VRHudOverlay::BuildMountedWeaponHud(const HudOverlayFrameData& data) {
-    // Mode M (Support Mortar): 3D Stage-Space anchor outside & above the outer top brass edge of the low-left mortar map
-    //                          (never overlaps the circular tactical map disc!).
-    // Mode A (Mounted Turret): 3D Weapon Sight-Side HUD anchored directly at mountedSightStagePos, billboarded toward HMD.
-    // Mode B (Vehicle Cannon): HMD Lower-Right VR Sweet-Spot HUD (+0.20m right, -0.15m down, -1.05m forward, scale 1.25x).
+    // Mode M (Support Mortar & Indirect Artillery): 3D Stage-Space anchor outside & above the outer top brass edge of the low-left map
+    //                                               (never overlaps the circular tactical map disc!).
+    // Mode A (Open-Sight Mounted Turret): 3D Weapon Sight-Side HUD anchored directly at mountedSightStagePos, billboarded toward HMD.
+    // Mode B (Vehicle Driver / Cannon): HMD Lower-Right VR Sweet-Spot HUD (+0.20m right, -0.15m down, -1.05m forward, scale 1.25x).
+    const bool isArtilleryMapMode = data.inDeployedMortar || data.inIndirectArtillery;
     const bool useMortarOuterTopAnchor =
-        data.inDeployedMortar &&
+        isArtilleryMapMode &&
         data.hasMortarHudAnchor &&
         std::isfinite(data.mortarHudAnchorStagePos.x) &&
         std::isfinite(data.mortarHudAnchorStagePos.y) &&
         std::isfinite(data.mortarHudAnchorStagePos.z);
     const bool useMountedSightAnchor =
-        !data.inDeployedMortar &&
+        !isArtilleryMapMode &&
+        !data.inVehicleDriver &&
         data.mountedWeaponVisible &&
         data.hasMountedSightAnchor;
     const bool isSweetSpotMode = !useMortarOuterTopAnchor && !useMountedSightAnchor;
@@ -626,8 +947,8 @@ void VRHudOverlay::BuildMountedWeaponHud(const HudOverlayFrameData& data) {
             ? std::clamp(eyeDist / 0.65f, 0.85f, 1.35f)
             : std::clamp(eyeDist / 0.55f, 0.72f, 1.85f);
         panelToStage = XMMatrixScaling(distScale, distScale, 1.0f) * billboard;
-    } else if (data.inDeployedMortar) {
-        // Fallback during 1-frame mortar anchor warm-up: keep high-left above any low-left map gaze
+    } else if (isArtilleryMapMode) {
+        // Fallback during 1-frame mortar/artillery anchor warm-up: keep high-left above any low-left map gaze
         const XMMATRIX hmdToStage = math::PoseToMatrix(data.hmdStagePose);
         panelToStage =
             XMMatrixScaling(1.15f, 1.15f, 1.15f) *
@@ -651,31 +972,50 @@ void VRHudOverlay::BuildMountedWeaponHud(const HudOverlayFrameData& data) {
         return out;
     };
 
-    const XMFLOAT4 hpColGreen = XMFLOAT4(0.24f, 0.85f, 0.44f, 0.94f);
-    const XMFLOAT4 hpColAmber = XMFLOAT4(0.96f, 0.72f, 0.18f, 0.94f);
-    const XMFLOAT4 hpColRed   = XMFLOAT4(0.98f, 0.18f, 0.16f, 0.96f);
+    const XMFLOAT4 hpColGreen  = XMFLOAT4(0.24f, 0.85f, 0.44f, 0.94f);
+    const XMFLOAT4 hpColBrass  = XMFLOAT4(0.88f, 0.72f, 0.32f, 0.96f); // WWI vehicle armor hull brass
+    const XMFLOAT4 hpColAmber  = XMFLOAT4(0.96f, 0.66f, 0.16f, 0.95f);
+    const XMFLOAT4 hpColRed    = XMFLOAT4(0.98f, 0.18f, 0.16f, 0.96f);
 
+    const char* activeSlotLabel =
+        (data.activeVehicleSlot >= 0 && data.activeVehicleSlot < 4 && data.vehicleSlotLabels[data.activeVehicleSlot][0] != '\0')
+            ? data.vehicleSlotLabels[data.activeVehicleSlot]
+            : nullptr;
     const char* fireLabel = (data.mountedFireTypeLabel[0] != '\0')
         ? data.mountedFireTypeLabel
-        : (data.mountedUsesOverheat ? "MG" : "HE");
+        : (activeSlotLabel != nullptr
+            ? activeSlotLabel
+            : ((data.inVehicleDriver && !data.validWeapon) ? "DRV" : (data.mountedUsesOverheat ? "MG" : "HE")));
+
+    const bool showSeatBadge =
+        (data.totalVehicleHumanSeats > 1) ||
+        data.inVehicleDriver ||
+        data.hasVehicleHealth;
+    const int32_t seatNum = std::clamp(data.currentVehicleSeatIndex + 1, 1, 8);
+    const int32_t seatMax = std::clamp(data.totalVehicleHumanSeats, seatNum, 8);
+    const std::string seatBadgeStr = "S" + std::to_string(seatNum) + "/" + std::to_string(seatMax);
 
     auto drawFireTypeHeaderBadge = [&](float halfW, float baseY, float alphaMul) {
         const float badgeH = 0.0135f;
         const float y0 = baseY;
         const float y1 = baseY + badgeH;
-        const XMFLOAT4 badgeBg     = ScaleAlpha(XMFLOAT4(0.10f, 0.085f, 0.045f, 0.90f), alphaMul);
-        const XMFLOAT4 badgeBorder = ScaleAlpha(XMFLOAT4(0.92f, 0.74f, 0.32f, 0.96f), alphaMul);
+        const XMFLOAT4 badgeBg     = ScaleAlpha(XMFLOAT4(0.08f, 0.072f, 0.042f, 0.92f), alphaMul);
+        const XMFLOAT4 badgeBorder = ScaleAlpha(XMFLOAT4(0.90f, 0.72f, 0.30f, 0.96f), alphaMul);
         const XMFLOAT4 labelCol    = ScaleAlpha(XMFLOAT4(1.00f, 0.84f, 0.36f, 0.99f), alphaMul);
-        const XMFLOAT4 hintCol     = ScaleAlpha(XMFLOAT4(0.84f, 0.88f, 0.82f, 0.88f), alphaMul);
+        const XMFLOAT4 hintCol     = ScaleAlpha(XMFLOAT4(0.90f, 0.91f, 0.84f, 0.92f), alphaMul);
 
         AppendPanelQuad(panelToStage, -halfW, y0, halfW, y1, 0.0002f, badgeBg);
         AppendPanelBorder(panelToStage, -halfW, y0, halfW, y1, 0.0011f, 0.0005f, badgeBorder);
 
-        const float px = 0.0017f;
+        const float px = 0.00165f;
         const float textY = y0 + (badgeH - px * 5.0f) * 0.5f;
-        if (data.mountedHasMultipleWeapons) {
+        if (showSeatBadge) {
             AppendMiniText(panelToStage, fireLabel, -halfW + 0.0040f, textY, px, 0.0010f, labelCol);
-            // Compact "A:SW" weapon-switch hint on right side of header
+            const float seatPx = 0.00145f;
+            const float seatW = static_cast<float>(seatBadgeStr.size()) * (seatPx * 4.0f) - seatPx;
+            AppendMiniText(panelToStage, seatBadgeStr.c_str(), halfW - 0.0038f - seatW, y0 + (badgeH - seatPx * 5.0f) * 0.5f, seatPx, 0.0010f, hintCol);
+        } else if (data.mountedHasMultipleWeapons) {
+            AppendMiniText(panelToStage, fireLabel, -halfW + 0.0040f, textY, px, 0.0010f, labelCol);
             const float hintPx = 0.0014f;
             const float hintW = 4.0f * (hintPx * 4.0f) - hintPx;
             AppendMiniText(panelToStage, "A:SW", halfW - 0.0038f - hintW, y0 + (badgeH - hintPx * 5.0f) * 0.5f, hintPx, 0.0010f, hintCol);
@@ -685,20 +1025,125 @@ void VRHudOverlay::BuildMountedWeaponHud(const HudOverlayFrameData& data) {
         }
     };
 
+    // Helper: draw compact 1..4 vehicle slot strip & optional pulsing amber REPAIR bar cleanly beneath the main HUD
+    auto drawVehicleLowerStrips = [&](float halfW, float topY, float alphaMul) {
+        float curTopY = topY;
+
+        // 1. Active Self-Repair pulsing amber bar
+        if (data.vehicleSelfRepairHeld) {
+            const float repH = 0.0110f;
+            const float ry0 = curTopY - repH;
+            const float ry1 = curTopY;
+            const float pulse = 0.68f + 0.32f * std::sin(m_pulseClockSeconds * 11.0f);
+            const XMFLOAT4 repTrack  = ScaleAlpha(XMFLOAT4(0.10f, 0.08f, 0.04f, 0.90f), alphaMul);
+            const XMFLOAT4 repBorder = ScaleAlpha(XMFLOAT4(1.00f, 0.74f, 0.18f, pulse), alphaMul);
+            const XMFLOAT4 repFill   = ScaleAlpha(XMFLOAT4(0.98f, 0.68f, 0.14f, pulse * 0.92f), alphaMul);
+            const XMFLOAT4 repText   = ScaleAlpha(XMFLOAT4(1.00f, 0.88f, 0.42f, 0.99f), alphaMul);
+
+            AppendPanelQuad(panelToStage, -halfW, ry0, halfW, ry1, 0.0003f, repTrack);
+            AppendPanelBorder(panelToStage, -halfW, ry0, halfW, ry1, 0.0010f, 0.0005f, repBorder);
+
+            const float lblPx = 0.00125f;
+            AppendMiniText(panelToStage, "REPAIR", -halfW + 0.0035f, ry0 + (repH - lblPx * 5.0f) * 0.5f, lblPx, 0.0010f, repText);
+
+            const float barX0 = -halfW + 0.0365f;
+            const float barX1 =  halfW - 0.0038f;
+            if (barX1 > barX0 + 0.005f) {
+                const float sweep = 0.20f + 0.80f * std::fmod(m_pulseClockSeconds * 0.85f, 1.0f);
+                AppendPanelQuad(panelToStage, barX0, ry0 + 0.0024f, barX1, ry1 - 0.0024f, 0.0006f, ScaleAlpha(XMFLOAT4(0.18f, 0.15f, 0.09f, 0.80f), alphaMul));
+                AppendPanelQuad(panelToStage, barX0, ry0 + 0.0024f, barX0 + (barX1 - barX0) * sweep, ry1 - 0.0024f, 0.0009f, repFill);
+            }
+            curTopY = ry0 - 0.0024f;
+        }
+
+        // 2. Compact 1..4 vehicle slot strip
+        const int32_t slotCount = std::clamp(data.vehicleSlotCount, 0, 4);
+        if (slotCount > 0) {
+            const float stripH = 0.0112f;
+            const float sy0 = curTopY - stripH;
+            const float sy1 = curTopY;
+            const float gap = 0.0020f;
+            const float totalW = 2.0f * halfW;
+            const float cellW = (totalW - gap * static_cast<float>(slotCount - 1)) / static_cast<float>(slotCount);
+            const float px = (slotCount >= 4) ? 0.00100f : 0.00118f;
+            const size_t maxLblChars = (slotCount >= 4) ? 3u : 4u;
+
+            for (int32_t s = 0; s < slotCount; ++s) {
+                const float cx0 = -halfW + static_cast<float>(s) * (cellW + gap);
+                const float cx1 = cx0 + cellW;
+                const bool isActive = (s == data.activeVehicleSlot);
+
+                const XMFLOAT4 cBg  = ScaleAlpha(isActive ? XMFLOAT4(0.24f, 0.19f, 0.07f, 0.94f) : XMFLOAT4(0.045f, 0.052f, 0.052f, 0.84f), alphaMul);
+                const XMFLOAT4 cBd  = ScaleAlpha(isActive ? XMFLOAT4(0.96f, 0.78f, 0.30f, 0.98f) : XMFLOAT4(0.42f, 0.38f, 0.24f, 0.75f), alphaMul);
+                const XMFLOAT4 cTxt = ScaleAlpha(isActive ? XMFLOAT4(1.00f, 0.88f, 0.42f, 1.00f) : XMFLOAT4(0.76f, 0.76f, 0.72f, 0.88f), alphaMul);
+
+                AppendPanelQuad(panelToStage, cx0, sy0, cx1, sy1, 0.0003f, cBg);
+                AppendPanelBorder(panelToStage, cx0, sy0, cx1, sy1, 0.0009f, 0.0005f, cBd);
+
+                std::string tag = std::to_string(s + 1);
+                if (data.vehicleSlotLabels[s][0] != '\0') {
+                    tag.push_back(':');
+                    for (size_t k = 0; k < maxLblChars && data.vehicleSlotLabels[s][k] != '\0'; ++k) {
+                        tag.push_back(data.vehicleSlotLabels[s][k]);
+                    }
+                }
+                const float textW = static_cast<float>(tag.size()) * (px * 4.0f) - px;
+                const float textX = cx0 + (std::max)(0.0015f, (cellW - textW) * 0.5f);
+                const float textY = sy0 + (stripH - px * 5.0f) * 0.5f;
+                AppendMiniText(panelToStage, tag.c_str(), textX, textY, px, 0.0009f, cTxt);
+            }
+        }
+    };
+
+    // Helper: draw vehicle HULL brass armor bar OR soldier HP bar
+    auto drawHealthStrip = [&](float x0, float y0, float x1, float y1, float alphaMul, bool showHullLabel) {
+        const XMFLOAT4 trackCol = ScaleAlpha(XMFLOAT4(0.14f, 0.16f, 0.16f, 0.84f), alphaMul);
+        const bool useHull = data.hasVehicleHealth;
+        const bool hasHp = useHull || data.validSoldier;
+        float barX0 = x0;
+        if (useHull && showHullLabel) {
+            const float lblPx = 0.00118f;
+            const XMFLOAT4 lblCol = ScaleAlpha(XMFLOAT4(0.92f, 0.78f, 0.38f, 0.95f), alphaMul);
+            AppendMiniText(panelToStage, "HULL", x0, y0 + (y1 - y0 - lblPx * 5.0f) * 0.5f, lblPx, 0.0009f, lblCol);
+            barX0 = x0 + 0.0225f;
+        }
+        AppendPanelQuad(panelToStage, barX0, y0, x1, y1, 0.0006f, trackCol);
+        if (hasHp) {
+            const float rawHp = useHull ? data.vehicleHealth : data.health;
+            const float rawMax = useHull ? data.vehicleMaxHealth : data.maxHealth;
+            const float maxHp = (rawMax > 1.0f) ? rawMax : 100.0f;
+            const float hpFrac = std::clamp(rawHp / maxHp, 0.0f, 1.0f);
+            XMFLOAT4 baseCol = useHull ? hpColBrass : hpColGreen;
+            if (hpFrac < 0.28f) {
+                const float pulse = 0.65f + 0.35f * std::sin(m_pulseClockSeconds * 9.5f);
+                baseCol = XMFLOAT4(hpColRed.x, hpColRed.y, hpColRed.z, pulse);
+            } else if (hpFrac < 0.58f) {
+                baseCol = hpColAmber;
+            }
+            const XMFLOAT4 hpCol = ScaleAlpha(baseCol, alphaMul);
+            if (hpFrac > 0.005f) {
+                AppendPanelQuad(panelToStage, barX0, y0, barX0 + (x1 - barX0) * hpFrac, y1, 0.0009f, hpCol);
+            }
+            if (useHull) {
+                AppendPanelBorder(panelToStage, barX0, y0, x1, y1, 0.0006f, 0.0008f, ScaleAlpha(XMFLOAT4(0.76f, 0.64f, 0.34f, 0.72f), alphaMul));
+            }
+        }
+    };
+
     if (data.mountedUsesOverheat) {
         // ---- BF1-Style 270 deg Horseshoe Segmented Overheat Medallion (Vickers/Maxim HMG, AA MG, Tank Coax/Hull MG) ----
         const float heat = std::clamp(data.mountedOverheat, 0.0f, 1.0f);
         const bool isOver = data.mountedIsOverheated;
         const bool isCrit = isOver || (heat > 0.85f);
-        // High-contrast >=0.86 alpha in Sweet-Spot vehicle mode so HE -> MG switch is unmistakable even at 0% heat
         const float minAlpha = isSweetSpotMode ? 0.86f : 0.38f;
-        const float masterAlpha = isOver
+        const float masterAlpha = (isOver || data.vehicleSelfRepairHeld || data.vehicleLeftChordHeld || data.vehicleRightChordHeld)
             ? 0.98f
             : (minAlpha + (0.98f - minAlpha) * SmoothStep(0.01f, 0.08f, heat));
 
-        // 0. Prominent WWI Brass/Amber Fire-Type Header Badge (e.g. "MG" + "A:SW") above medallion in vehicle/multi-weapon mode
-        if (isSweetSpotMode || data.mountedHasMultipleWeapons) {
-            drawFireTypeHeaderBadge(0.044f, 0.0390f, masterAlpha);
+        // 0. Prominent WWI Brass/Amber Header Badge ("MG" + "S1/5" or "A:SW") above medallion
+        const float headerHalfW = 0.050f;
+        if (isSweetSpotMode || data.mountedHasMultipleWeapons || showSeatBadge) {
+            drawFireTypeHeaderBadge(headerHalfW, 0.0390f, masterAlpha);
         }
 
         // 1. Dark translucent circular medallion disc + WWI brass hairline rim
@@ -737,7 +1182,7 @@ void VRHudOverlay::BuildMountedWeaponHud(const HudOverlayFrameData& data) {
             m_triVerts.push_back({ ri1, rimCol });
         }
 
-        // 2. 270 deg clockwise horseshoe arc (24 segments: 225 deg bottom-left -> 90 deg top -> -45 deg bottom-right)
+        // 2. 270 deg clockwise horseshoe arc (24 segments)
         constexpr int kArcSegs = 24;
         const float startRad = XMConvertToRadians(225.0f);
         const float totalSweepRad = XMConvertToRadians(270.0f);
@@ -747,11 +1192,11 @@ void VRHudOverlay::BuildMountedWeaponHud(const HudOverlayFrameData& data) {
         const float arcOut = 0.0324f;
 
         const float pulse = 0.68f + 0.32f * std::sin(m_pulseClockSeconds * 13.0f);
-        XMFLOAT4 litCol = XMFLOAT4(0.95f, 0.93f, 0.86f, 0.96f); // Cool: BF1 warm ivory/white
+        XMFLOAT4 litCol = XMFLOAT4(0.95f, 0.93f, 0.86f, 0.96f);
         if (isCrit) {
-            litCol = XMFLOAT4(1.00f, 0.18f, 0.12f, pulse);      // Critical/Overheated: pulsing crimson
+            litCol = XMFLOAT4(1.00f, 0.18f, 0.12f, pulse);
         } else if (heat > 0.55f) {
-            litCol = XMFLOAT4(1.00f, 0.62f, 0.14f, 0.98f);      // Hot: glowing amber-orange
+            litCol = XMFLOAT4(1.00f, 0.62f, 0.14f, 0.98f);
         }
         litCol = ScaleAlpha(litCol, masterAlpha);
         const XMFLOAT4 trackCol = ScaleAlpha(XMFLOAT4(0.20f, 0.22f, 0.22f, 0.56f), masterAlpha);
@@ -795,40 +1240,33 @@ void VRHudOverlay::BuildMountedWeaponHud(const HudOverlayFrameData& data) {
             AppendMiniText(panelToStage, "MG", -0.0072f, -0.0040f, 0.0019f, 0.0010f, ScaleAlpha(XMFLOAT4(0.95f, 0.93f, 0.86f, 0.72f), masterAlpha));
         }
 
-        // 4. Compact gunner/vehicle Armor/Health strip
-        if (data.validSoldier) {
-            const float maxHp = (data.maxHealth > 1.0f) ? data.maxHealth : 100.0f;
-            const float hpFrac = std::clamp(data.health / maxHp, 0.0f, 1.0f);
-            const XMFLOAT4 hpCol = ScaleAlpha(
-                (hpFrac < 0.28f) ? hpColRed : ((hpFrac < 0.58f) ? hpColAmber : hpColGreen),
-                masterAlpha);
-            const float bx0 = isSweetSpotMode ? -0.036f : -0.014f;
-            const float bx1 = isSweetSpotMode ?  0.036f :  0.014f;
-            const float by0 = isSweetSpotMode ? -0.0440f : -0.0295f;
-            const float by1 = isSweetSpotMode ? -0.0385f : -0.0250f;
-            AppendPanelQuad(panelToStage, bx0, by0, bx1, by1, 0.0007f, trackCol);
-            if (hpFrac > 0.005f) {
-                AppendPanelQuad(panelToStage, bx0, by0, bx0 + (bx1 - bx0) * hpFrac, by1, 0.0009f, hpCol);
-            }
+        // 4. Vehicle HULL Armor / Gunner HP strip + optional REPAIR & 1..4 slot strip
+        const float bx0 = isSweetSpotMode ? -headerHalfW : -0.022f;
+        const float bx1 = isSweetSpotMode ?  headerHalfW :  0.022f;
+        const float by0 = isSweetSpotMode ? -0.0460f : -0.0320f;
+        const float by1 = isSweetSpotMode ? -0.0390f : -0.0260f;
+        drawHealthStrip(bx0, by0, bx1, by1, masterAlpha, isSweetSpotMode);
+        if (isSweetSpotMode || data.vehicleSelfRepairHeld || data.vehicleSlotCount > 0) {
+            drawVehicleLowerStrips(headerHalfW, by0 - 0.0028f, masterAlpha);
         }
     } else {
-        // ---- BF1-Style Bold Shell Counter & Reload/HP Plaque (Field Gun FK96, Tank/Fortress Cannons) ----
-        const float hw = 0.046f;
-        const float hh = 0.025f;
-        const XMFLOAT4 bgCol     = XMFLOAT4(0.03f, 0.035f, 0.038f, 0.86f);
+        // ---- BF1-Style Bold Shell Counter & Reload / Vehicle Hull Armor Plaque ----
+        const float hw = 0.052f;
+        const float hh = 0.026f;
+        const XMFLOAT4 bgCol     = XMFLOAT4(0.03f, 0.035f, 0.038f, 0.88f);
         const XMFLOAT4 borderCol = XMFLOAT4(0.76f, 0.64f, 0.38f, 0.92f);
         const XMFLOAT4 trackCol  = XMFLOAT4(0.16f, 0.18f, 0.18f, 0.86f);
         const XMFLOAT4 ivoryCol  = XMFLOAT4(0.95f, 0.93f, 0.86f, 0.98f);
         const XMFLOAT4 dimCol    = XMFLOAT4(0.58f, 0.58f, 0.54f, 0.88f);
 
-        // Prominent WWI Brass/Amber Fire-Type Header Badge ("HE" / "CASE" / "AT" + "A:SW")
+        // Prominent WWI Brass/Amber Header Badge ("HE" / "AT" / "DRV" + "S1/5" Seat Badge)
         drawFireTypeHeaderBadge(hw, hh + 0.0018f, 0.96f);
 
         AppendPanelQuad(panelToStage, -hw, -hh, hw, hh, 0.0f, bgCol);
         AppendPanelBorder(panelToStage, -hw, -hh, hw, hh, 0.0014f, 0.0003f, borderCol);
 
-        // Top row: bold ammoInMag / ammoReserve
-        const float numY = 0.0015f;
+        // Top row: bold ammoInMag / ammoReserve (or clean "DRIVE" indicator for unarmed D1 transport drivers)
+        const float numY = 0.0018f;
         if (data.validWeapon) {
             const XMFLOAT4 magCol = (data.ammoInMag <= 0)
                 ? XMFLOAT4(0.98f, 0.24f, 0.16f, 0.70f + 0.30f * std::sin(m_pulseClockSeconds * 11.0f))
@@ -836,6 +1274,10 @@ void VRHudOverlay::BuildMountedWeaponHud(const HudOverlayFrameData& data) {
             AppendSevenSegNumber(panelToStage, (std::max)(0, data.ammoInMag), 1, -0.004f, numY, 0.0095f, 0.0170f, 0.0024f, 0.0018f, 0.0009f, magCol);
             AppendMiniText(panelToStage, "/", 0.0005f, numY + 0.0035f, 0.0020f, 0.0009f, borderCol);
             AppendSevenSegNumber(panelToStage, (std::max)(0, data.ammoReserve), 1, hw - 0.005f, numY + 0.0010f, 0.0074f, 0.0130f, 0.0020f, 0.0014f, 0.0009f, dimCol);
+        } else if (data.inVehicleDriver && data.vehicleSlotCount == 0) {
+            const float drvPx = 0.0024f;
+            const float drvW = 5.0f * (drvPx * 4.0f) - drvPx;
+            AppendMiniText(panelToStage, "DRIVE", -drvW * 0.5f, numY + 0.0025f, drvPx, 0.0009f, ivoryCol);
         } else {
             AppendSevenSegText(panelToStage, "--", -0.004f, numY, 0.0095f, 0.0170f, 0.0024f, 0.0018f, 0.0009f, dimCol);
             AppendMiniText(panelToStage, "/", 0.0005f, numY + 0.0035f, 0.0020f, 0.0009f, borderCol);
@@ -848,27 +1290,27 @@ void VRHudOverlay::BuildMountedWeaponHud(const HudOverlayFrameData& data) {
         if (data.isReloading) {
             const float pulse = 0.65f + 0.35f * std::sin(m_pulseClockSeconds * 10.0f);
             const XMFLOAT4 loadCol = XMFLOAT4(1.00f, 0.68f, 0.16f, pulse);
-            AppendMiniText(panelToStage, "LOAD", barX0, -0.0105f, 0.0015f, 0.0009f, loadCol);
+            AppendMiniText(panelToStage, "LOAD", barX0, -0.0102f, 0.00145f, 0.0009f, loadCol);
             const float progX0 = barX0 + 0.028f;
-            const float progY0 = -0.0100f;
+            const float progY0 = -0.0098f;
             const float progY1 = -0.0038f;
             AppendPanelQuad(panelToStage, progX0, progY0, barX1, progY1, 0.0006f, trackCol);
             const float sweep = std::fmod(m_pulseClockSeconds * 0.85f, 1.0f);
             AppendPanelQuad(panelToStage, progX0, progY0, progX0 + (barX1 - progX0) * sweep, progY1, 0.0009f, loadCol);
         }
 
-        // Bottom strip: Compact Gunner / Vehicle HP bar
+        // Bottom strip: Vehicle HULL brass armor bar (when hasVehicleHealth) or Soldier HP bar
         const float hpY0 = -hh + 0.0040f;
-        const float hpY1 = -hh + 0.0095f;
-        AppendPanelQuad(panelToStage, barX0, hpY0, barX1, hpY1, 0.0006f, trackCol);
-        if (data.validSoldier) {
-            const float maxHp = (data.maxHealth > 1.0f) ? data.maxHealth : 100.0f;
-            const float hpFrac = std::clamp(data.health / maxHp, 0.0f, 1.0f);
-            const XMFLOAT4 hpCol = (hpFrac < 0.28f) ? hpColRed : ((hpFrac < 0.58f) ? hpColAmber : hpColGreen);
-            if (hpFrac > 0.005f) {
-                AppendPanelQuad(panelToStage, barX0, hpY0, barX0 + (barX1 - barX0) * hpFrac, hpY1, 0.0009f, hpCol);
-            }
-        }
+        const float hpY1 = -hh + 0.0102f;
+        drawHealthStrip(barX0, hpY0, barX1, hpY1, 0.96f, true);
+
+        // Below plaque: active REPAIR pulsing amber bar + 1..4 vehicle slot strip
+        drawVehicleLowerStrips(hw, -hh - 0.0026f, 0.96f);
+    }
+
+    // Live 4-Way Grip-Chord Cross Overlay right next to Sweet-Spot HUD whenever Left or Right Grip Chord is held
+    if (data.vehicleRightChordHeld || data.vehicleLeftChordHeld) {
+        BuildVehicleChordCrossOverlay(data, panelToStage, isArtilleryMapMode);
     }
 }
 
@@ -1169,24 +1611,29 @@ void VRHudOverlay::BuildGunSideHud(const HudOverlayFrameData& data) {
 
 void VRHudOverlay::BuildDynamic3DReticle(const HudOverlayFrameData& data) {
     // Wave 5.1: Never hide our 3D reticle on mounted/tank zoom (vanilla 2D crosshairs are hidden!)
-    // Wave 11: Suppress 500m direct-fire white circle on Support Mortar (curved artillery uses 3D Tactical Map)
-    //          and while looking through Magnified Sniper Scope / Trench Periscope optical eyepieces.
-    if (!data.enableDynamic3DReticle || data.inDeployedMortar || data.inMortarShellCamera || data.opticalScopeEyeMask != 0u) {
+    // Wave 11 / 12: Suppress 500m direct-fire white circle on Support Mortar / Indirect Artillery (curved fire uses 3D Tactical Map)
+    //               and while looking through Magnified Sniper Scope / Trench Periscope / Vehicle Optical Sights.
+    if (!data.enableDynamic3DReticle ||
+        data.inDeployedMortar ||
+        data.inIndirectArtillery ||
+        data.inMortarShellCamera ||
+        data.opticalScopeEyeMask != 0u)
+    {
         return;
     }
 
+    const bool useVehicleReticle = data.isMountedWeapon || data.inVehicleDriver;
     XMVECTOR hitPos{};
-    if (data.isMountedWeapon) {
+    if (useVehicleReticle) {
         if (data.hasMountedReticleStagePos) {
-            // Mounted weapon: place reticle directly at exact clamped turret barrel 500m raycast hit point
-            // (works identically for controller-pointed HMG and Right-Stick-aimed Mark V Sponson / Field Gun FK96!)
+            // Mounted weapon / combat driver: place reticle directly at exact clamped turret barrel 500m raycast hit point
             hitPos = XMVectorSet(
                 data.mountedReticleStagePos.x,
                 data.mountedReticleStagePos.y,
                 data.mountedReticleStagePos.z,
                 0.0f);
-        } else if (data.isMountedWeaponDamped) {
-            // Wave 4.3: Never fall back to controller ray on Right-Stick-aimed damped cannons
+        } else if (data.isMountedWeaponDamped || data.inVehicleDriver) {
+            // Wave 4.3 / 12: Never fall back to controller ray on Right-Stick-aimed cannons or unarmed transport drivers
             return;
         } else {
             if (!data.rightHandTracked && !data.hasWeaponStagePose) {
@@ -1272,7 +1719,7 @@ void VRHudOverlay::BuildDynamic3DReticle(const HudOverlayFrameData& data) {
         }
     };
 
-    if (!data.isMountedWeapon) {
+    if (!useVehicleReticle) {
         // Wave 5 / 5.1 Infantry Reticle: pure vanilla white hollow 36-segment circle (zero dot, zero cross ticks),
         // driven by live dispersion & iron-sight eye alignment (preserving physical buckshot spread cone on shotguns!)
         constexpr float kMinIronSightHalfAngleRad = 0.0072f; // ~0.41 deg half-angle (~0.82 deg diameter)
@@ -1301,8 +1748,46 @@ void VRHudOverlay::BuildDynamic3DReticle(const HudOverlayFrameData& data) {
     }
 }
 
+void VRHudOverlay::BuildFrameGenWarningBanner(const HudOverlayFrameData& data) {
+    if (!data.showFrameGenWarningBanner) return;
+    const float alpha = std::clamp(data.frameGenWarningAlpha, 0.0f, 1.0f);
+    if (alpha <= 0.005f) return;
+
+    // Gentle non-blocking WWI amber/slate banner anchored high in top-center HMD FOV (+14 deg elevation, 1.10m)
+    // so it never blocks the aiming reticle or iron sights.
+    const XMMATRIX hmdToStage = math::PoseToMatrix(data.hmdStagePose);
+    const XMMATRIX bannerToStage =
+        XMMatrixRotationX(0.16f) *
+        XMMatrixTranslation(0.0f, 0.27f, -1.10f) *
+        hmdToStage;
+
+    const float hw = 0.245f;
+    const float hh = 0.042f;
+
+    const XMFLOAT4 bgCol     = ScaleAlpha(XMFLOAT4(0.03f, 0.035f, 0.042f, 0.84f), alpha);
+    const XMFLOAT4 borderCol = ScaleAlpha(XMFLOAT4(0.95f, 0.72f, 0.22f, 0.94f), alpha);
+    const XMFLOAT4 accentCol = ScaleAlpha(XMFLOAT4(0.98f, 0.76f, 0.24f, 0.96f), alpha);
+    const XMFLOAT4 bodyCol   = ScaleAlpha(XMFLOAT4(0.94f, 0.92f, 0.86f, 0.95f), alpha);
+
+    AppendPanelQuad(bannerToStage, -hw, -hh, hw, hh, 0.0f, bgCol);
+    AppendPanelBorder(bannerToStage, -hw, -hh, hw, hh, 0.0024f, 0.0004f, borderCol);
+    // Subtle top amber accent bar
+    AppendPanelQuad(bannerToStage, -hw + 0.004f, hh - 0.0055f, hw - 0.004f, hh - 0.0024f, 0.0006f, accentCol);
+
+    const char* line1 = "FRAMEGEN DETECTED - FILTER ACTIVE";
+    const float px1 = 0.0030f;
+    const float w1 = static_cast<float>(std::strlen(line1)) * (px1 * 4.0f) - px1;
+    AppendMiniText(bannerToStage, line1, -w1 * 0.5f, 0.0075f, px1, 0.0010f, accentCol);
+
+    const char* line2 = "DISABLE SMOOTH MOTION/AFMF FOR BF1.EXE";
+    const float px2 = 0.0026f;
+    const float w2 = static_cast<float>(std::strlen(line2)) * (px2 * 4.0f) - px2;
+    AppendMiniText(bannerToStage, line2, -w2 * 0.5f, -0.0215f, px2, 0.0010f, bodyCol);
+}
+
 void VRHudOverlay::BuildCollimatedPeriscopeRangefinderHud(const HudOverlayFrameData& data) {
-    if (!data.isDirectHmdMode || !data.opticalScopeIsPeriscope || data.opticalScopeEyeMask == 0u) {
+    const bool isBinocularSight = data.opticalScopeIsPeriscope || (data.vehicleOpticalSightShape == 3u);
+    if (!data.isDirectHmdMode || !isBinocularSight || data.opticalScopeEyeMask == 0u) {
         return;
     }
 
@@ -1370,6 +1855,16 @@ void VRHudOverlay::BeginFrame(ID3D11DeviceContext* context, const HudOverlayFram
         m_vignetteCurrentAlpha = targetVig;
     }
 
+    // Wave 12: Smoothly damp dynamic vehicle lateral roll comfort vignette (fast attack on steep roll/jolt, gentle release)
+    const float targetRollVig = (data.isDirectHmdMode && data.enableComfortVignette)
+        ? std::clamp(data.vehicleDynamicRollVignette, 0.0f, 1.0f)
+        : 0.0f;
+    const float rollVigRate = (targetRollVig > m_rollVignetteCurrentAlpha) ? 12.0f : 5.5f;
+    m_rollVignetteCurrentAlpha += (targetRollVig - m_rollVignetteCurrentAlpha) * (1.0f - std::exp(-rollVigRate * dt));
+    if (std::fabs(targetRollVig - m_rollVignetteCurrentAlpha) < 0.002f) {
+        m_rollVignetteCurrentAlpha = targetRollVig;
+    }
+
     // Smoothly tighten into crisp circular periscope optical tube during mounted optical scope zoom
     // (independent of standard comfort vignette toggle so optical sights always frame cleanly without peripheral nausea)
     const float targetOptScope = (data.isDirectHmdMode && data.opticalScopeVignetteRequested) ? 1.0f : 0.0f;
@@ -1385,9 +1880,13 @@ void VRHudOverlay::BeginFrame(ID3D11DeviceContext* context, const HudOverlayFram
     m_eyepieceVertexStart = 0;
     m_eyepieceVertexCount = 0;
 
-    if (data.isDirectHmdMode && data.isMountedWeapon) {
-        // Wave 4 / 11: Suppress infantry Left-Wrist & Gun-Side HUD while mounted; show BF1-styled
-        // Sight-Side / VR Sweet-Spot Overheat or Shell HUD (suppressed during aerial mortar shell flight)
+    const bool showVehicleOrMountHud =
+        data.isDirectHmdMode &&
+        (data.isMountedWeapon || data.inVehicleDriver || data.inIndirectArtillery);
+
+    if (showVehicleOrMountHud) {
+        // Wave 4 / 11 / 12: Suppress infantry Left-Wrist & Gun-Side HUD while mounted/driving/artillery; show BF1-styled
+        // Sight-Side / VR Sweet-Spot HUD with Vehicle HULL bar, Seat Badge, 1..4 Slots & 4-Way Grip-Chord Cross
         if (!data.inMortarShellCamera) {
             BuildMountedWeaponHud(data);
         }
@@ -1405,9 +1904,33 @@ void VRHudOverlay::BeginFrame(ID3D11DeviceContext* context, const HudOverlayFram
         BuildLeftWristHud(data);
     }
 
+    // Wave 12: Render 4-way Grip-Chord Cross for W4 open infantry passengers (where showVehicleOrMountHud == false)
+    if (data.isDirectHmdMode &&
+        !showVehicleOrMountHud &&
+        !data.inMortarShellCamera &&
+        (data.vehicleLeftChordHeld || data.vehicleRightChordHeld))
+    {
+        const XMMATRIX hmdToStage = math::PoseToMatrix(data.hmdStagePose);
+        const XMMATRIX w4AnchorToStage =
+            XMMatrixScaling(1.20f, 1.20f, 1.20f) *
+            XMMatrixRotationX(0.08f) *
+            XMMatrixRotationY(0.14f) *
+            XMMatrixTranslation(-0.30f, -0.15f, -1.00f) *
+            hmdToStage;
+        BuildVehicleChordCrossOverlay(data, w4AnchorToStage, true);
+    }
+
+    // Branch 1: One-time 8s gentle non-blocking warning banner at top of FOV when driver FrameGen is detected
+    if (data.showFrameGenWarningBanner && data.frameGenWarningAlpha > 0.005f) {
+        BuildFrameGenWarningBanner(data);
+    }
+
     m_stageVertexCount = (std::min)(static_cast<UINT>(m_triVerts.size()), m_vertexCapacity);
     m_eyepieceVertexStart = m_stageVertexCount;
-    if (data.isDirectHmdMode && data.opticalScopeIsPeriscope && data.opticalScopeEyeMask != 0u) {
+    if (data.isDirectHmdMode &&
+        data.opticalScopeEyeMask != 0u &&
+        (data.opticalScopeIsPeriscope || data.vehicleOpticalSightShape == 3u))
+    {
         BuildCollimatedPeriscopeRangefinderHud(data);
     }
     const UINT totalUploaded = (std::min)(static_cast<UINT>(m_triVerts.size()), m_vertexCapacity);
@@ -1437,7 +1960,23 @@ void VRHudOverlay::RenderForEye(
         ((data.opticalScopeEyeMask & static_cast<uint8_t>(1u << eyeIndex)) != 0u);
 
     const float wallFade = data.isDirectHmdMode ? std::clamp(data.headWallFadeAlpha, 0.0f, 1.0f) : 0.0f;
-    const float optAlpha = thisEyeScoped ? 0.0f : std::clamp(m_opticalScopeVignetteAlpha, 0.0f, 1.0f);
+
+    // Wave 12: Authentic vanilla-matched vehicle optical sight shapes & horizon-stabilized reticles
+    uint8_t opticalShapeMode = 0u;
+    float opticalShapeAlpha = 0.0f;
+    if (data.isDirectHmdMode && data.vehicleOpticalSightShape != 0u) {
+        if (thisEyeScoped) {
+            opticalShapeMode = data.vehicleOpticalSightShape;
+            opticalShapeAlpha = 1.0f;
+        } else if (m_opticalScopeVignetteAlpha > 0.002f) {
+            opticalShapeMode = data.vehicleOpticalSightShape;
+            opticalShapeAlpha = std::clamp(m_opticalScopeVignetteAlpha, 0.0f, 1.0f);
+        }
+    }
+
+    const float optAlpha = (thisEyeScoped || opticalShapeMode != 0u)
+        ? 0.0f
+        : std::clamp(m_opticalScopeVignetteAlpha, 0.0f, 1.0f);
     const float safeCfgInner = std::clamp(data.comfortVignetteInnerRadius, 0.12f, 0.21f);
     const float safeCfgOuter = std::clamp(data.comfortVignetteOuterRadius, safeCfgInner + 0.06f, 0.31f);
 
@@ -1445,6 +1984,23 @@ void VRHudOverlay::RenderForEye(
     float effInnerR = safeCfgInner + (0.24f - safeCfgInner) * optAlpha;
     float effOuterR = safeCfgOuter + (0.33f - safeCfgOuter) * optAlpha;
     float effFullBlackFade = wallFade;
+
+    // Wave 12: Large Dynamic Roll Comfort Vignette (innerRadius -> 0.21f, outerRadius -> 0.35f, alpha -> 0.96f on steep lateral roll/jolt)
+    const float rollVig = thisEyeScoped ? 0.0f : std::clamp(m_rollVignetteCurrentAlpha, 0.0f, 1.0f);
+    if (rollVig > 0.002f) {
+        const float rollAlpha  = rollVig * 0.96f;
+        const float rollInnerR = 0.44f + (0.21f - 0.44f) * rollVig;
+        const float rollOuterR = 0.58f + (0.35f - 0.58f) * rollVig;
+        if (effVigStrength <= 0.002f) {
+            effVigStrength = rollAlpha;
+            effInnerR = rollInnerR;
+            effOuterR = rollOuterR;
+        } else {
+            effVigStrength = (std::max)(effVigStrength, rollAlpha);
+            effInnerR = (std::min)(effInnerR, rollInnerR);
+            effOuterR = (std::min)(effOuterR, rollOuterR);
+        }
+    }
 
     // Wave 11.1: Mortar Shell-Camera Center-Outward Iris-Open Tunnel + Generous Anti-Nausea Peripheral Black Border
     if (!thisEyeScoped && data.isDirectHmdMode && (data.inMortarShellCamera || data.mortarIrisFadeAlpha > 0.002f)) {
@@ -1470,7 +2026,10 @@ void VRHudOverlay::RenderForEye(
     const UINT drawVertStart = thisEyeScoped ? m_eyepieceVertexStart : 0u;
     const UINT drawVertCount = thisEyeScoped ? m_eyepieceVertexCount : m_stageVertexCount;
     const bool draw3D = (drawVertCount > 0u) && (drawVertStart + drawVertCount <= m_vertexCount);
-    const bool drawVignette = (effVigStrength > 0.002f) || (effFullBlackFade > 0.002f);
+    const bool drawVignette =
+        (effVigStrength > 0.002f) ||
+        (effFullBlackFade > 0.002f) ||
+        (opticalShapeMode != 0u && opticalShapeAlpha > 0.002f);
     if (!draw3D && !drawVignette) return;
 
     const float blendFactor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -1514,7 +2073,7 @@ void VRHudOverlay::RenderForEye(
         context->Draw(drawVertCount, drawVertStart);
     }
 
-    // ---- Pass 2: Smooth Radial Comfort Vignette / Circular Optical Scope Tube / Mortar Iris-Open & Head-in-Wall Fade ----
+    // ---- Pass 2: Smooth Radial Comfort Vignette / Vehicle Roll Tunnel / Authentic Optical Sight Mask & Reticle / Mortar Iris ----
     if (drawVignette) {
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (SUCCEEDED(context->Map(m_cbVignette.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
@@ -1524,7 +2083,36 @@ void VRHudOverlay::RenderForEye(
                 effInnerR,
                 effOuterR,
                 effFullBlackFade);
-            cb->center = XMFLOAT4(0.5f, 0.5f, 0.0f, 0.0f);
+            cb->center = XMFLOAT4(
+                0.5f,
+                0.5f,
+                static_cast<float>(opticalShapeMode),
+                opticalShapeAlpha);
+            cb->eyeFovTan = XMFLOAT4(
+                std::tan(eyeView.fov.angleLeft),
+                std::tan(eyeView.fov.angleRight),
+                std::tan(eyeView.fov.angleUp),
+                std::tan(eyeView.fov.angleDown));
+            if (thisEyeScoped && eyeIndex < 2u) {
+                const float roll = data.eyepieceRollRad[eyeIndex];
+                const XMFLOAT2 cTan = data.eyepieceCenterTan[eyeIndex];
+                cb->scopeXform = XMFLOAT4(cTan.x, cTan.y, std::cos(roll), std::sin(roll));
+            } else {
+                cb->scopeXform = XMFLOAT4(0.0f, 0.0f, 1.0f, 0.0f);
+            }
+            float halfAngleRad = 0.46f;
+            switch (opticalShapeMode) {
+            case 2u: halfAngleRad = 0.68f; break; // RectangularVisorSlit
+            case 3u: halfAngleRad = 0.72f; break; // DualTubeBinocular
+            case 4u: halfAngleRad = 0.54f; break; // DownwardBombSight
+            case 1u:
+            default: halfAngleRad = 0.46f; break; // CircularTelescopic
+            }
+            cb->opticalParams = XMFLOAT4(
+                std::tan(halfAngleRad),
+                (std::max)(1.0f, data.opticalMagnification),
+                0.0f,
+                m_pulseClockSeconds);
             context->Unmap(m_cbVignette.Get(), 0);
         }
 

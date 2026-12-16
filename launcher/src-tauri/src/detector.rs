@@ -1,9 +1,15 @@
-use crate::config::{launcher_data_dir, load_launcher_settings};
+use crate::config::{launcher_data_dir, load_launcher_settings, load_vr_config_from_path};
+use crate::installer::{
+    compute_file_fingerprint, compute_frostbite_safe_worker_count, detect_host_cpu_core_counts,
+    profsave_vr_backup_path, USER_GPU_PREFERENCES_SUBKEY,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+use windows::core::{GUID, HRESULT};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -11,7 +17,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY};
 use winreg::RegKey;
 
-pub const LAUNCHER_VERSION: &str = "0.0.3";
+pub const LAUNCHER_VERSION: &str = "0.0.4-beta1";
 pub const LEGACY_BF1_EXE_SIZE: u64 = 208_568_744;
 pub const LEGACY_BF1_EXE_SHA256: &str =
     "85AB9372867DA52E0E490E315499A2B06281CB0A9B524C50CAE0BA41D59139AA";
@@ -26,6 +32,94 @@ pub const BLOCKING_PROCESS_NAMES: &[&str] = &[
     "eaanticheat.gameservicelauncher.exe",
     "eaanticheat.installer.exe",
 ];
+
+pub const VR_RUNTIME_PROCESS_NAMES: &[&str] = &[
+    "vrserver.exe",
+    "vrcompositor.exe",
+    "virtualdesktop.streamer.exe",
+    "oculusdash.exe",
+    "ovrserver_x64.exe",
+    "pico connect.exe",
+    "picoconnect.exe",
+    "streamingassistant.exe",
+];
+
+pub const CONFLICT_OVERLAY_PROCESS_NAMES: &[&str] = &[
+    "losslessscaling.exe",
+    "rtss.exe",
+    "msiafterburner.exe",
+];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuAdapterInfo {
+    pub name: String,
+    pub vendor_id: u32,
+    pub dedicated_vram_mb: u64,
+    pub dedicated_vram_gb: f64,
+    pub is_integrated_likely: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfSaveVrHealth {
+    pub exists: bool,
+    pub dx11_ready: bool,
+    pub windowed_ready: bool,
+    pub vsync_off: bool,
+    pub hdr_off: bool,
+    pub vr_ready: bool,
+    pub backup_exists: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoctorHint {
+    pub severity: String,
+    pub title: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentDoctorReport {
+    pub gpu_name: String,
+    pub gpu_vram_mb: u64,
+    pub gpu_vram_gb: f64,
+    pub gpu_adapters: Vec<GpuAdapterInfo>,
+    pub is_dual_gpu_optimus: bool,
+    pub dgpu_preference_bound: bool,
+    pub recommended_resolution_scale: f64,
+    pub cpu_physical_cores: u32,
+    pub cpu_p_cores: u32,
+    pub cpu_e_cores: u32,
+    pub cpu_logical_threads: u32,
+    pub cpu_is_hybrid: bool,
+    pub frostbite_worker_count: u32,
+    pub active_openxr_runtime: String,
+    pub openxr_ready: bool,
+    pub configured_openxr_runtime: String,
+    pub profsave_exists: bool,
+    pub profsave_dx11_ready: bool,
+    pub profsave_windowed_ready: bool,
+    pub profsave_vsync_off: bool,
+    pub profsave_hdr_off: bool,
+    pub profsave_vr_ready: bool,
+    pub profsave_backup_exists: bool,
+    pub running_vr_processes: Vec<String>,
+    pub running_conflict_processes: Vec<String>,
+    pub frame_gen_warning_detected: bool,
+    pub overall_status: String,
+    pub hints: Vec<DoctorHint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticBundleResult {
+    pub saved_path: String,
+    pub file_size_bytes: u64,
+    pub summary: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -460,6 +554,10 @@ pub fn classify_openxr_runtime_path(runtime_path: &str) -> String {
         "PICO Connect".to_string()
     } else if lower.contains("virtualdesktop") || lower.contains("vdxr") {
         "Virtual Desktop".to_string()
+    } else if lower.contains("oculus") || lower.contains("meta") {
+        "Meta Quest Link".to_string()
+    } else if lower.contains("mixedreality") || lower.contains("wmr") {
+        "Windows Mixed Reality".to_string()
     } else {
         Path::new(runtime_path)
             .file_stem()
@@ -470,14 +568,14 @@ pub fn classify_openxr_runtime_path(runtime_path: &str) -> String {
     }
 }
 
-pub fn detect_openxr_runtime() -> (String, bool) {
+pub fn detect_openxr_runtime_detail() -> (String, Option<String>, bool) {
     if let Some(active) = read_registry_string(
         HKEY_LOCAL_MACHINE,
         r"SOFTWARE\Khronos\OpenXR\1",
         "ActiveRuntime",
     ) {
         if Path::new(&active).is_file() {
-            return (classify_openxr_runtime_path(&active), true);
+            return (classify_openxr_runtime_path(&active), Some(active), true);
         }
     }
 
@@ -494,12 +592,21 @@ pub fn detect_openxr_runtime() -> (String, bool) {
                 .join("SteamVR")
                 .join("steamxr_win64.json");
             if steamxr.is_file() {
-                return ("SteamVR".to_string(), true);
+                return (
+                    "SteamVR".to_string(),
+                    Some(steamxr.to_string_lossy().to_string()),
+                    true,
+                );
             }
         }
     }
 
-    ("未检测到".to_string(), false)
+    ("未检测到".to_string(), None, false)
+}
+
+pub fn detect_openxr_runtime() -> (String, bool) {
+    let (name, _, ready) = detect_openxr_runtime_detail();
+    (name, ready)
 }
 
 pub fn discover_payload_paths() -> Option<PayloadPaths> {
@@ -545,7 +652,15 @@ pub fn resolve_active_vr_sandbox_dir(game_dir: &Path) -> Option<PathBuf> {
             return Some(vr_dir);
         }
     }
-    if game_dir.is_dir() && !is_reparse_point(game_dir) {
+    // NEVER return a live EAAC Vanilla Online directory as a VR sandbox!
+    // Only accept a non-junction game_dir directly if it is genuinely an EAAC-free standalone VR/offline sandbox.
+    if game_dir.is_dir()
+        && !is_reparse_point(game_dir)
+        && !game_dir.join("EAAntiCheat.GameServiceLauncher.exe").exists()
+        && (is_legacy_vr_dir(game_dir)
+            || game_dir.join("BF1OFFLINE.exe").is_file()
+            || game_dir.join("dxgi.dll").is_file())
+    {
         return Some(game_dir.to_path_buf());
     }
     None
@@ -619,20 +734,996 @@ pub fn find_bf1_offline_pids() -> Vec<u32> {
     pids
 }
 
-pub fn find_running_blocking_processes() -> Vec<String> {
+pub fn find_running_unique_process_names(names_lower: &[&str]) -> Vec<String> {
     let mut found = Vec::new();
     let mut seen = HashSet::new();
-    for (proc_name, _) in find_running_pids_by_names(BLOCKING_PROCESS_NAMES) {
+    for (proc_name, _) in find_running_pids_by_names(names_lower) {
         let lower = proc_name.to_ascii_lowercase();
         if seen.insert(lower) {
             found.push(proc_name);
         }
     }
+    found.sort_by_key(|s| s.to_ascii_lowercase());
     found
+}
+
+pub fn find_running_blocking_processes() -> Vec<String> {
+    find_running_unique_process_names(BLOCKING_PROCESS_NAMES)
 }
 
 pub fn is_game_running() -> bool {
     !find_running_blocking_processes().is_empty()
+}
+
+pub fn is_integrated_gpu_heuristic(name: &str, vendor_id: u32, vram_mb: u64) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if vendor_id == 0x8086 {
+        // Intel integrated graphics (UHD / Iris / Xe) unless discrete Arc with >= 4GB VRAM
+        let is_discrete_arc = lower.contains("arc") && vram_mb >= 3584;
+        return !is_discrete_arc;
+    }
+    if vendor_id == 0x1002 {
+        // AMD APU integrated Radeon Graphics typically reports <= 2GB dedicated VRAM
+        if vram_mb <= 1024 {
+            return true;
+        }
+        if (lower.contains("radeon(tm) graphics") || lower.contains("radeon graphics"))
+            && vram_mb <= 2048
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn recommend_resolution_scale_for_vram_mb(vram_mb: u64) -> f64 {
+    if vram_mb == 0 {
+        return 1.00;
+    }
+    let vram_gb = vram_mb as f64 / 1024.0;
+    if vram_gb <= 8.5 {
+        0.75
+    } else if vram_gb <= 12.5 {
+        0.90
+    } else {
+        1.00
+    }
+}
+
+pub fn summarize_gpu_adapters(adapters: &[GpuAdapterInfo]) -> (String, u64, f64, bool, f64) {
+    if adapters.is_empty() {
+        return ("未检测到硬件显卡".to_string(), 0, 0.0, false, 1.00);
+    }
+
+    let has_igpu = adapters.iter().any(|a| a.is_integrated_likely);
+    let has_dgpu = adapters.iter().any(|a| !a.is_integrated_likely);
+    let is_dual_gpu_optimus = adapters.len() >= 2 && has_igpu && has_dgpu;
+
+    let primary = adapters
+        .iter()
+        .max_by(|a, b| {
+            (!a.is_integrated_likely)
+                .cmp(&(!b.is_integrated_likely))
+                .then_with(|| a.dedicated_vram_mb.cmp(&b.dedicated_vram_mb))
+        })
+        .unwrap_or(&adapters[0]);
+
+    let rec_scale = recommend_resolution_scale_for_vram_mb(primary.dedicated_vram_mb);
+    (
+        primary.name.clone(),
+        primary.dedicated_vram_mb,
+        primary.dedicated_vram_gb,
+        is_dual_gpu_optimus,
+        rec_scale,
+    )
+}
+
+#[repr(C)]
+struct DxgiAdapterDesc1 {
+    description: [u16; 128],
+    vendor_id: u32,
+    device_id: u32,
+    sub_sys_id: u32,
+    revision: u32,
+    dedicated_video_memory: usize,
+    dedicated_system_memory: usize,
+    shared_system_memory: usize,
+    adapter_luid_low: u32,
+    adapter_luid_high: i32,
+    flags: u32,
+}
+
+#[link(name = "dxgi")]
+extern "system" {
+    fn CreateDXGIFactory1(
+        riid: *const GUID,
+        ppfactory: *mut *mut core::ffi::c_void,
+    ) -> HRESULT;
+}
+
+pub fn enumerate_hardware_gpu_adapters() -> Vec<GpuAdapterInfo> {
+    const IID_IDXGIFACTORY1: GUID = GUID::from_u128(0x770aae78_f26f_4dba_a829_253c83d1b387);
+    const DXGI_ERROR_NOT_FOUND: HRESULT = HRESULT(0x887A0002u32 as i32);
+    const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
+
+    let mut adapters = Vec::new();
+    unsafe {
+        let mut factory_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+        let hr = CreateDXGIFactory1(&IID_IDXGIFACTORY1, &mut factory_ptr);
+        if hr.is_err() || factory_ptr.is_null() {
+            return adapters;
+        }
+
+        let factory_vtbl = *(factory_ptr as *const *const *const core::ffi::c_void);
+        let release_factory: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32 =
+            core::mem::transmute(*factory_vtbl.add(2));
+        let enum_adapters1: unsafe extern "system" fn(
+            *mut core::ffi::c_void,
+            u32,
+            *mut *mut core::ffi::c_void,
+        ) -> HRESULT = core::mem::transmute(*factory_vtbl.add(12));
+
+        let mut idx = 0u32;
+        while idx < 16 {
+            let mut adapter_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+            let ehr = enum_adapters1(factory_ptr, idx, &mut adapter_ptr);
+            idx += 1;
+            if ehr == DXGI_ERROR_NOT_FOUND || ehr.is_err() || adapter_ptr.is_null() {
+                break;
+            }
+
+            let adapter_vtbl = *(adapter_ptr as *const *const *const core::ffi::c_void);
+            let release_adapter: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32 =
+                core::mem::transmute(*adapter_vtbl.add(2));
+            let get_desc1: unsafe extern "system" fn(
+                *mut core::ffi::c_void,
+                *mut DxgiAdapterDesc1,
+            ) -> HRESULT = core::mem::transmute(*adapter_vtbl.add(10));
+
+            let mut desc: DxgiAdapterDesc1 = core::mem::zeroed();
+            if get_desc1(adapter_ptr, &mut desc).is_ok() {
+                let is_software =
+                    (desc.flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 || desc.vendor_id == 0x1414;
+                if !is_software {
+                    let len = desc
+                        .description
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(desc.description.len());
+                    let name = String::from_utf16_lossy(&desc.description[..len])
+                        .trim()
+                        .to_string();
+                    let vram_mb = (desc.dedicated_video_memory as u64) / (1024 * 1024);
+                    let vram_gb = ((vram_mb as f64) / 1024.0 * 10.0).round() / 10.0;
+                    let is_integrated_likely =
+                        is_integrated_gpu_heuristic(&name, desc.vendor_id, vram_mb);
+                    adapters.push(GpuAdapterInfo {
+                        name,
+                        vendor_id: desc.vendor_id,
+                        dedicated_vram_mb: vram_mb,
+                        dedicated_vram_gb: vram_gb,
+                        is_integrated_likely,
+                    });
+                }
+            }
+            let _ = release_adapter(adapter_ptr);
+        }
+
+        let _ = release_factory(factory_ptr);
+    }
+
+    adapters
+}
+
+pub fn check_vr_sandbox_dgpu_preference(vr_sandbox_dir: &Path) -> bool {
+    let clean_dir = strip_verbatim_prefix(vr_sandbox_dir);
+    let exe_value = clean_dir.join("bf1.exe").to_string_lossy().to_string();
+    let Ok(key) = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(USER_GPU_PREFERENCES_SUBKEY, KEY_READ)
+    else {
+        return false;
+    };
+    let Ok(val) = key.get_value::<String, _>(&exe_value) else {
+        return false;
+    };
+    val.to_ascii_lowercase().contains("gpupreference=2")
+}
+
+pub fn inspect_profsave_vr_health_content(content: &str, backup_exists: bool) -> ProfSaveVrHealth {
+    let mut dx12_val: Option<i32> = None;
+    let mut fullscreen_enabled: Option<i32> = None;
+    let mut fullscreen_mode: Option<i32> = None;
+    let mut vsync_val: Option<i32> = None;
+    let mut hdr_mode_val: Option<i32> = None;
+    let mut hdr_enable_val: Option<i32> = None;
+
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        let mut parts = trimmed.split_whitespace();
+        let (Some(key), Some(val)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let Ok(num) = val.parse::<i32>() else {
+            continue;
+        };
+        if key.eq_ignore_ascii_case("GstRender.Dx12Enabled") {
+            dx12_val = Some(num);
+        } else if key.eq_ignore_ascii_case("GstRender.FullscreenEnabled") {
+            fullscreen_enabled = Some(num);
+        } else if key.eq_ignore_ascii_case("GstRender.FullscreenMode") {
+            fullscreen_mode = Some(num);
+        } else if key.eq_ignore_ascii_case("GstRender.VSyncEnabled") {
+            vsync_val = Some(num);
+        } else if key.eq_ignore_ascii_case("GstRender.HighDynamicRangeMode") {
+            hdr_mode_val = Some(num);
+        } else if key.eq_ignore_ascii_case("GstRender.HdrEnable") {
+            hdr_enable_val = Some(num);
+        }
+    }
+
+    let dx11_ready = dx12_val.unwrap_or(0) == 0;
+    let windowed_ready = fullscreen_enabled == Some(0) && fullscreen_mode == Some(1);
+    let vsync_off = vsync_val.unwrap_or(0) == 0;
+    let hdr_off = hdr_mode_val.unwrap_or(0) == 0 && hdr_enable_val.unwrap_or(0) == 0;
+    let vr_ready = dx11_ready && windowed_ready && vsync_off && hdr_off;
+
+    ProfSaveVrHealth {
+        exists: true,
+        dx11_ready,
+        windowed_ready,
+        vsync_off,
+        hdr_off,
+        vr_ready,
+        backup_exists,
+    }
+}
+
+pub fn inspect_profsave_vr_health(profile_path: Option<&Path>) -> ProfSaveVrHealth {
+    let Some(path) = profile_path else {
+        return ProfSaveVrHealth {
+            exists: false,
+            dx11_ready: true,
+            windowed_ready: false,
+            vsync_off: true,
+            hdr_off: true,
+            vr_ready: false,
+            backup_exists: false,
+        };
+    };
+    let backup_exists = profsave_vr_backup_path(path).is_file();
+    match fs::read_to_string(path) {
+        Ok(content) => inspect_profsave_vr_health_content(&content, backup_exists),
+        Err(_) => ProfSaveVrHealth {
+            exists: false,
+            dx11_ready: true,
+            windowed_ready: false,
+            vsync_off: true,
+            hdr_off: true,
+            vr_ready: false,
+            backup_exists,
+        },
+    }
+}
+
+pub fn find_latest_dxgi_proxy_log(game_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = game_dir {
+        if let Some(sandbox) = resolve_active_vr_sandbox_dir(dir) {
+            candidates.push(sandbox.join("dxgi_proxy.log"));
+            candidates.push(sandbox.join("vr_logs").join("dxgi_proxy.log"));
+        }
+        if let Some(vr_dir) = sibling_vr_dir(dir) {
+            candidates.push(vr_dir.join("dxgi_proxy.log"));
+            candidates.push(vr_dir.join("vr_logs").join("dxgi_proxy.log"));
+        }
+        candidates.push(dir.join("dxgi_proxy.log"));
+    }
+
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+    for path in candidates {
+        if let Ok(meta) = fs::metadata(&path) {
+            if meta.is_file() {
+                let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+                if best.as_ref().is_none_or(|(best_t, _)| mtime > *best_t) {
+                    best = Some((mtime, path));
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+pub fn log_contains_frame_gen_warning(log_content: &str) -> bool {
+    log_content.contains("[FrameGenWarning]")
+}
+
+fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return haystack.to_string();
+    }
+    let needle_chars: Vec<char> = needle.chars().flat_map(|c| c.to_lowercase()).collect();
+    if needle_chars.is_empty() {
+        return haystack.to_string();
+    }
+
+    let hay_chars: Vec<(usize, char)> = haystack.char_indices().collect();
+    let mut out = String::with_capacity(haystack.len());
+    let mut i = 0usize;
+    while i < hay_chars.len() {
+        let mut matched = true;
+        let mut hay_cursor = i;
+        let mut needle_cursor = 0usize;
+        while needle_cursor < needle_chars.len() {
+            if hay_cursor >= hay_chars.len() {
+                matched = false;
+                break;
+            }
+            let lower_seq: Vec<char> = hay_chars[hay_cursor].1.to_lowercase().collect();
+            if needle_cursor + lower_seq.len() > needle_chars.len()
+                || lower_seq.as_slice()
+                    != &needle_chars[needle_cursor..needle_cursor + lower_seq.len()]
+            {
+                matched = false;
+                break;
+            }
+            needle_cursor += lower_seq.len();
+            hay_cursor += 1;
+        }
+
+        if matched {
+            out.push_str(replacement);
+            i = hay_cursor;
+        } else {
+            out.push(hay_chars[i].1);
+            i += 1;
+        }
+    }
+    out
+}
+
+pub fn redact_email_local_parts(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let is_local_char = |b: u8| {
+        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
+    };
+    let is_domain_char = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-');
+
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            let mut local_start = i;
+            while local_start > cursor && is_local_char(bytes[local_start - 1]) {
+                local_start -= 1;
+            }
+            let mut dom_end = i + 1;
+            while dom_end < bytes.len() && is_domain_char(bytes[dom_end]) {
+                dom_end += 1;
+            }
+            let domain = &input[i + 1..dom_end];
+            if local_start < i
+                && dom_end > i + 1
+                && domain.contains('.')
+                && !domain.starts_with('.')
+                && !domain.ends_with('.')
+            {
+                out.push_str(&input[cursor..local_start]);
+                out.push_str("<EMAIL>@");
+                out.push_str(domain);
+                cursor = dom_end;
+                i = dom_end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+pub fn redact_ea_password_fields(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        let _ = idx;
+        let lower = line.to_ascii_lowercase();
+        if let Some(pos) = lower.find("ea_password") {
+            let after_key = &line[pos + "ea_password".len()..];
+            if let Some(eq_off) = after_key.find('=') {
+                let prefix_end = pos + "ea_password".len() + eq_off + 1;
+                let suffix_nl = if line.ends_with("\r\n") {
+                    "\r\n"
+                } else if line.ends_with('\n') {
+                    "\n"
+                } else {
+                    ""
+                };
+                out.push_str(&line[..prefix_end]);
+                out.push_str("<REDACTED>");
+                out.push_str(suffix_nl);
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+pub fn redact_sensitive_text(
+    input: &str,
+    username: Option<&str>,
+    userprofile: Option<&str>,
+) -> String {
+    let mut out = redact_ea_password_fields(input);
+    out = redact_email_local_parts(&out);
+    let mut tokens: Vec<String> = Vec::new();
+
+    if let Some(up) = userprofile.map(str::trim).filter(|s| !s.is_empty()) {
+        let back = up.replace('/', "\\").trim_end_matches('\\').to_string();
+        let fwd = back.replace('\\', "/");
+        tokens.push(back.clone());
+        if fwd != back {
+            tokens.push(fwd);
+        }
+        if let Some(leaf) = Path::new(&back).file_name().and_then(|n| n.to_str()) {
+            let trimmed_leaf = leaf.trim();
+            if trimmed_leaf.len() >= 2 {
+                tokens.push(trimmed_leaf.to_string());
+            }
+        }
+    }
+
+    if let Some(user) = username.map(str::trim).filter(|s| s.len() >= 2) {
+        tokens.push(user.to_string());
+    }
+
+    // Sort longest first so full %USERPROFILE% paths are replaced cleanly before bare %USERNAME%
+    tokens.sort_by(|a, b| b.len().cmp(&a.len()));
+    tokens.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+
+    for token in tokens {
+        out = replace_case_insensitive(&out, &token, "<USER>");
+    }
+
+    out
+}
+
+pub fn redact_for_current_user(input: &str) -> String {
+    let username = std::env::var("USERNAME").ok();
+    let userprofile = std::env::var("USERPROFILE").ok();
+    redact_sensitive_text(input, username.as_deref(), userprofile.as_deref())
+}
+
+pub fn extract_diagnostic_log_excerpt(log_content: &str, tail_lines: usize) -> String {
+    let all_lines: Vec<&str> = log_content.lines().collect();
+    let key_tags = [
+        "[ERROR]",
+        "[WARN]",
+        "[FrameGenWarning]",
+        "[XrContext]",
+        "[Presenter]",
+    ];
+
+    let mut key_lines: Vec<String> = Vec::new();
+    for (idx, line) in all_lines.iter().enumerate() {
+        if key_tags.iter().any(|tag| line.contains(tag)) {
+            key_lines.push(format!("L{:05}: {}", idx + 1, line));
+        }
+    }
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Total lines: {} | Key diagnostic lines: {}\n",
+        all_lines.len(),
+        key_lines.len()
+    ));
+
+    out.push_str("\n--- Key Lines ([ERROR]/[WARN]/[FrameGenWarning]/[XrContext]/[Presenter]) ---\n");
+    if key_lines.is_empty() {
+        out.push_str("(none)\n");
+    } else if key_lines.len() <= 400 {
+        for line in &key_lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+    } else {
+        for line in &key_lines[..100] {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "... ({} middle key lines omitted) ...\n",
+            key_lines.len() - 400
+        ));
+        for line in &key_lines[key_lines.len() - 300..] {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+
+    let start_tail = all_lines.len().saturating_sub(tail_lines);
+    out.push_str(&format!("\n--- Tail (last {} lines) ---\n", all_lines.len() - start_tail));
+    for (offset, line) in all_lines[start_tail..].iter().enumerate() {
+        out.push_str(&format!("L{:05}: {}\n", start_tail + offset + 1, line));
+    }
+
+    out
+}
+
+pub fn build_environment_doctor_report() -> EnvironmentDoctorReport {
+    let game_dir_opt = resolve_effective_game_dir();
+    let vr_sandbox_opt = game_dir_opt
+        .as_deref()
+        .and_then(resolve_active_vr_sandbox_dir);
+
+    let gpu_adapters = enumerate_hardware_gpu_adapters();
+    let (gpu_name, gpu_vram_mb, gpu_vram_gb, is_dual_gpu_optimus, recommended_resolution_scale) =
+        summarize_gpu_adapters(&gpu_adapters);
+
+    let dgpu_preference_bound = vr_sandbox_opt
+        .as_deref()
+        .map(check_vr_sandbox_dgpu_preference)
+        .unwrap_or(false);
+
+    let cpu_counts = detect_host_cpu_core_counts();
+    let cpu_is_hybrid = cpu_counts.p_cores > 0 && cpu_counts.e_cores > 0;
+    let frostbite_worker_count = compute_frostbite_safe_worker_count(&cpu_counts);
+
+    let (active_openxr_runtime, _, openxr_ready) = detect_openxr_runtime_detail();
+    let ini_path = resolve_active_bf1vr_ini_path(game_dir_opt.as_deref());
+    let vr_cfg = load_vr_config_from_path(&ini_path);
+    let configured_openxr_runtime = vr_cfg.openxr_runtime;
+
+    let profsave_path = profsave_profile_path();
+    let profsave = inspect_profsave_vr_health(profsave_path.as_deref());
+
+    let running_vr_processes = find_running_unique_process_names(VR_RUNTIME_PROCESS_NAMES);
+    let running_conflict_processes =
+        find_running_unique_process_names(CONFLICT_OVERLAY_PROCESS_NAMES);
+
+    let frame_gen_warning_detected = find_latest_dxgi_proxy_log(game_dir_opt.as_deref())
+        .and_then(|p| fs::read_to_string(p).ok())
+        .map(|text| log_contains_frame_gen_warning(&text))
+        .unwrap_or(false);
+
+    let mut hints = Vec::new();
+    let mut has_warn = false;
+    let mut has_err = false;
+
+    if !openxr_ready {
+        has_err = true;
+        hints.push(DoctorHint {
+            severity: "err".to_string(),
+            title: "未检测到 OpenXR 运行时".to_string(),
+            detail: "请先安装并启用 Virtual Desktop (VDXR)、SteamVR、Meta Quest Link 或 PICO Connect。".to_string(),
+        });
+    } else {
+        hints.push(DoctorHint {
+            severity: "ok".to_string(),
+            title: format!("OpenXR 就绪（{active_openxr_runtime}）"),
+            detail: if configured_openxr_runtime == "auto" {
+                "当前为自动路由模式：原生尊重 VDXR / Meta Link / SteamVR，仅在 PICO Connect + SteamVR 并存时自动纠偏。".to_string()
+            } else {
+                format!("当前已在 bf1vr.ini 中显式指定运行时：{configured_openxr_runtime}。")
+            },
+        });
+    }
+
+    if is_dual_gpu_optimus {
+        if dgpu_preference_bound {
+            hints.push(DoctorHint {
+                severity: "ok".to_string(),
+                title: "双显卡设备已绑定高性能独显".to_string(),
+                detail: "已为 VR 沙盒写入 Windows 独显偏好（GpuPreference=2），如仍遇 LUID 不匹配请检查独显直连（MUX Switch）。".to_string(),
+            });
+        } else {
+            has_warn = true;
+            hints.push(DoctorHint {
+                severity: "warn".to_string(),
+                title: "检测到双显卡（核显 + 独显）设备".to_string(),
+                detail: "安装或启动 VR 模式时将自动向 HKCU 写入高性能独显绑定（零残留可还原），避免核显/独显 LUID 冲突。".to_string(),
+            });
+        }
+    }
+
+    if gpu_vram_mb > 0 && gpu_vram_gb <= 8.5 {
+        hints.push(DoctorHint {
+            severity: "info".to_string(),
+            title: format!("显存自适应建议（{gpu_vram_gb:.1} GB）"),
+            detail: "建议在「设置」中将 VR 渲染分辨率倍率设为 0.75x 流畅档，避免与寒霜延迟渲染叠加爆显存。".to_string(),
+        });
+    } else if gpu_vram_mb > 0 && gpu_vram_gb <= 12.5 {
+        hints.push(DoctorHint {
+            severity: "info".to_string(),
+            title: format!("显存自适应建议（{gpu_vram_gb:.1} GB）"),
+            detail: "建议在「设置」中使用 0.90x 均衡档，在清晰度与帧率间取得最佳平衡。".to_string(),
+        });
+    }
+
+    if cpu_is_hybrid {
+        hints.push(DoctorHint {
+            severity: "ok".to_string(),
+            title: format!(
+                "已识别大小核 CPU（{}P + {}E）",
+                cpu_counts.p_cores, cpu_counts.e_cores
+            ),
+            detail: format!(
+                "user.cfg 将精准分配 {frostbite_worker_count} 个寒霜工作线程在高性能 P 核运行，避免掉入 E 核导致微卡顿。"
+            ),
+        });
+    }
+
+    if profsave.exists && !profsave.vr_ready {
+        has_warn = true;
+        let mut issues = Vec::new();
+        if !profsave.dx11_ready {
+            issues.push("DX12 已开启");
+        }
+        if !profsave.windowed_ready {
+            issues.push("非标准窗口化");
+        }
+        if !profsave.vsync_off {
+            issues.push("垂直同步已开启");
+        }
+        if !profsave.hdr_off {
+            issues.push("HDR 已开启");
+        }
+        hints.push(DoctorHint {
+            severity: "warn".to_string(),
+            title: format!("游戏画质配置待规范化（{}）", issues.join(" / ")),
+            detail: "安装或启动 VR 模式时会自动备份 PROFSAVE_profile.vr_bak 并切换为 DX11 + 窗口化 + 关垂直同步/HDR；还原原版联机时 100% 无损恢复。".to_string(),
+        });
+    }
+
+    let lossless_running = running_conflict_processes
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case("losslessscaling.exe"));
+    if frame_gen_warning_detected || lossless_running {
+        has_warn = true;
+        hints.push(DoctorHint {
+            severity: "warn".to_string(),
+            title: "检测到驱动插帧或帧生成软件（Smooth Motion / AFMF / Lossless Scaling）".to_string(),
+            detail: "VR 模组已自动过滤未标记插帧保障双眼立体正常，但仍建议在显卡驱动中为 bf1.exe 关闭 Smooth Motion / AFMF，或退出 Lossless Scaling 以节省约 15%~25% 显卡开销。".to_string(),
+        });
+    } else {
+        hints.push(DoctorHint {
+            severity: "info".to_string(),
+            title: "驱动插帧与覆盖层提醒".to_string(),
+            detail: "如使用 RTX 50 系 NVIDIA Smooth Motion、AMD AFMF 或 Lossless Scaling，建议为 bf1.exe 单独关闭，避免无谓的帧生成开销。".to_string(),
+        });
+    }
+
+    let overall_status = if has_err {
+        "err".to_string()
+    } else if has_warn {
+        "warn".to_string()
+    } else {
+        "ok".to_string()
+    };
+
+    EnvironmentDoctorReport {
+        gpu_name,
+        gpu_vram_mb,
+        gpu_vram_gb,
+        gpu_adapters,
+        is_dual_gpu_optimus,
+        dgpu_preference_bound,
+        recommended_resolution_scale,
+        cpu_physical_cores: cpu_counts.physical_cores,
+        cpu_p_cores: cpu_counts.p_cores,
+        cpu_e_cores: cpu_counts.e_cores,
+        cpu_logical_threads: cpu_counts.logical_threads,
+        cpu_is_hybrid,
+        frostbite_worker_count,
+        active_openxr_runtime,
+        openxr_ready,
+        configured_openxr_runtime,
+        profsave_exists: profsave.exists,
+        profsave_dx11_ready: profsave.dx11_ready,
+        profsave_windowed_ready: profsave.windowed_ready,
+        profsave_vsync_off: profsave.vsync_off,
+        profsave_hdr_off: profsave.hdr_off,
+        profsave_vr_ready: profsave.vr_ready,
+        profsave_backup_exists: profsave.backup_exists,
+        running_vr_processes,
+        running_conflict_processes,
+        frame_gen_warning_detected,
+        overall_status,
+        hints,
+    }
+}
+
+pub fn build_redacted_diagnostic_bundle_text(
+    report: &EnvironmentDoctorReport,
+    game_dir: Option<&Path>,
+    profsave_path: Option<&Path>,
+    ini_path: &Path,
+    username: Option<&str>,
+    userprofile: Option<&str>,
+) -> String {
+    let mut raw = String::new();
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    raw.push_str("============================================================\n");
+    raw.push_str(&format!(
+        "Battlefield 1 VR Mod - Redacted Diagnostic Bundle (v{LAUNCHER_VERSION})\n"
+    ));
+    raw.push_str(&format!("Generated Unix Timestamp: {ts}\n"));
+    raw.push_str("Privacy Notice: Windows %USERNAME% and %USERPROFILE% redacted to <USER>\n");
+    raw.push_str("============================================================\n\n");
+
+    raw.push_str("[1. ENVIRONMENT DOCTOR SUMMARY]\n");
+    raw.push_str(&format!("Overall Status: {}\n", report.overall_status));
+    raw.push_str(&format!(
+        "Primary GPU: {} ({} MB / {:.1} GB)\n",
+        report.gpu_name, report.gpu_vram_mb, report.gpu_vram_gb
+    ));
+    raw.push_str(&format!(
+        "Dual-GPU Optimus: {} | Sandbox HKCU dGPU Bound: {} | Recommended Scale: {:.2}x\n",
+        report.is_dual_gpu_optimus,
+        report.dgpu_preference_bound,
+        report.recommended_resolution_scale
+    ));
+    for (idx, adapter) in report.gpu_adapters.iter().enumerate() {
+        raw.push_str(&format!(
+            "  Adapter #{idx}: {} (Vendor=0x{:04X}, VRAM={} MB, iGPU={})\n",
+            adapter.name,
+            adapter.vendor_id,
+            adapter.dedicated_vram_mb,
+            adapter.is_integrated_likely
+        ));
+    }
+    raw.push_str(&format!(
+        "CPU Topology: {}C/{}T (P-cores={}, E-cores={}, Hybrid={}) -> Frostbite Workers={}\n",
+        report.cpu_physical_cores,
+        report.cpu_logical_threads,
+        report.cpu_p_cores,
+        report.cpu_e_cores,
+        report.cpu_is_hybrid,
+        report.frostbite_worker_count
+    ));
+    let (_, active_xr_manifest, _) = detect_openxr_runtime_detail();
+    raw.push_str(&format!(
+        "OpenXR Active: {} (ready={}, configured={}, manifest={})\n",
+        report.active_openxr_runtime,
+        report.openxr_ready,
+        report.configured_openxr_runtime,
+        active_xr_manifest.as_deref().unwrap_or("<none>")
+    ));
+    raw.push_str(&format!(
+        "PROFSAVE_profile: exists={} dx11={} windowed={} vsync_off={} hdr_off={} vr_ready={} bak_exists={}\n",
+        report.profsave_exists,
+        report.profsave_dx11_ready,
+        report.profsave_windowed_ready,
+        report.profsave_vsync_off,
+        report.profsave_hdr_off,
+        report.profsave_vr_ready,
+        report.profsave_backup_exists
+    ));
+    raw.push_str(&format!(
+        "Running VR Processes: {}\n",
+        if report.running_vr_processes.is_empty() {
+            "(none)".to_string()
+        } else {
+            report.running_vr_processes.join(", ")
+        }
+    ));
+    raw.push_str(&format!(
+        "Running Overlay/Conflict Processes: {}\n",
+        if report.running_conflict_processes.is_empty() {
+            "(none)".to_string()
+        } else {
+            report.running_conflict_processes.join(", ")
+        }
+    ));
+    raw.push_str(&format!(
+        "FrameGenWarning in latest log: {}\n",
+        report.frame_gen_warning_detected
+    ));
+    if let Some(dir) = game_dir {
+        raw.push_str(&format!(
+            "Game Dir: {} (mode={}, platform={})\n",
+            dir.display(),
+            detect_install_mode(dir),
+            detect_platform(dir)
+        ));
+    }
+
+    raw.push_str("\n[2. bf1vr.ini]\n");
+    raw.push_str(&format!("Path: {}\n", ini_path.display()));
+    match fs::read_to_string(ini_path) {
+        Ok(content) => {
+            raw.push_str(&content);
+            if !content.ends_with('\n') {
+                raw.push('\n');
+            }
+        }
+        Err(_) => raw.push_str("(bf1vr.ini not found)\n"),
+    }
+
+    raw.push_str("\n[3. user.cfg]\n");
+    let user_cfg_path = game_dir
+        .and_then(resolve_active_vr_sandbox_dir)
+        .map(|d| d.join("user.cfg"))
+        .or_else(|| game_dir.map(|d| d.join("user.cfg")));
+    if let Some(cfg_p) = user_cfg_path {
+        raw.push_str(&format!("Path: {}\n", cfg_p.display()));
+        match fs::read_to_string(&cfg_p) {
+            Ok(content) => {
+                raw.push_str(&content);
+                if !content.ends_with('\n') {
+                    raw.push('\n');
+                }
+            }
+            Err(_) => raw.push_str("(user.cfg not found)\n"),
+        }
+    } else {
+        raw.push_str("(game dir unresolved)\n");
+    }
+
+    raw.push_str("\n[4. PROFSAVE_profile (GstRender.*)]\n");
+    if let Some(prof_p) = profsave_path {
+        raw.push_str(&format!("Path: {}\n", prof_p.display()));
+        match fs::read_to_string(prof_p) {
+            Ok(content) => {
+                let mut count = 0usize;
+                for line in content.lines() {
+                    if line.trim_start().starts_with("GstRender.") {
+                        raw.push_str(line.trim());
+                        raw.push('\n');
+                        count += 1;
+                    }
+                }
+                if count == 0 {
+                    raw.push_str("(no GstRender.* entries found)\n");
+                }
+            }
+            Err(_) => raw.push_str("(PROFSAVE_profile not found)\n"),
+        }
+    } else {
+        raw.push_str("(PROFSAVE_profile path unresolved)\n");
+    }
+
+    raw.push_str("\n[5. dxgi_proxy.log EXCERPT]\n");
+    if let Some(log_path) = find_latest_dxgi_proxy_log(game_dir) {
+        raw.push_str(&format!("Path: {}\n", log_path.display()));
+        match fs::read_to_string(&log_path) {
+            Ok(content) => {
+                raw.push_str(&extract_diagnostic_log_excerpt(&content, 400));
+            }
+            Err(e) => raw.push_str(&format!("(failed to read log: {e})\n")),
+        }
+    } else {
+        raw.push_str("(dxgi_proxy.log not found)\n");
+    }
+
+    raw.push_str("\n[6. OFFLINE MP SANDBOX INTEGRITY]\n");
+    let sandbox_opt = game_dir.and_then(resolve_active_vr_sandbox_dir);
+    if let Some(sandbox) = sandbox_opt.as_deref() {
+        raw.push_str(&format!("Sandbox: {}\n", sandbox.display()));
+        for fname in [
+            "BF1OFFLINE.exe",
+            "bf1bot.dll",
+            "2042LSX.dll",
+            "dbdata.dll",
+            "dinput8.dll",
+            "navigation.bf1pack",
+            "license_cache.txt",
+        ] {
+            let fp = sandbox.join(fname);
+            if fp.is_file() {
+                match compute_file_fingerprint(&fp) {
+                    Ok((len, hash)) => {
+                        let short_hash = if hash.len() > 21 {
+                            &hash[..21]
+                        } else {
+                            &hash
+                        };
+                        raw.push_str(&format!(
+                            "  [OK] {fname:<20} size={len:<12} hash={short_hash}\n"
+                        ));
+                    }
+                    Err(e) => {
+                        raw.push_str(&format!("  [ERR] {fname:<19} ({e})\n"));
+                    }
+                }
+            } else {
+                raw.push_str(&format!("  [MISSING] {fname}\n"));
+            }
+        }
+    } else {
+        raw.push_str("(active VR sandbox not yet created or resolved)\n");
+    }
+
+    raw.push_str("\n[7. offline_mp_deploy.log EXCERPT (last 300 lines)]\n");
+    let deploy_log = crate::offline_mp::offline_deploy_log_path();
+    if deploy_log.is_file() {
+        raw.push_str(&format!("Path: {}\n", deploy_log.display()));
+        match fs::read_to_string(&deploy_log) {
+            Ok(content) => {
+                let lines: Vec<&str> = content.lines().collect();
+                let start = lines.len().saturating_sub(300);
+                for (i, line) in lines[start..].iter().enumerate() {
+                    raw.push_str(&format!("L{:05}: {}\n", start + i + 1, line));
+                }
+            }
+            Err(e) => raw.push_str(&format!("(failed to read offline_mp_deploy.log: {e})\n")),
+        }
+    } else {
+        raw.push_str("(offline_mp_deploy.log not found)\n");
+    }
+
+    raw.push_str("\n[8. bf1bot_patch.log EXCERPT (last 120 lines)]\n");
+    let patch_log = sandbox_opt
+        .as_deref()
+        .map(|d| d.join("bf1bot_patch.log"))
+        .filter(|p| p.is_file())
+        .or_else(|| game_dir.map(|d| d.join("bf1bot_patch.log")).filter(|p| p.is_file()));
+    if let Some(patch_log_path) = patch_log {
+        raw.push_str(&format!("Path: {}\n", patch_log_path.display()));
+        match fs::read_to_string(&patch_log_path) {
+            Ok(content) => {
+                let lines: Vec<&str> = content.lines().collect();
+                let start = lines.len().saturating_sub(120);
+                for (i, line) in lines[start..].iter().enumerate() {
+                    raw.push_str(&format!("L{:05}: {}\n", start + i + 1, line));
+                }
+            }
+            Err(e) => raw.push_str(&format!("(failed to read bf1bot_patch.log: {e})\n")),
+        }
+    } else {
+        raw.push_str("(bf1bot_patch.log not found)\n");
+    }
+
+    redact_sensitive_text(&raw, username, userprofile)
+}
+
+pub fn export_redacted_diagnostic_bundle() -> Result<DiagnosticBundleResult, String> {
+    let report = build_environment_doctor_report();
+    let game_dir = resolve_effective_game_dir();
+    let profsave = profsave_profile_path();
+    let ini_path = resolve_active_bf1vr_ini_path(game_dir.as_deref());
+    let username = std::env::var("USERNAME").ok();
+    let userprofile = std::env::var("USERPROFILE").ok();
+
+    let bundle_text = build_redacted_diagnostic_bundle_text(
+        &report,
+        game_dir.as_deref(),
+        profsave.as_deref(),
+        &ini_path,
+        username.as_deref(),
+        userprofile.as_deref(),
+    );
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let file_name = format!("BF1VR_Diagnostic_{ts}.txt");
+
+    let target_dir = userprofile
+        .as_deref()
+        .map(|p| PathBuf::from(p).join("Desktop"))
+        .filter(|d| d.is_dir())
+        .unwrap_or_else(launcher_data_dir);
+
+    fs::create_dir_all(&target_dir)
+        .map_err(|e| format!("无法创建诊断包输出目录 {}: {e}", target_dir.display()))?;
+
+    let saved_path = target_dir.join(file_name);
+    fs::write(&saved_path, bundle_text.as_bytes())
+        .map_err(|e| format!("写入脱敏诊断包失败 {}: {e}", saved_path.display()))?;
+
+    let saved_str = saved_path.to_string_lossy().to_string();
+    let bytes = bundle_text.len() as u64;
+    Ok(DiagnosticBundleResult {
+        saved_path: saved_str.clone(),
+        file_size_bytes: bytes,
+        summary: format!("已导出脱敏诊断包至：{saved_str}（已自动隐藏 Windows 用户名与路径敏感信息）"),
+    })
 }
 
 pub fn build_launcher_state(status_message: impl Into<String>) -> LauncherState {
@@ -742,6 +1833,208 @@ mod tests {
             classify_openxr_runtime_path(r"C:\Program Files\Virtual Desktop Streamer\OpenXR\vdxr_win64.json"),
             "Virtual Desktop"
         );
+        assert_eq!(
+            classify_openxr_runtime_path(r"C:\Program Files\Oculus\Support\oculus-runtime\oculus_openxr_64.json"),
+            "Meta Quest Link"
+        );
+        assert_eq!(
+            classify_openxr_runtime_path(r"C:\WINDOWS\system32\MixedRealityRuntime.json"),
+            "Windows Mixed Reality"
+        );
+    }
+
+    #[test]
+    fn vram_resolution_scale_recommendations_and_optimus_detection() {
+        assert_eq!(recommend_resolution_scale_for_vram_mb(0), 1.00);
+        assert_eq!(recommend_resolution_scale_for_vram_mb(6144), 0.75);
+        assert_eq!(recommend_resolution_scale_for_vram_mb(8192), 0.75);
+        assert_eq!(recommend_resolution_scale_for_vram_mb(10240), 0.90);
+        assert_eq!(recommend_resolution_scale_for_vram_mb(12288), 0.90);
+        assert_eq!(recommend_resolution_scale_for_vram_mb(16384), 1.00);
+        assert_eq!(recommend_resolution_scale_for_vram_mb(24576), 1.00);
+
+        let laptop_adapters = vec![
+            GpuAdapterInfo {
+                name: "Intel(R) UHD Graphics".to_string(),
+                vendor_id: 0x8086,
+                dedicated_vram_mb: 128,
+                dedicated_vram_gb: 0.1,
+                is_integrated_likely: is_integrated_gpu_heuristic("Intel(R) UHD Graphics", 0x8086, 128),
+            },
+            GpuAdapterInfo {
+                name: "NVIDIA GeForce RTX 4060 Laptop GPU".to_string(),
+                vendor_id: 0x10DE,
+                dedicated_vram_mb: 8192,
+                dedicated_vram_gb: 8.0,
+                is_integrated_likely: is_integrated_gpu_heuristic(
+                    "NVIDIA GeForce RTX 4060 Laptop GPU",
+                    0x10DE,
+                    8192,
+                ),
+            },
+        ];
+        let (primary, vram_mb, _, is_optimus, rec) = summarize_gpu_adapters(&laptop_adapters);
+        assert_eq!(primary, "NVIDIA GeForce RTX 4060 Laptop GPU");
+        assert_eq!(vram_mb, 8192);
+        assert!(is_optimus);
+        assert_eq!(rec, 0.75);
+    }
+
+    #[test]
+    fn inspects_profsave_full_vr_health_flags() {
+        let dirty = "\
+GstRender.Dx12Enabled 1
+GstRender.FullscreenEnabled 1
+GstRender.FullscreenMode 2
+GstRender.VSyncEnabled 1
+GstRender.HighDynamicRangeMode 1
+GstRender.HdrEnable 1
+";
+        let h_dirty = inspect_profsave_vr_health_content(dirty, false);
+        assert!(!h_dirty.dx11_ready);
+        assert!(!h_dirty.windowed_ready);
+        assert!(!h_dirty.vsync_off);
+        assert!(!h_dirty.hdr_off);
+        assert!(!h_dirty.vr_ready);
+
+        let clean = "\
+GstRender.Dx12Enabled 0
+GstRender.FullscreenEnabled 0
+GstRender.FullscreenMode 1
+GstRender.VSyncEnabled 0
+GstRender.HighDynamicRangeMode 0
+GstRender.HdrEnable 0
+";
+        let h_clean = inspect_profsave_vr_health_content(clean, true);
+        assert!(h_clean.dx11_ready);
+        assert!(h_clean.windowed_ready);
+        assert!(h_clean.vsync_off);
+        assert!(h_clean.hdr_off);
+        assert!(h_clean.vr_ready);
+        assert!(h_clean.backup_exists);
+    }
+
+    #[test]
+    fn redacts_username_and_userprofile_case_insensitively_in_diagnostics() {
+        let sample = "\
+Path: C:\\Users\\AliceSmith\\Documents\\Battlefield 1\\settings\\PROFSAVE_profile
+Fwd:  c:/users/alicesmith/Desktop/BF1VR_Diagnostic.txt
+Log:  [XrContext] Loaded runtime for user ALICESMITH from C:\\Users\\AliceProfile\\AppData
+User: alicesmith logged in
+EA_email=secret.pilot42@example.com
+EA_password=TopSecretPassword99!
+";
+        let redacted = redact_sensitive_text(
+            sample,
+            Some("AliceSmith"),
+            Some(r"C:\Users\AliceProfile"),
+        );
+        let lower = redacted.to_ascii_lowercase();
+        assert!(!lower.contains("alicesmith"), "username leaked: {redacted}");
+        assert!(!lower.contains("aliceprofile"), "userprofile leaked: {redacted}");
+        assert!(!lower.contains("secret.pilot42"), "email local-part leaked: {redacted}");
+        assert!(!redacted.contains("TopSecretPassword99!"), "EA_password leaked: {redacted}");
+        assert!(redacted.contains("<EMAIL>@example.com"));
+        assert!(redacted.contains("EA_password=<REDACTED>"));
+        assert!(redacted.contains("<USER>"));
+        assert!(redacted.contains("[XrContext]"));
+    }
+
+    #[test]
+    fn resolve_active_vr_sandbox_dir_never_returns_eaac_vanilla_dir() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "bf1vr_sandbox_guard_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let vanilla = root.join("Battlefield 1");
+        fs::create_dir_all(&vanilla).unwrap();
+        fs::write(vanilla.join("bf1.exe"), b"MODERN_VANILLA_EXE").unwrap();
+        fs::write(vanilla.join("EAAntiCheat.GameServiceLauncher.exe"), b"EAAC").unwrap();
+
+        // Live EAAC Vanilla dir without Battlefield 1_VR sibling MUST return None!
+        assert!(resolve_active_vr_sandbox_dir(&vanilla).is_none());
+
+        // Even without EAAC file, a plain non-VR vanilla folder (no dxgi.dll / BF1OFFLINE.exe) MUST return None!
+        fs::remove_file(vanilla.join("EAAntiCheat.GameServiceLauncher.exe")).unwrap();
+        assert!(resolve_active_vr_sandbox_dir(&vanilla).is_none());
+
+        // Adding BF1OFFLINE.exe without EAAC makes it a valid standalone offline sandbox
+        fs::write(vanilla.join("BF1OFFLINE.exe"), b"OFFLINE").unwrap();
+        assert_eq!(resolve_active_vr_sandbox_dir(&vanilla), Some(vanilla.clone()));
+
+        // Re-adding EAAC blocks it again immediately!
+        fs::write(vanilla.join("EAAntiCheat.GameServiceLauncher.exe"), b"EAAC").unwrap();
+        assert!(resolve_active_vr_sandbox_dir(&vanilla).is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn builds_full_redacted_diagnostic_bundle_and_enumerates_dxgi_safely() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "bf1vr_diag_bundle_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let game_dir = root.join("Battlefield 1");
+        fs::create_dir_all(&game_dir).unwrap();
+        let ini_path = game_dir.join("bf1vr.ini");
+        let prof_path = root.join("PROFSAVE_profile");
+        fs::write(&ini_path, "[OpenXR]\nopenxrRuntime = vdxr\n[ComfortAndVisuals]\nresolutionScale = 0.900\n").unwrap();
+        fs::write(game_dir.join("user.cfg"), "Thread.ProcessorCount 6\n").unwrap();
+        fs::write(
+            &prof_path,
+            "GstRender.Dx12Enabled 0\nGstRender.FullscreenMode 1\nGstAudio.Volume 0.5\n",
+        )
+        .unwrap();
+        fs::write(
+            game_dir.join("dxgi_proxy.log"),
+            "[XrContext] Active runtime C:\\Users\\SecretPilot\\AppData\\vdxr.json\n\
+[FrameGenWarning] Driver-level frame interpolation detected for SECRETPILOT\n\
+[ERROR] Sample error line\n",
+        )
+        .unwrap();
+
+        // Exercise live DXGI adapter enumeration + report builder safely
+        let adapters = enumerate_hardware_gpu_adapters();
+        let _ = summarize_gpu_adapters(&adapters);
+        let report = build_environment_doctor_report();
+
+        let bundle = build_redacted_diagnostic_bundle_text(
+            &report,
+            Some(&game_dir),
+            Some(&prof_path),
+            &ini_path,
+            Some("SecretPilot"),
+            Some(r"C:\Users\SecretPilot"),
+        );
+
+        assert!(bundle.contains("[1. ENVIRONMENT DOCTOR SUMMARY]"));
+        assert!(bundle.contains("[2. bf1vr.ini]"));
+        assert!(bundle.contains("openxrRuntime = vdxr"));
+        assert!(bundle.contains("[3. user.cfg]"));
+        assert!(bundle.contains("Thread.ProcessorCount 6"));
+        assert!(bundle.contains("[4. PROFSAVE_profile (GstRender.*)]"));
+        assert!(bundle.contains("GstRender.FullscreenMode 1"));
+        assert!(!bundle.contains("GstAudio.Volume 0.5"));
+        assert!(bundle.contains("[5. dxgi_proxy.log EXCERPT]"));
+        assert!(bundle.contains("[FrameGenWarning]"));
+        assert!(bundle.contains("[6. OFFLINE MP SANDBOX INTEGRITY]"));
+        assert!(bundle.contains("[7. offline_mp_deploy.log EXCERPT (last 300 lines)]"));
+        assert!(bundle.contains("[8. bf1bot_patch.log EXCERPT (last 120 lines)]"));
+        assert!(!bundle.to_ascii_lowercase().contains("secretpilot"));
+        assert!(bundle.contains("<USER>"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

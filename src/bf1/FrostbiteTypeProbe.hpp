@@ -55,6 +55,19 @@ public:
 
     // 返回核心多核 Settings（ShaderSystemSettings / GameRenderSettings）是否已缓存且 VTable 校验有效
     static bool HasCoreMulticoreSettings();
+
+    // Branch 6 纯函数：异构大小核 (Intel 12-15代 / Core Ultra) 优先按 P 核数 clamp(pCoreCount, 4, 8) 计算寒霜工作线程上限，
+    // 防止工作线程溢入低频 E 核；同构 CPU 保持 min(physicalCores, 8) 上限（寒霜 3 内部每线程对象池硬上限 8 槽）。
+    static constexpr uint32_t ComputeRecommendedWorkerCoreCap(
+        uint32_t physicalCores,
+        uint32_t pCoreCount,
+        bool isHybrid) noexcept
+    {
+        if (isHybrid && pCoreCount > 0u) {
+            return (pCoreCount < 4u) ? 4u : ((pCoreCount > 8u) ? 8u : pCoreCount);
+        }
+        return (physicalCores > 8u) ? 8u : ((physicalCores == 0u) ? 4u : physicalCores);
+    }
 };
 
 } // namespace bf1vr::bf1

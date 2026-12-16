@@ -3,9 +3,14 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <openxr/openxr.h>
 #include <DirectXMath.h>
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 #include "FrostbiteWeaponBridge.hpp"
@@ -25,10 +30,14 @@ enum class EnginePassKind : uint8_t {
     StereoRight    = 3, // 双遍右眼
     StereoSplitSBS = 4, // 同仿真 Tick 引擎原生单遍双视图真立体 (左右分屏)
     StereoSplitTB  = 5, // 同仿真 Tick 引擎原生单遍双视图真立体 (上下分屏)
+    UntaggedSkip   = 6, // Branch 1: 驱动层插帧 (Smooth Motion / AFMF) 等未带引擎令牌的合成 Present，零状态污染跳过
 };
 
-inline constexpr float kRifleScopeEyepieceHalfAngleRad = 0.39f; // 步枪/机枪单眼管状倍镜目镜表观半角 (~22.3° 半角 = 44.7° 视场直径)
-inline constexpr float kPeriscopeEyepieceHalfAngleRad  = 0.72f; // 战壕潜望镜/望远镜双筒大视场表观半角 (~41.3° 半角 = 82.5° 视场宽度，仅画面外缘保留黑边)
+inline constexpr float kRifleScopeEyepieceHalfAngleRad   = 0.39f; // 步枪/机枪单眼管状倍镜目镜表观半角 (~22.3° 半角 = 44.7° 视场直径)
+inline constexpr float kPeriscopeEyepieceHalfAngleRad    = 0.72f; // 战壕潜望镜/望远镜双筒大视场表观半角 (~41.3° 半角 = 82.5° 视场宽度，仅画面外缘保留黑边)
+inline constexpr float kVehicleCircularScopeHalfAngleRad = 0.46f; // 载具/火炮圆形光学炮镜表观半角 (~26.4° 半角)
+inline constexpr float kVehicleVisorSlitHalfAngleRad     = 0.68f; // 坦克装甲观察缝宽水平视窗表观半角 (~39.0° 半角)
+inline constexpr float kVehicleBombSightHalfAngleRad     = 0.54f; // 齐柏林/飞艇向下投弹镜圆形视窗表观半角 (~30.9° 半角)
 
 struct StereoTickSnapshot {
     VRStereoMode activeMode = VRStereoMode::CinemaFlat;
@@ -36,6 +45,8 @@ struct StereoTickSnapshot {
     bool hasValidPoses = false;
     bool requiresComfortVignette = false;
     uint64_t pairId = 0;
+    uint64_t enginePassToken = 0; // Branch 1: 单调递增寒霜真实渲染批次硬签名令牌（0 = 未签名）
+    float xrDisplayPeriodSeconds = 1.0f / 90.0f; // Branch 5: OpenXR 预测显示周期（秒），供首帧/跳变帧 dt 回退
     XrView views[2]{ { XR_TYPE_VIEW }, { XR_TYPE_VIEW } }; // [0] = Left Eye, [1] = Right Eye
     XrView monoCenterView{ XR_TYPE_VIEW };
     XrVector3f recenterStagePos{ 0.0f, 0.0f, 0.0f };
@@ -98,6 +109,246 @@ struct StereoTickSnapshot {
     float elevatedPeriscopeLiftMeters = 0.38f;
     bool hasOpticalCameraMatrices = false;
     DirectX::XMFLOAT4X4 opticalCameraWorldMat[2]{ MakeIdentityFloat4x4(), MakeIdentityFloat4x4() };
+
+    // Wave 12: Phase 1 载具自修、飞艇升降与向下投弹镜、1..4 直接切槽、原版匹配光学瞄具形态与侧倾防晕暗角强度
+    bool vehicleSelfRepairHeld = false;
+    float airshipAltitudeAxis = 0.0f;
+    bool airshipDownwardBombSightActive = false;
+    int8_t requestedVehicleSlot = -1;
+    VehicleOpticalSightShape opticalSightShape = VehicleOpticalSightShape::None;
+    float vehicleDynamicRollVignetteStrength = 0.0f;
+};
+
+/**
+ * Wave 12 纯数学函数：载具大幅侧倾 / 侧倾冲击动态防晕暗角强度计算 [0.0f .. 1.0f]
+ *   - 侧倾角 <= 9° 且侧倾角速度较低 (<= 0.28 rad/s) 时返回 0.0f（平坦道路/轻微颠簸零干扰）；
+ *   - 侧倾角平滑增至 23° (22°–25° 区间) 或遭遇 > 0.75 rad/s 剧烈侧倾冲击时平滑拉满至 1.0f 大范围防晕黑边。
+ */
+inline float ComputeVehicleRollComfortVignette(
+    float absRollRad,
+    float absRollRateRadPerSec) noexcept
+{
+    const float roll = (std::isfinite(absRollRad)) ? std::fabs(absRollRad) : 0.0f;
+    const float rate = (std::isfinite(absRollRateRadPerSec)) ? std::fabs(absRollRateRadPerSec) : 0.0f;
+
+    constexpr float kDegToRad       = DirectX::XM_PI / 180.0f;
+    constexpr float kRollStartRad   = 9.0f  * kDegToRad;
+    constexpr float kRollFullRad    = 23.0f * kDegToRad;
+    constexpr float kRateStartRadPs = 0.28f;
+    constexpr float kRateFullRadPs  = 0.75f;
+
+    auto smoothStep01 = [](float edge0, float edge1, float x) noexcept -> float {
+        if (x <= edge0) return 0.0f;
+        if (x >= edge1) return 1.0f;
+        const float t = (x - edge0) / (edge1 - edge0);
+        return t * t * (3.0f - 2.0f * t);
+    };
+
+    const float angleStrength = smoothStep01(kRollStartRad, kRollFullRad, roll);
+    const float rateStrength  = smoothStep01(kRateStartRadPs, kRateFullRadPs, rate);
+    return std::clamp((std::max)(angleStrength, rateStrength), 0.0f, 1.0f);
+}
+
+/**
+ * Wave 12 纯数学辅助：构造飞艇向下投弹镜世界空间相机矩阵（右手系 row0=Right, row1=Up=飞艇水平前向, row2=Back=(0,+1,0)=-Forward）
+ */
+inline DirectX::XMFLOAT4X4 BuildDownwardBombSightCameraMatrix(
+    const DirectX::XMFLOAT3& eyeWorldPos,
+    const DirectX::XMFLOAT3& airshipForwardWorld,
+    float stereoIpdOffsetMeters = 0.0f) noexcept
+{
+    using namespace DirectX;
+    float fx = std::isfinite(airshipForwardWorld.x) ? airshipForwardWorld.x : 0.0f;
+    float fz = std::isfinite(airshipForwardWorld.z) ? airshipForwardWorld.z : -1.0f;
+    const float horizLen = std::sqrt(fx * fx + fz * fz);
+    if (horizLen > 1e-4f) {
+        fx /= horizLen;
+        fz /= horizLen;
+    } else {
+        fx = 0.0f;
+        fz = -1.0f;
+    }
+
+    // Forward = (0, -1, 0) -> Back = (0, +1, 0); Up = horizontal nose direction of the airship
+    // Right-handed basis: Right = cross(Up, Back) = (-fz, 0, fx), det([Right; Up; Back]) = +1
+    const XMVECTOR up    = XMVectorSet(fx, 0.0f, fz, 0.0f);
+    const XMVECTOR back  = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+    const XMVECTOR right = XMVector3Normalize(XMVector3Cross(up, back));
+    const XMVECTOR pos   = XMVectorAdd(
+        XMVectorSet(eyeWorldPos.x, eyeWorldPos.y, eyeWorldPos.z, 1.0f),
+        XMVectorScale(right, stereoIpdOffsetMeters));
+
+    XMFLOAT4X4 out{};
+    XMStoreFloat4x4(&out, XMMATRIX(
+        XMVectorSetW(right, 0.0f),
+        XMVectorSetW(up,    0.0f),
+        XMVectorSetW(back,  0.0f),
+        XMVectorSetW(pos,   1.0f)));
+    return out;
+}
+
+/**
+ * Wave 12 纯数学状态机：载具全三维姿态四元数球面平滑器（SmoothedVehicleAttitudeState）
+ *   - 针对移动载具（坦克/汽车/舰船/列车/飞艇等 `isStationaryMount == false`）的 `mountBaseWorldMatrix` 3x3 旋转基底，
+ *     以 ~11.0 Hz 指数系数执行最短弧四元数 SLERP，彻底避免 ±90° 俯仰万向节死锁并滤除履带/悬架微抖；
+ *   - 切换席位/载具（entryPtr 变化）或 HMD 重定位（recenterEpoch 变化）时零延迟瞬时对齐；
+ *   - 固定阵地武器（`isStationaryMount == true`）强制保持严格水平地平线（零俯仰、零横滚）。
+ */
+struct SmoothedVehicleAttitudeState {
+    static constexpr float kDefaultSmoothHz = 11.0f;
+
+    bool initialized = false;
+    DirectX::XMFLOAT4 smoothedQuat{ 0.0f, 0.0f, 0.0f, 1.0f };
+    uintptr_t lastEntryPtr = 0;
+    uint64_t lastRecenterEpoch = 0;
+    bool lastWasStationary = false;
+    float lastRawRollRad = 0.0f;
+    float lastRollRateRadPerSec = 0.0f;
+
+    void Reset() noexcept {
+        initialized = false;
+        smoothedQuat = DirectX::XMFLOAT4(0.0f, 0.0f, 0.0f, 1.0f);
+        lastEntryPtr = 0;
+        lastRecenterEpoch = 0;
+        lastWasStationary = false;
+        lastRawRollRad = 0.0f;
+        lastRollRateRadPerSec = 0.0f;
+    }
+
+    static inline DirectX::XMMATRIX OrthonormalizeRotation3x3(const DirectX::XMFLOAT4X4& mat) noexcept {
+        using namespace DirectX;
+        XMVECTOR right = XMVectorSet(mat._11, mat._12, mat._13, 0.0f);
+        XMVECTOR up    = XMVectorSet(mat._21, mat._22, mat._23, 0.0f);
+        if (!std::isfinite(mat._11) || !std::isfinite(mat._12) || !std::isfinite(mat._13) ||
+            XMVectorGetX(XMVector3LengthSq(right)) < 1e-6f)
+        {
+            right = XMVectorSet(1.0f, 0.0f, 0.0f, 0.0f);
+        } else {
+            right = XMVector3Normalize(right);
+        }
+
+        if (!std::isfinite(mat._21) || !std::isfinite(mat._22) || !std::isfinite(mat._23) ||
+            XMVectorGetX(XMVector3LengthSq(up)) < 1e-6f)
+        {
+            up = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+        } else {
+            up = XMVector3Normalize(up);
+        }
+
+        XMVECTOR back = XMVector3Cross(right, up);
+        if (XMVectorGetX(XMVector3LengthSq(back)) < 1e-5f) {
+            XMVECTOR fallbackUp = (std::fabs(XMVectorGetY(right)) < 0.9f)
+                ? XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f)
+                : XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f);
+            back = XMVector3Normalize(XMVector3Cross(right, fallbackUp));
+        } else {
+            back = XMVector3Normalize(back);
+        }
+        up = XMVector3Normalize(XMVector3Cross(back, right));
+
+        return XMMATRIX(
+            XMVectorSetW(right, 0.0f),
+            XMVectorSetW(up,    0.0f),
+            XMVectorSetW(back,  0.0f),
+            XMVectorSet(0.0f, 0.0f, 0.0f, 1.0f));
+    }
+
+    static inline float ExtractHorizontalYawFromRotation(const DirectX::XMMATRIX& rotMat) noexcept {
+        DirectX::XMFLOAT4X4 f{};
+        DirectX::XMStoreFloat4x4(&f, rotMat);
+        const float horizLenSq = f._31 * f._31 + f._33 * f._33;
+        if (horizLenSq > 1e-4f) {
+            return std::atan2(f._31, f._33);
+        }
+        return std::atan2(-f._13, f._11);
+    }
+
+    // 独立于车体纵坡俯仰角，精确提取车体绕纵轴的侧倾角（弧度）
+    static inline float ExtractRollRadians(const DirectX::XMFLOAT4X4& mat) noexcept {
+        const DirectX::XMMATRIX ortho = OrthonormalizeRotation3x3(mat);
+        DirectX::XMFLOAT4X4 f{};
+        DirectX::XMStoreFloat4x4(&f, ortho);
+        // row0 = Right, row1 = Up: for R = Rz(roll) * Rx(pitch) * Ry(yaw),
+        // right.y = sin(roll)*cos(pitch), up.y = cos(roll)*cos(pitch) => atan2(right.y, up.y) == roll
+        if (std::fabs(f._12) < 1e-5f && std::fabs(f._22) < 1e-5f) {
+            return 0.0f;
+        }
+        return std::atan2(f._12, f._22);
+    }
+
+    DirectX::XMFLOAT4X4 Update(
+        const DirectX::XMFLOAT4X4& mountBaseWorldMatrix,
+        bool isStationaryMount,
+        uintptr_t entryPtr,
+        uint64_t recenterEpoch,
+        float dtSeconds,
+        float smoothHz = kDefaultSmoothHz) noexcept
+    {
+        using namespace DirectX;
+        const XMMATRIX orthoRot = OrthonormalizeRotation3x3(mountBaseWorldMatrix);
+        XMMATRIX targetRot = orthoRot;
+        float rawRollRad = 0.0f;
+        if (isStationaryMount) {
+            const float flatYaw = ExtractHorizontalYawFromRotation(orthoRot);
+            targetRot = XMMatrixRotationY(flatYaw);
+            rawRollRad = 0.0f;
+        } else {
+            XMFLOAT4X4 orthoF{};
+            XMStoreFloat4x4(&orthoF, orthoRot);
+            rawRollRad = (std::fabs(orthoF._12) < 1e-5f && std::fabs(orthoF._22) < 1e-5f)
+                ? 0.0f
+                : std::atan2(orthoF._12, orthoF._22);
+        }
+
+        XMVECTOR targetQ = XMQuaternionNormalize(XMQuaternionRotationMatrix(targetRot));
+        const bool entryChanged = (entryPtr != 0 && lastEntryPtr != 0 && entryPtr != lastEntryPtr);
+        const bool recentered = (recenterEpoch != lastRecenterEpoch);
+        const bool stationaryChanged = (initialized && (isStationaryMount != lastWasStationary));
+        const float safeDt = (std::isfinite(dtSeconds)) ? std::clamp(dtSeconds, 0.0005f, 0.10f) : (1.0f / 90.0f);
+
+        XMVECTOR outQ = targetQ;
+        if (!initialized || entryChanged || recentered || stationaryChanged || isStationaryMount) {
+            outQ = targetQ;
+            lastRawRollRad = rawRollRad;
+            lastRollRateRadPerSec = 0.0f;
+        } else {
+            XMVECTOR curQ = XMQuaternionNormalize(XMLoadFloat4(&smoothedQuat));
+            if (XMVectorGetX(XMVector4Dot(curQ, targetQ)) < 0.0f) {
+                targetQ = XMVectorNegate(targetQ);
+            }
+            const float clampedHz = std::isfinite(smoothHz) ? std::clamp(smoothHz, 0.5f, 120.0f) : kDefaultSmoothHz;
+            const float alpha = 1.0f - std::exp(-clampedHz * safeDt);
+            outQ = XMQuaternionNormalize(XMQuaternionSlerp(curQ, targetQ, alpha));
+
+            float deltaRoll = rawRollRad - lastRawRollRad;
+            while (deltaRoll > XM_PI)  deltaRoll -= XM_2PI;
+            while (deltaRoll < -XM_PI) deltaRoll += XM_2PI;
+            lastRollRateRadPerSec = std::clamp(std::fabs(deltaRoll) / safeDt, 0.0f, 20.0f);
+            lastRawRollRad = rawRollRad;
+        }
+
+        XMStoreFloat4(&smoothedQuat, outQ);
+        if (entryPtr != 0) {
+            lastEntryPtr = entryPtr;
+        }
+        lastRecenterEpoch = recenterEpoch;
+        lastWasStationary = isStationaryMount;
+        initialized = true;
+
+        XMFLOAT4X4 outMat{};
+        XMStoreFloat4x4(&outMat, XMMatrixRotationQuaternion(outQ));
+        return outMat;
+    }
+
+    DirectX::XMFLOAT4X4 CurrentRotationMatrix() const noexcept {
+        DirectX::XMFLOAT4X4 outMat{};
+        if (!initialized) {
+            return MakeIdentityFloat4x4();
+        }
+        const DirectX::XMVECTOR q = DirectX::XMQuaternionNormalize(DirectX::XMLoadFloat4(&smoothedQuat));
+        DirectX::XMStoreFloat4x4(&outMat, DirectX::XMMatrixRotationQuaternion(q));
+        return outMat;
+    }
 };
 
 /**
@@ -221,6 +472,28 @@ public:
     static ActiveCameraKind GetActiveCameraKind();
     static bool IsInstalled();
     static bool ConsumePerfSubStageStats(StereoPerfSubStageStats& out);
+
+    // Branch 5 纯函数：72/80/90/120/144Hz 动态帧间隔 dt 钳制 [1/240s .. 1/20s]，首帧或长卡顿跳变回退 OpenXR 显示周期或 1/90s
+    static constexpr float kMinFrameDtSeconds     = 1.0f / 240.0f;
+    static constexpr float kMaxFrameDtSeconds     = 1.0f / 20.0f;
+    static constexpr float kDefaultFrameDtSeconds = 1.0f / 90.0f;
+
+    static inline float ComputeClampedFrameDtSeconds(
+        double measuredSeconds,
+        bool hasPreviousTick,
+        float xrDisplayPeriodSeconds = kDefaultFrameDtSeconds) noexcept
+    {
+        const float fallbackDt =
+            (std::isfinite(xrDisplayPeriodSeconds) &&
+             xrDisplayPeriodSeconds >= kMinFrameDtSeconds &&
+             xrDisplayPeriodSeconds <= kMaxFrameDtSeconds)
+                ? xrDisplayPeriodSeconds
+                : kDefaultFrameDtSeconds;
+        if (!hasPreviousTick || !std::isfinite(measuredSeconds) || measuredSeconds <= 0.0 || measuredSeconds > 0.25) {
+            return fallbackDt;
+        }
+        return std::clamp(static_cast<float>(measuredSeconds), kMinFrameDtSeconds, kMaxFrameDtSeconds);
+    }
 
     // Wave 5.2 纯函数：判定活跃 3D 战斗期间是否应抑制 HUD 嵌入式小视频（如拾取新武器弹窗 Bink）导致的 CinemaFlat 误切
     static constexpr bool ShouldSuppressEmbeddedHudBink(

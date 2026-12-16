@@ -148,24 +148,40 @@ bool FastSafeHeapWrite(uintptr_t addr, const void* inBuf, size_t len, uintptr_t 
     }
 }
 
+struct HostCpuTopologyInfo {
+    uint32_t physicalCores = 0;
+    uint32_t logicalThreads = 0;
+    uint32_t pCoreCount = 0;
+    uint32_t eCoreCount = 0;
+    uint32_t pCoreLogicalThreads = 0;
+    uint8_t  minEfficiencyClass = 0;
+    uint8_t  maxEfficiencyClass = 0;
+    bool     isHybrid = false;
+};
+
 void ParseProcessorCoreTopologyBuffer(
     const uint8_t* buf,
     size_t totalBytes,
-    uint32_t& outPhysicalCores,
-    uint32_t& outLogicalThreads) noexcept
+    HostCpuTopologyInfo& outTopo) noexcept
 {
-    outPhysicalCores = 0;
-    outLogicalThreads = 0;
+    outTopo = HostCpuTopologyInfo{};
     if (!buf) {
         return;
     }
 
     constexpr size_t kHeaderSize = offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Processor);
+    constexpr size_t kEfficiencyClassOffset =
+        kHeaderSize + offsetof(PROCESSOR_RELATIONSHIP, EfficiencyClass);
     constexpr size_t kGroupCountOffset =
         kHeaderSize + offsetof(PROCESSOR_RELATIONSHIP, GroupCount);
     constexpr size_t kGroupMaskOffset =
         kHeaderSize + offsetof(PROCESSOR_RELATIONSHIP, GroupMask);
 
+    bool seenCore = false;
+    uint8_t minEff = 255;
+    uint8_t maxEff = 0;
+
+    // Pass 1: enumerate all physical cores, logical threads, and EfficiencyClass range
     size_t off = 0;
     while (off + kHeaderSize <= totalBytes) {
         LOGICAL_PROCESSOR_RELATIONSHIP rel{};
@@ -181,7 +197,17 @@ void ParseProcessorCoreTopologyBuffer(
             const size_t neededSize =
                 kGroupMaskOffset + static_cast<size_t>(groupCount) * sizeof(GROUP_AFFINITY);
             if (static_cast<size_t>(recSize) >= neededSize) {
-                ++outPhysicalCores;
+                ++outTopo.physicalCores;
+                BYTE effClass = 0;
+                std::memcpy(&effClass, buf + off + kEfficiencyClassOffset, sizeof(effClass));
+                if (!seenCore) {
+                    minEff = effClass;
+                    maxEff = effClass;
+                    seenCore = true;
+                } else {
+                    if (effClass < minEff) minEff = effClass;
+                    if (effClass > maxEff) maxEff = effClass;
+                }
                 for (WORD g = 0; g < groupCount; ++g) {
                     GROUP_AFFINITY ga{};
                     std::memcpy(
@@ -190,7 +216,7 @@ void ParseProcessorCoreTopologyBuffer(
                         sizeof(ga));
                     KAFFINITY mask = ga.Mask;
                     while (mask != 0) {
-                        outLogicalThreads += static_cast<uint32_t>(mask & 1);
+                        outTopo.logicalThreads += static_cast<uint32_t>(mask & 1);
                         mask >>= 1;
                     }
                 }
@@ -198,11 +224,65 @@ void ParseProcessorCoreTopologyBuffer(
         }
         off += static_cast<size_t>(recSize);
     }
+
+    if (!seenCore) {
+        return;
+    }
+
+    outTopo.minEfficiencyClass = minEff;
+    outTopo.maxEfficiencyClass = maxEff;
+    outTopo.isHybrid = (maxEff > minEff);
+
+    if (!outTopo.isHybrid) {
+        outTopo.pCoreCount = outTopo.physicalCores;
+        outTopo.eCoreCount = 0;
+        outTopo.pCoreLogicalThreads = outTopo.logicalThreads;
+        return;
+    }
+
+    // Pass 2: count high-performance P-cores (EfficiencyClass == maxEff) vs E-cores
+    off = 0;
+    while (off + kHeaderSize <= totalBytes) {
+        LOGICAL_PROCESSOR_RELATIONSHIP rel{};
+        DWORD recSize = 0;
+        std::memcpy(&rel, buf + off, sizeof(rel));
+        std::memcpy(&recSize, buf + off + sizeof(rel), sizeof(recSize));
+        if (recSize < kHeaderSize || static_cast<size_t>(recSize) > totalBytes - off) {
+            break;
+        }
+        if (rel == RelationProcessorCore && static_cast<size_t>(recSize) >= kGroupMaskOffset) {
+            WORD groupCount = 0;
+            std::memcpy(&groupCount, buf + off + kGroupCountOffset, sizeof(groupCount));
+            const size_t neededSize =
+                kGroupMaskOffset + static_cast<size_t>(groupCount) * sizeof(GROUP_AFFINITY);
+            if (static_cast<size_t>(recSize) >= neededSize) {
+                BYTE effClass = 0;
+                std::memcpy(&effClass, buf + off + kEfficiencyClassOffset, sizeof(effClass));
+                if (effClass == maxEff) {
+                    ++outTopo.pCoreCount;
+                    for (WORD g = 0; g < groupCount; ++g) {
+                        GROUP_AFFINITY ga{};
+                        std::memcpy(
+                            &ga,
+                            buf + off + kGroupMaskOffset + static_cast<size_t>(g) * sizeof(GROUP_AFFINITY),
+                            sizeof(ga));
+                        KAFFINITY mask = ga.Mask;
+                        while (mask != 0) {
+                            outTopo.pCoreLogicalThreads += static_cast<uint32_t>(mask & 1);
+                            mask >>= 1;
+                        }
+                    }
+                } else {
+                    ++outTopo.eCoreCount;
+                }
+            }
+        }
+        off += static_cast<size_t>(recSize);
+    }
 }
 
-void DetectHostCpuTopology(uint32_t& outPhysicalCores, uint32_t& outLogicalThreads) noexcept {
-    outPhysicalCores = 0;
-    outLogicalThreads = 0;
+void DetectHostCpuTopology(HostCpuTopologyInfo& outTopo) noexcept {
+    outTopo = HostCpuTopologyInfo{};
 
     DWORD reqLen = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &reqLen);
@@ -216,17 +296,18 @@ void DetectHostCpuTopology(uint32_t& outPhysicalCores, uint32_t& outLogicalThrea
             ParseProcessorCoreTopologyBuffer(
                 buf.data(),
                 static_cast<size_t>(reqLen),
-                outPhysicalCores,
-                outLogicalThreads);
+                outTopo);
         }
     }
 
-    if (outLogicalThreads == 0) {
+    if (outTopo.logicalThreads == 0) {
         DWORD active = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-        outLogicalThreads = (active > 0) ? static_cast<uint32_t>(active) : 8u;
+        outTopo.logicalThreads = (active > 0) ? static_cast<uint32_t>(active) : 8u;
     }
-    if (outPhysicalCores == 0) {
-        outPhysicalCores = (std::max)(1u, outLogicalThreads / 2u);
+    if (outTopo.physicalCores == 0) {
+        outTopo.physicalCores = (std::max)(1u, outTopo.logicalThreads / 2u);
+        outTopo.pCoreCount = outTopo.physicalCores;
+        outTopo.pCoreLogicalThreads = outTopo.logicalThreads;
     }
 }
 
@@ -1569,21 +1650,32 @@ void FrostbiteTypeProbe::ApplyLosslessMulticoreOverrides(bool enable) {
         return;
     }
 
-    uint32_t physicalCores = 0, logicalThreads = 0;
-    DetectHostCpuTopology(physicalCores, logicalThreads);
-    const bf1vr::FrostbiteThreadBudget budget = bf1vr::ComputeFrostbiteThreadBudget(logicalThreads, physicalCores);
+    HostCpuTopologyInfo cpuTopo{};
+    DetectHostCpuTopology(cpuTopo);
+    const bf1vr::FrostbiteThreadBudget budget =
+        bf1vr::ComputeFrostbiteThreadBudget(cpuTopo.logicalThreads, cpuTopo.physicalCores);
     // 实机崩溃转储实锤 (BF1OFFLINE.exe+0x8CE47E6): 寒霜 3 BF1 内部每工作线程对象池固定上限 8 槽，
-    // 超过 8 的 worker/dispatcher 索引会越界访问导致 0xC0000005！严格钳位至 min(physicalCores, 8)！
-    const uint32_t safePoolJobs = (std::min)((std::min)(budget.cullJobCount, physicalCores), 8u);
-    const uint32_t safeDispatchJobs = (std::min)((std::min)(budget.parallelDispatchers, physicalCores), 8u);
+    // 超过 8 的 worker/dispatcher 索引会越界访问导致 0xC0000005！
+    // 异构大小核 CPU (Intel 12-15代 / Core Ultra) 优先按高能 P 核数 std::clamp(pCoreCount, 4u, 8u) 封顶，
+    // 杜绝工作线程溢入低频 E 核导致帧同步微卡顿。
+    const uint32_t workerCoreCap =
+        ComputeRecommendedWorkerCoreCap(cpuTopo.physicalCores, cpuTopo.pCoreCount, cpuTopo.isHybrid);
+    const uint32_t safePoolJobs = (std::min)(budget.cullJobCount, workerCoreCap);
+    const uint32_t safeDispatchJobs = (std::min)(budget.parallelDispatchers, workerCoreCap);
 
     g_savedMulticoreU32.clear();
     g_savedMulticoreI32.clear();
     g_savedMulticoreBool.clear();
 
     std::ostringstream diag;
-    diag << "[MulticoreProbe] HostCPU=" << physicalCores << "C/" << logicalThreads << "T"
-         << " safeCap(dispatch=" << safeDispatchJobs << ",cull=" << safePoolJobs << ")";
+    diag << "[MulticoreProbe] HostCPU=" << cpuTopo.physicalCores << "C/" << cpuTopo.logicalThreads << "T";
+    if (cpuTopo.isHybrid) {
+        diag << " (Hybrid " << cpuTopo.pCoreCount << "P+" << cpuTopo.eCoreCount << "E"
+             << ", effClass=" << static_cast<uint32_t>(cpuTopo.minEfficiencyClass)
+             << ".." << static_cast<uint32_t>(cpuTopo.maxEfficiencyClass)
+             << ", pCoreCap=" << workerCoreCap << ")";
+    }
+    diag << " safeCap(dispatch=" << safeDispatchJobs << ",cull=" << safePoolJobs << ")";
 
     auto boostU32 = [&](uintptr_t obj, uintptr_t vtRva, size_t off, uint32_t target, const char* label) {
         uint32_t orig = 0;

@@ -22,6 +22,41 @@ namespace bf1vr::xr {
 
 using Microsoft::WRL::ComPtr;
 
+enum class OpenXrRuntimeKind {
+    Unknown = 0,
+    VDXR,
+    SteamVR,
+    Oculus,
+    Pico,
+    WMR
+};
+
+struct ActiveCompositorSnapshot {
+    bool virtualDesktopRunning = false; // VirtualDesktop.Streamer.exe
+    bool steamVrRunning = false;        // vrserver.exe / vrcompositor.exe
+    bool oculusRunning = false;         // OculusDash.exe / OVRServer_x64.exe
+    bool picoConnectRunning = false;    // PICO Connect / Streaming Assistant
+};
+
+struct RuntimeRoutingDecision {
+    bool shouldSetEnv = false;          // true => set process XR_RUNTIME_JSON to targetRuntime's manifest
+    OpenXrRuntimeKind targetRuntime = OpenXrRuntimeKind::Unknown;
+    std::string reason;
+};
+
+const char* OpenXrRuntimeKindToString(OpenXrRuntimeKind kind) noexcept;
+OpenXrRuntimeKind ClassifyOpenXrRuntimePath(const std::string& runtimePathUtf8);
+OpenXrRuntimeKind ParseOpenXrRuntimeConfig(const std::string& configValue);
+RuntimeRoutingDecision DecideInitialRuntimeRouting(
+    const std::string& configOpenXrRuntime,
+    const std::string& registryActiveRuntimePath,
+    const ActiveCompositorSnapshot& compositors,
+    bool hasUserEnvOverride);
+std::vector<OpenXrRuntimeKind> BuildFallbackRuntimeCandidates(
+    OpenXrRuntimeKind failedRuntime,
+    const ActiveCompositorSnapshot& compositors);
+bool ShouldRetryWithFallbackRuntime(XrResult failureResult) noexcept;
+
 struct SwapchainEyeResources {
     XrSwapchain swapchain = XR_NULL_HANDLE;
     uint32_t width = 0;
@@ -78,6 +113,7 @@ public:
     XrSessionState GetSessionState() const { return m_sessionState; }
     bool IsSessionRunning() const { return m_isSessionRunning; }
     bool IsSessionFocused() const { return m_sessionState == XR_SESSION_STATE_FOCUSED; }
+    const std::string& GetRuntimeName() const { return m_runtimeName; }
 
     // 扩展与交互配置变更查询
     bool IsExtensionEnabled(const char* extensionName) const;
@@ -87,7 +123,8 @@ public:
     void Shutdown();
 
 private:
-    bool CheckExtensionSupported(const char* extensionName);
+    bool CheckExtensionSupported(const char* extensionName, XrResult* outLastError = nullptr);
+    bool TryInitializeInstanceAndSystemOnce(XrResult& outFailureResult);
 
     XrInstance m_instance = XR_NULL_HANDLE;
     XrSystemId m_systemId = XR_NULL_SYSTEM_ID;
@@ -99,6 +136,7 @@ private:
     bool m_isSessionRunning = false;
     bool m_interactionProfileChanged = false;
     DXGI_FORMAT m_swapchainFormat = DXGI_FORMAT_UNKNOWN;
+    std::string m_runtimeName;
     std::vector<std::string> m_enabledExtensions;
 
     XrGraphicsRequirementsD3D11KHR m_graphicsRequirements{ XR_TYPE_GRAPHICS_REQUIREMENTS_D3D11_KHR };

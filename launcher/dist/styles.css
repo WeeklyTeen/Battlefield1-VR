@@ -887,3 +887,116 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* Environment Doctor card & cross-hardware settings */
+.card-doctor {
+  padding-bottom: 14px;
+}
+
+.doctor-summary {
+  margin-top: 10px;
+}
+
+.doctor-value-wrap {
+  flex-wrap: wrap;
+}
+
+.doctor-hints {
+  list-style: none;
+  margin: 12px 0 0;
+  padding: 10px 0 0;
+  border-top: 1px solid var(--border-row);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.doctor-hint-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-btn);
+  background-color: var(--bg-field);
+  border: 1px solid var(--border-subtle);
+}
+
+.doctor-hint-item.is-warn {
+  background-color: var(--tag-warn-bg);
+  border-color: #EFE0B6;
+}
+
+.doctor-hint-item.is-err {
+  background-color: var(--tag-err-bg);
+  border-color: #F3D1D3;
+}
+
+.doctor-hint-item.is-ok {
+  background-color: var(--tag-ok-bg);
+  border-color: #D2E3CF;
+}
+
+.doctor-hint-badge {
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.doctor-hint-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.doctor-hint-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.doctor-hint-detail {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.settings-hardware-block {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.field-label-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.segmented-res .seg-btn {
+  position: relative;
+  font-family: var(--font-sans);
+  font-size: 12px;
+}
+
+.segmented-res .seg-btn.is-recommended:not(.is-selected) {
+  border-color: #2D6235;
+  background-color: var(--tag-ok-bg);
+  color: var(--tag-ok-fg);
+  font-weight: 600;
+}
+
+.segmented-res .seg-btn.is-recommended::after {
+  content: '推';
+  position: absolute;
+  top: -7px;
+  right: 4px;
+  padding: 0 4px;
+  height: 14px;
+  line-height: 14px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 600;
+  background-color: #2D6235;
+  color: #FFFFFF;
+}

@@ -4,24 +4,27 @@ pub mod installer;
 pub mod offline_mp;
 
 use crate::config::{
-    launcher_data_dir, load_launcher_settings, load_vr_config_from_path, save_launcher_settings,
+    load_launcher_settings, load_vr_config_from_path, save_launcher_settings,
     save_vr_config_to_path, LauncherSettings, VrUserConfig,
 };
 use crate::detector::{
-    build_launcher_state, detect_install_mode, discover_payload_paths, is_valid_bf1_dir_or_sandbox,
+    build_environment_doctor_report, build_launcher_state, detect_install_mode,
+    discover_payload_paths, export_redacted_diagnostic_bundle, is_valid_bf1_dir_or_sandbox,
     normalize_game_dir, profsave_profile_path, resolve_active_bf1vr_ini_path,
-    resolve_active_vr_sandbox_dir, resolve_effective_game_dir, LauncherState,
+    resolve_active_vr_sandbox_dir, resolve_effective_game_dir, DiagnosticBundleResult,
+    EnvironmentDoctorReport, LauncherState,
 };
 use crate::installer::{
     install_vr_mode_for_dir, launch_vr_game_for_dir, remount_existing_vr_sandbox,
     restore_vanilla_mode_for_dir,
 };
 use crate::offline_mp::{
-    diagnose_409_in_dir, fix_409_in_dir, get_offline_mp_status_now, launch_offline_mp_vr_now,
-    load_persisted_offline_settings, read_offline_account_in_dir, save_offline_account_in_dir,
-    save_offline_mp_settings_now, set_offline_mp_ai_mode_now, start_download_offline_mp_extension,
-    start_import_offline_mp_zip, OfflineMp409Report, OfflineMpAccount, OfflineMpAccountInput,
-    OfflineMpSaveResult, OfflineMpSettings, OfflineMpStatus,
+    deploy_cached_offline_mp_now, diagnose_409_in_dir, fix_409_in_dir, get_offline_mp_status_now,
+    launch_offline_mp_vr_now, load_persisted_offline_settings, read_effective_offline_account,
+    save_effective_offline_account, save_offline_mp_settings_now, set_offline_mp_ai_mode_now,
+    start_download_offline_mp_extension, start_import_offline_mp_zip, OfflineMp409Report,
+    OfflineMpAccount, OfflineMpAccountInput, OfflineMpSaveResult, OfflineMpSettings,
+    OfflineMpStatus,
 };
 use std::path::{Path, PathBuf};
 use windows::core::{HRESULT, PCWSTR};
@@ -143,15 +146,6 @@ fn apply_selected_game_folder(raw_path: &str) -> Result<LauncherState, String> {
     Ok(build_launcher_state("已更新游戏目录。"))
 }
 
-fn resolve_account_target_dir() -> PathBuf {
-    if let Some(gdir) = resolve_effective_game_dir() {
-        if let Some(sandbox) = resolve_active_vr_sandbox_dir(&gdir) {
-            return sandbox;
-        }
-    }
-    launcher_data_dir()
-}
-
 // =========================================================================
 // Wave 7 Core Launcher Commands (9)
 // =========================================================================
@@ -250,6 +244,20 @@ fn reset_vr_config() -> Result<VrUserConfig, String> {
     save_vr_config_to_path(&ini_path, &VrUserConfig::default())
 }
 
+#[tauri::command]
+async fn get_environment_doctor() -> Result<EnvironmentDoctorReport, String> {
+    tauri::async_runtime::spawn_blocking(build_environment_doctor_report)
+        .await
+        .map_err(|e| format!("环境体检任务中断: {e}"))
+}
+
+#[tauri::command]
+async fn export_diagnostic_bundle() -> Result<DiagnosticBundleResult, String> {
+    tauri::async_runtime::spawn_blocking(export_redacted_diagnostic_bundle)
+        .await
+        .map_err(|e| format!("导出诊断包任务中断: {e}"))?
+}
+
 // =========================================================================
 // Wave 8 Offline Multiplayer (BF1BotAI-Full) IPC Commands (13)
 // =========================================================================
@@ -285,6 +293,13 @@ fn import_offline_mp_zip(zip_path: String) -> Result<OfflineMpStatus, String> {
 }
 
 #[tauri::command]
+async fn deploy_offline_mp_to_sandbox() -> Result<OfflineMpStatus, String> {
+    tauri::async_runtime::spawn_blocking(deploy_cached_offline_mp_now)
+        .await
+        .map_err(|e| format!("部署已缓存扩展任务中断: {e}"))?
+}
+
+#[tauri::command]
 async fn set_offline_mp_ai_mode(ai_mode: String) -> Result<OfflineMpStatus, String> {
     tauri::async_runtime::spawn_blocking(move || set_offline_mp_ai_mode_now(&ai_mode))
         .await
@@ -293,14 +308,12 @@ async fn set_offline_mp_ai_mode(ai_mode: String) -> Result<OfflineMpStatus, Stri
 
 #[tauri::command]
 fn get_offline_mp_account() -> Result<OfflineMpAccount, String> {
-    let target = resolve_account_target_dir();
-    Ok(read_offline_account_in_dir(&target))
+    Ok(read_effective_offline_account())
 }
 
 #[tauri::command]
 fn save_offline_mp_account(account: OfflineMpAccountInput) -> Result<OfflineMpAccount, String> {
-    let target = resolve_account_target_dir();
-    save_offline_account_in_dir(&target, &account)
+    save_effective_offline_account(&account)
 }
 
 #[tauri::command]
@@ -371,10 +384,13 @@ pub fn run() {
             load_vr_config,
             save_vr_config,
             reset_vr_config,
+            get_environment_doctor,
+            export_diagnostic_bundle,
             get_offline_mp_status,
             download_offline_mp_extension,
             pick_and_import_offline_mp_zip,
             import_offline_mp_zip,
+            deploy_offline_mp_to_sandbox,
             set_offline_mp_ai_mode,
             get_offline_mp_account,
             save_offline_mp_account,

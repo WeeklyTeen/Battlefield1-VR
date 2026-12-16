@@ -205,23 +205,38 @@ constexpr size_t kOffCamCompDataInCamComp            = 0x0010; // ClientCameraCo
 constexpr size_t kOffEntryInCamComp                  = 0x0020; // ClientCameraComponent -> ClientDiceShooterVehicleEntryComponent*
 constexpr size_t kOffAltViewInCamCompData            = 0x0118; // CameraComponentData -> AlternateCameraViewData*
 constexpr size_t kOffAltViewEnabledInCamCompData     = 0x016B; // CameraComponentData::AlternateViewEnabled (bool)
+constexpr size_t kOffRegViewFieldOfViewInCamCompData = 0x0088; // Wave 12: CameraComponentData::RegularView (+0x70) + 0x18 FieldOfView (float)
+constexpr size_t kOffRegViewLockMeshInCamCompData    = 0x00A6; // Wave 12: CameraComponentData::RegularView (+0x70) + 0x36 LockMeshToRenderView (bool)
+constexpr size_t kOffAltViewFieldOfView              = 0x0010; // Wave 12: AlternateCameraViewData::FieldOfView (float, deg)
 constexpr size_t kOffAltViewMesh                     = 0x0038; // AlternateCameraViewData::Mesh (void*)
 constexpr size_t kOffAltViewMaskBlueprint            = 0x0040; // AlternateCameraViewData::MaskMeshBlueprint (void*)
 constexpr size_t kOffAltViewLockMesh                 = 0x0075; // AlternateCameraViewData::LockMeshToRenderView (bool)
 constexpr size_t kOffAltViewFadeToBlack              = 0x0076; // AlternateCameraViewData::FadeToBlack (bool)
 constexpr size_t kOffEntryDataInEntry                = 0x0010; // EntryComponent -> EntryComponentData*
 constexpr size_t kOffPlayerInEntry                   = 0x0190; // EntryComponent -> ClientPlayer*
+constexpr size_t kOffAttachedControllableInPlayer    = 0x1D38; // Wave 12: ClientPlayer::m_attachedControllable (ClientVehicleEntity* when in vehicle)
+constexpr size_t kOffAttachedEntryIdInPlayer         = 0x1D40; // Wave 12: ClientPlayer::m_attachedEntryId (int32)
 constexpr size_t kOffVehicleInDiceEntry              = 0x0AD8; // ClientDiceShooterVehicleEntryComponent -> ClientVehicleEntity*
 constexpr size_t kOffAimEntityInDiceEntry            = 0x0AE0; // ClientDiceShooterVehicleEntryComponent -> ClientAimEntity*
 constexpr size_t kOffAimSimDataInDiceEntry           = 0x0AF0; // ClientDiceShooterVehicleEntryComponent -> SoldierAimingSimulationData*
 constexpr size_t kOffEntryClassInEntryData           = 0x0090; // EntryComponentData::EntryClass (int32)
+constexpr size_t kOffEntryInputConceptDefInEntryData = 0x00A0; // Wave 12: EntryComponentData::InputConceptDefinition (Asset* -> +0x10 Name)
 constexpr size_t kOffEntryOrderInEntryData           = 0x00D4; // EntryComponentData::EntryOrderNumber (int32)
+constexpr size_t kOffEntryForbiddenForHuman          = 0x00F0; // Wave 12: EntryComponentData::ForbiddenForHuman (bool)
+constexpr size_t kOffEntryShowSoldierInEntry         = 0x00F4; // Wave 12: EntryComponentData::ShowSoldierInEntry (bool)
+constexpr size_t kOffEntryShow1pSoldierInEntry       = 0x00F5; // Wave 12: EntryComponentData::Show1pSoldierInEntry (bool)
 constexpr size_t kOffVehicleDataInVehicle            = 0x0030; // ClientVehicleEntity -> VehicleEntityData*
 constexpr size_t kOffCompCollInEntity                = 0x0038; // ClientGameEntity -> ComponentCollection*
+constexpr size_t kOffHealthCompInControllable        = 0x01D0; // Wave 12: ClientControllableEntity -> ClientHealthComponent* (Soldier & Vehicle)
+constexpr size_t kOffVehHealthCurInVehHealthComp     = 0x0040; // Wave 12: ClientVehicleHealthComponent::m_vehicleHealth (float)
 constexpr size_t kOffVehCategoryInVehData            = 0x0130; // VehicleEntityData::HudData+0x50 CString ("vehicles.stationary")
+constexpr size_t kOffVehIsHeavyStationaryInVehData   = 0x0156; // Wave 12: VehicleEntityData::HudData (+0xE0) + 0x76 IsHeavyStationary (bool)
+constexpr size_t kOffVehImitateSoldierInvInVehData   = 0x0157; // Wave 12: VehicleEntityData::HudData (+0xE0) + 0x77 ImitateSoldierInventory (bool)
 constexpr size_t kOffVehTypeStrInVehData             = 0x01D8; // VehicleEntityData::ControllableType (CString)
+constexpr size_t kOffVehFrontHealthZoneMaxHp         = 0x01F8; // Wave 12: VehicleEntityData::FrontHealthZone (+0x1F8) + 0x00 MaxHealth (float)
 constexpr size_t kOffVehNameSidInVehData             = 0x02F8; // VehicleEntityData::NameSid (CString)
 constexpr size_t kOffVehMaxPlayersInVehData          = 0x0300; // VehicleEntityData::MaxPlayersInVehicle (int32)
+constexpr size_t kOffVehCanBeRepairedInVehData       = 0x03BD; // Wave 12: VehicleEntityData::CanBeRepaired (bool)
 constexpr size_t kOffAimTransformInAimEntity         = 0x00C0; // ClientAimEntity::m_aimTransform (LinearTransform)
 constexpr size_t kOffBaseTransformInAimEntity        = 0x0100; // ClientAimEntity::m_baseTransform (炮座/车体世界基底!)
 constexpr size_t kOffVehicleInAimEntity              = 0x01A0; // ClientAimEntity -> ClientVehicleEntity*
@@ -233,6 +248,7 @@ constexpr size_t kOffCwcOwningEntry                  = 0x3108; // ClientWeaponCo
 constexpr size_t kOffWeaponFiringInCwcRepl           = 0x0008; // ClientWeaponComponentReplication -> WeaponFiring*
 constexpr size_t kOffWcdShootspace                   = 0x0090; // WeaponComponentData::Shootspace (LinearTransform)
 constexpr size_t kOffWcdWeaponFiringData             = 0x0110; // WeaponComponentData::WeaponFiring (WeaponFiringData*)
+constexpr size_t kOffWcdCustomWeaponType             = 0x0130; // Wave 12: WeaponComponentData::CustomWeaponType (IndirectFireWeaponData*)
 constexpr size_t kOffWcdClassification               = 0x013C; // WeaponComponentData::Classification (int32)
 constexpr size_t kOffWcdOverrideShootspace           = 0x015D; // WeaponComponentData::OverrideShootspace (bool)
 constexpr size_t kOffAimStandMinPitch                = 0x0020; // SoldierAimingSimulationData::StandPose.MinimumPitch (deg)
@@ -296,6 +312,13 @@ constexpr uintptr_t kInfoRvaRotationBodyData         = 0x3E61550;
 constexpr uintptr_t kInfoRvaChildRotationBodyData    = 0x3E4A8C8;
 constexpr uintptr_t kInfoRvaVehicleEntityData        = 0x3E51B10;
 constexpr uintptr_t kInfoRvaClientAimEntity          = 0x3E8AF40;
+// Wave 12 TypeInfoData RVAs (local/fb_types_3779779.json)
+constexpr uintptr_t kInfoRvaClientBFVehicleHealthComp = 0x3EE85E0; // ClientBFVehicleHealthComponent
+constexpr uintptr_t kInfoRvaClientVehicleHealthComp   = 0x3E2B220; // ClientVehicleHealthComponent
+constexpr uintptr_t kInfoRvaClientHorseHealthComp     = 0x3EE84C8; // ClientHorseHealthComponent
+constexpr uintptr_t kInfoRvaClientControllableHealth  = 0x3E226C0; // ClientControllableHealthComponent
+constexpr uintptr_t kInfoRvaClientIndirectFireWeapon  = 0x3EC56F0; // ClientIndirectFireWeapon
+constexpr uintptr_t kInfoRvaIndirectFireWeaponData    = 0x3EB9190; // IndirectFireWeaponData
 
 // Wave 11.1: 全兵种运行时 WeaponModifier、变体解锁资产与真实倍率配置反射锚点 (local/fb_types_3779779.json)
 constexpr uintptr_t kInfoRvaSoldierWeaponBlueprint   = 0x3E8DEA0; // SoldierWeaponBlueprint (+0x0010 = Asset::Name CString; SoldierWeaponData + 0x01D0)
@@ -353,8 +376,10 @@ constexpr uint32_t  kConceptMoveRight                = 5;
 constexpr uint32_t  kConceptYaw                      = 6;
 constexpr uint32_t  kConceptPitch                    = 7;
 constexpr uint32_t  kConceptFire                     = 10;
+constexpr uint32_t  kConceptFireCountermeasure       = 12; // Wave 12: Vehicle Self-Repair (X)
 constexpr uint32_t  kConceptReload                   = 13;
 constexpr uint32_t  kConceptZoom                     = 14;
+constexpr uint32_t  kConceptToggleCamera             = 15; // Wave 12: 1P/3P Toggle (C) — blocked in Phase 1 VR!
 constexpr uint32_t  kConceptSprint                   = 16;
 constexpr uint32_t  kConceptJump                     = 30;
 constexpr uint32_t  kConceptCrouch                   = 31;
@@ -376,7 +401,7 @@ constexpr uint32_t  kConceptCycleFireMode            = 58;
 constexpr uint32_t  kConceptNextPosition             = 66; // Cycle Vehicle Seat
 constexpr uint32_t  kConceptMapSize                  = 80; // BigMap (M)
 constexpr uint32_t  kConceptCommMenu1                = 89; // Spot / CommoRose (Q)
-constexpr size_t    kNumDiscreteNativeActions        = 16;
+constexpr size_t    kNumDiscreteNativeActions        = 21;
 
 // 反射数据库实锤字段偏移
 constexpr size_t kOffUISettingsDrawEnable            = 0x0048; // UISettings::DrawEnable (bool)
@@ -667,11 +692,76 @@ ActiveCameraKind ClassifyInfoDataRva(uintptr_t /*camPtr*/, uintptr_t infoRva) {
 
 std::atomic<uintptr_t> g_lastVerifiedLocalPlayer{ 0 };
 std::atomic<uintptr_t> g_lastVerifiedGameContext{ 0 };
+std::atomic<HWND>      g_trackedGameHwnd{ nullptr };
+std::atomic<bool>      g_trackedXrFocused{ false };
 
 bool IsWin32MouseCursorVisibleInternal() noexcept {
     CURSORINFO ci{};
     ci.cbSize = sizeof(CURSORINFO);
     return (GetCursorInfo(&ci) != FALSE) && ((ci.flags & CURSOR_SHOWING) != 0);
+}
+
+bool IsInGameInteractiveMenuCursorActiveInternal(HWND gameHwnd, bool xrFocused) noexcept {
+    if (!xrFocused || !gameHwnd || !IsWindow(gameHwnd) || IsIconic(gameHwnd)) {
+        return false;
+    }
+
+    const bool isForeground = (GetForegroundWindow() == gameHwnd);
+    if (!isForeground) {
+        return false;
+    }
+
+    // Cross-check GUI thread active window ownership (rejects external overlays/dialogs)
+    const DWORD gameTid = GetWindowThreadProcessId(gameHwnd, nullptr);
+    if (gameTid != 0) {
+        GUITHREADINFO gui{};
+        gui.cbSize = sizeof(GUITHREADINFO);
+        if (GetGUIThreadInfo(gameTid, &gui) != FALSE) {
+            if (gui.hwndActive != nullptr &&
+                gui.hwndActive != gameHwnd &&
+                !IsChild(gameHwnd, gui.hwndActive))
+            {
+                return false;
+            }
+        }
+    }
+
+    CURSORINFO ci{};
+    ci.cbSize = sizeof(CURSORINFO);
+    const bool cursorShowing = (GetCursorInfo(&ci) != FALSE) && ((ci.flags & CURSOR_SHOWING) != 0);
+    if (!cursorShowing) {
+        return false;
+    }
+
+    RECT clientRc{};
+    if (!GetClientRect(gameHwnd, &clientRc)) {
+        return false;
+    }
+    POINT tl{ clientRc.left, clientRc.top };
+    POINT br{ clientRc.right, clientRc.bottom };
+    if (!ClientToScreen(gameHwnd, &tl) || !ClientToScreen(gameHwnd, &br)) {
+        return false;
+    }
+
+    const bool insideClient =
+        (ci.ptScreenPos.x >= tl.x) && (ci.ptScreenPos.x < br.x) &&
+        (ci.ptScreenPos.y >= tl.y) && (ci.ptScreenPos.y < br.y);
+
+    return FrostbiteWeaponBridge::EvaluateMenuCursorOwnership(
+        xrFocused,
+        isForeground,
+        cursorShowing,
+        insideClient);
+}
+
+bool IsInGameMenuCursorActiveForTrackedWindow() noexcept {
+    const HWND gameHwnd = g_trackedGameHwnd.load(std::memory_order_acquire);
+    if (!gameHwnd) {
+        return IsWin32MouseCursorVisibleInternal();
+    }
+    return IsInGameInteractiveMenuCursorActiveInternal(
+        gameHwnd,
+        g_trackedXrFocused.load(std::memory_order_acquire));
 }
 
 // =============================================================================
@@ -920,7 +1010,107 @@ void ResolveComponentCollectionExtras(uintptr_t soldier, uintptr_t imgBase, Live
     }
 }
 
-bool ResolveLiveSoldierAndWeapon(uintptr_t imgBase, uint32_t /*tickCounter*/, LiveSoldierPointers& out) {
+bool IsClientWeaponOrIndirectObject(
+    uintptr_t cwPtr,
+    uintptr_t imgBase,
+    bool* outIsIndirect = nullptr) noexcept
+{
+    if (outIsIndirect) *outIsIndirect = false;
+    if (!IsValidUserPtr(cwPtr) || (cwPtr & 0x7) != 0 || !imgBase) return false;
+    uintptr_t cwVp = 0;
+    if (!SafeReadMem(cwPtr, &cwVp, sizeof(cwVp))) return false;
+    if (cwVp == imgBase + kRvaClientWeaponVTable) {
+        return true;
+    }
+    const uintptr_t infoRva = FrostbiteTypeProbe::ResolveObjectInfoDataRva(cwPtr);
+    if (infoRva == kInfoRvaClientIndirectFireWeapon) {
+        if (outIsIndirect) *outIsIndirect = true;
+        return true;
+    }
+    return (infoRva == kInfoRvaClientWeapon);
+}
+
+bool IsVehicleHealthComponentObject(uintptr_t ptr, uintptr_t imgBase) noexcept {
+    if (!IsValidUserPtr(ptr) || (ptr & 0x7) != 0 || !imgBase) return false;
+    const uintptr_t infoRva = FrostbiteTypeProbe::ResolveObjectInfoDataRva(ptr);
+    return (infoRva == kInfoRvaClientBFVehicleHealthComp ||
+            infoRva == kInfoRvaClientVehicleHealthComp ||
+            infoRva == kInfoRvaClientHorseHealthComp ||
+            infoRva == kInfoRvaClientControllableHealth);
+}
+
+bool ReadVehicleHullHealth(
+    uintptr_t vehEntity,
+    uintptr_t vehData,
+    uintptr_t vehHealthCompFromColl,
+    uintptr_t imgBase,
+    float& outHealth,
+    float& outMaxHealth) noexcept
+{
+    outHealth = 100.0f;
+    outMaxHealth = 100.0f;
+    if (!imgBase) return false;
+
+    uintptr_t hc = vehHealthCompFromColl;
+    if (!hc && IsValidUserPtr(vehEntity)) {
+        uintptr_t candHc = 0;
+        if (SafeReadMem(vehEntity + kOffHealthCompInControllable, &candHc, sizeof(candHc)) &&
+            IsVehicleHealthComponentObject(candHc, imgBase))
+        {
+            hc = candHc;
+        }
+    }
+    if (!hc) return false;
+
+    float maxHpFromData = 0.0f;
+    if (IsValidUserPtr(vehData)) {
+        float fhMax = 0.0f;
+        if (SafeReadMem(vehData + kOffVehFrontHealthZoneMaxHp, &fhMax, sizeof(fhMax)) &&
+            std::isfinite(fhMax) && fhMax >= 10.0f && fhMax <= 100000.0f)
+        {
+            maxHpFromData = fhMax;
+        }
+    }
+
+    float hp20 = 0.0f, max24 = 0.0f, hp40 = 0.0f;
+    const bool has20 = SafeReadMem(hc + kOffHealthCurInHealthComp, &hp20, sizeof(hp20)) && std::isfinite(hp20);
+    const bool has24 = SafeReadMem(hc + kOffHealthMaxInHealthComp, &max24, sizeof(max24)) && std::isfinite(max24);
+    const bool has40 = SafeReadMem(hc + kOffVehHealthCurInVehHealthComp, &hp40, sizeof(hp40)) && std::isfinite(hp40);
+
+    const bool valid20Pair = has20 && has24 && max24 >= 10.0f && max24 <= 100000.0f &&
+                             hp20 >= 0.0f && hp20 <= max24 * 1.10f;
+    const bool valid40WithData = has40 && maxHpFromData >= 10.0f &&
+                                 hp40 >= 0.0f && hp40 <= maxHpFromData * 1.10f;
+
+    if (valid40WithData) {
+        if (hp40 <= 0.01f && valid20Pair && hp20 > 0.01f) {
+            outMaxHealth = max24;
+            outHealth = std::clamp(hp20, 0.0f, max24);
+            return true;
+        }
+        outMaxHealth = maxHpFromData;
+        outHealth = std::clamp(hp40, 0.0f, maxHpFromData);
+        return true;
+    }
+    if (valid20Pair) {
+        outMaxHealth = max24;
+        outHealth = std::clamp(hp20, 0.0f, max24);
+        return true;
+    }
+    if (has40 && hp40 >= 0.0f && hp40 <= 100000.0f) {
+        outMaxHealth = (maxHpFromData >= 10.0f) ? maxHpFromData : (std::max)(100.0f, hp40);
+        outHealth = std::clamp(hp40, 0.0f, outMaxHealth);
+        return true;
+    }
+    return false;
+}
+
+bool ResolveLiveSoldierAndWeapon(
+    uintptr_t imgBase,
+    uint32_t /*tickCounter*/,
+    LiveSoldierPointers& out,
+    uintptr_t explicitSoldierPtr = 0)
+{
     out = LiveSoldierPointers{};
 
     // 1. 静态已实锤单例读取 ClientGameContext & ClientPlayerManager (零扫描)
@@ -935,7 +1125,10 @@ bool ResolveLiveSoldierAndWeapon(uintptr_t imgBase, uint32_t /*tickCounter*/, Li
     }
 
     // 2. 经由活动 VeniceFPSCamera (+0x150) -> (+0x008) 零扫描 2 跳直达当前本地存活 ClientSoldierEntity
-    const uintptr_t sol = ResolveLocalSoldierFromActiveCamera(imgBase);
+    //    (Wave 12: W4 步兵乘员位允许经由 explicitSoldierPtr 直传已验证士兵指针以保留完整 6DoF 枪械/扳手!)
+    const uintptr_t sol = (explicitSoldierPtr != 0 && IsVerifiedSoldierEntity(explicitSoldierPtr, imgBase))
+        ? explicitSoldierPtr
+        : ResolveLocalSoldierFromActiveCamera(imgBase);
     if (!sol) {
         return false;
     }
@@ -1798,10 +1991,8 @@ void RunMountedRaycastOnSimThread(
     DirectX::XMFLOAT3 liveRayOrigin = overrideOrigin ? *overrideOrigin : snap.muzzleOriginF;
     DirectX::XMFLOAT3 liveRayDir    = overrideDir    ? *overrideDir    : snap.muzzleDirF;
     if (!overrideOrigin && !overrideDir && !snap.preferSnapMuzzleRay && snap.clientWeaponPtr && imgBase) {
-        uintptr_t cwVp = 0;
         DirectX::XMFLOAT4X4 curShoot{};
-        if (SafeReadMem(snap.clientWeaponPtr, &cwVp, sizeof(cwVp)) &&
-            cwVp == imgBase + kRvaClientWeaponVTable &&
+        if (IsClientWeaponOrIndirectObject(snap.clientWeaponPtr, imgBase) &&
             SafeReadMem(snap.clientWeaponPtr + kOffShootSpaceInClientWeapon, &curShoot, sizeof(curShoot)) &&
             IsOrthonormalLinearTransformNear(curShoot, snap.hmdPosF, 8.0f))
         {
@@ -5114,6 +5305,10 @@ struct NativeContinuousSnapshot {
     bool dampedTurretAimActive = false;
     float turretAimStickX = 0.0f;
     float turretAimStickY = 0.0f;
+    // Wave 12: Phase 1 载具长按自修 (ConceptFireCountermeasure 12)、D3 飞艇升降与强制 1P 视角锁定 (屏蔽 ConceptToggleCamera 15)
+    bool selfRepairHeld = false;
+    float airshipAltitudeAxis = 0.0f;
+    bool blockToggleCamera = false;
 };
 
 struct BorderHookPlan {
@@ -5293,42 +5488,67 @@ uintptr_t __fastcall Hooked_BorderInputNode_PreFrameUpdate(void* thisPtr, float 
     }
     g_prevCrouchHeld = cont.crouch;
 
-    // 3. 离散 4-仿真帧脉冲队列 (Reload / FireMode / 武器切枪 / 手雷 / 防毒面具 / 交互 / 近战 / 标记 / 趴下 / 大地图 / 切座位)
+    // Wave 12: 载具长按自修 (ConceptFireCountermeasure 12)、D3 飞艇升降 (ConceptJump/Crouch) 与 1P 锁定 (清零 ConceptToggleCamera 15)
+    if (cont.selfRepairHeld) {
+        InjectConceptFloatMax(flBuf, kConceptFireCountermeasure, 1.0f);
+    }
+    if (cont.airshipAltitudeAxis > 0.15f) {
+        InjectConceptFloatMax(flBuf, kConceptJump, std::clamp(cont.airshipAltitudeAxis, 0.0f, 1.0f));
+    } else if (cont.airshipAltitudeAxis < -0.15f) {
+        const float downMag = std::clamp(-cont.airshipAltitudeAxis, 0.0f, 1.0f);
+        InjectConceptFloatMax(flBuf, kConceptCrouchOnHold, downMag);
+        InjectConceptFloatMax(flBuf, kConceptCrouch, downMag);
+    }
+    if (cont.blockToggleCamera) {
+        SafeWriteFloat(flBuf + static_cast<size_t>(kConceptToggleCamera) * sizeof(float), 0.0f);
+    }
+
+    // 3. 离散 4-仿真帧脉冲队列 (Reload / FireMode / 武器切枪 / 手雷 / 防毒面具 / 交互 / 近战 / 标记 / 趴下 / 大地图 / 切座位 / 载具自修 / 1..4 载具槽)
     static constexpr uint32_t kPrimaryConcept[kNumDiscreteNativeActions] = {
-        kConceptReload,         // 0: Reload
-        kConceptCycleFireMode,  // 1: ToggleFireMode
-        kConceptSelectInv1,     // 2: SwitchPrimary
-        kConceptSelectInv2,     // 3: SwitchSecondary
-        kConceptSelectInv3,     // 4: Gadget1
-        kConceptSelectInv4,     // 5: Gadget2
-        kConceptThrowGrenade,   // 6: Grenade
-        kConceptExtraGadget,    // 7: GasMask
-        kConceptInteract,       // 8: Interact
-        kConceptInteract,       // 9: ExitVehicle
-        kConceptMeleeAttack,    // 10: Melee
-        kConceptSelectInv6,     // 11: EquipMelee
-        kConceptCommMenu1,      // 12: Spot
-        kConceptProne,          // 13: ToggleProne
-        kConceptMapSize,        // 14: ToggleBigMap
-        kConceptNextPosition,   // 15: CycleVehicleSeat
+        kConceptReload,             // 0: Reload
+        kConceptCycleFireMode,      // 1: ToggleFireMode
+        kConceptSelectInv1,         // 2: SwitchPrimary
+        kConceptSelectInv2,         // 3: SwitchSecondary
+        kConceptSelectInv3,         // 4: Gadget1
+        kConceptSelectInv4,         // 5: Gadget2
+        kConceptThrowGrenade,       // 6: Grenade
+        kConceptExtraGadget,        // 7: GasMask
+        kConceptInteract,           // 8: Interact
+        kConceptInteract,           // 9: ExitVehicle
+        kConceptMeleeAttack,        // 10: Melee
+        kConceptSelectInv6,         // 11: EquipMelee
+        kConceptCommMenu1,          // 12: Spot
+        kConceptProne,              // 13: ToggleProne
+        kConceptMapSize,            // 14: ToggleBigMap
+        kConceptNextPosition,       // 15: CycleVehicleSeat
+        kConceptFireCountermeasure, // 16: SelfRepair
+        kConceptSelectInv1,         // 17: VehicleSlot1
+        kConceptSelectInv2,         // 18: VehicleSlot2
+        kConceptSelectInv3,         // 19: VehicleSlot3
+        kConceptSelectInv4,         // 20: VehicleSlot4
     };
     static constexpr uint32_t kSecondaryConcept[kNumDiscreteNativeActions] = {
-        0xFFFFFFFFu,            // 0
-        0xFFFFFFFFu,            // 1
-        kConceptSwitchPrimary,  // 2
-        0xFFFFFFFFu,            // 3
-        kConceptSwitchGadget1,  // 4
-        kConceptSwitchGadget2,  // 5
-        0xFFFFFFFFu,            // 6
-        0xFFFFFFFFu,            // 7
-        0xFFFFFFFFu,            // 8
-        0xFFFFFFFFu,            // 9
-        0xFFFFFFFFu,            // 10
-        0xFFFFFFFFu,            // 11
-        0xFFFFFFFFu,            // 12
-        0xFFFFFFFFu,            // 13
-        0xFFFFFFFFu,            // 14
-        0xFFFFFFFFu,            // 15
+        0xFFFFFFFFu,                // 0
+        0xFFFFFFFFu,                // 1
+        kConceptSwitchPrimary,      // 2
+        0xFFFFFFFFu,                // 3
+        kConceptSwitchGadget1,      // 4
+        kConceptSwitchGadget2,      // 5
+        0xFFFFFFFFu,                // 6
+        0xFFFFFFFFu,                // 7
+        0xFFFFFFFFu,                // 8
+        0xFFFFFFFFu,                // 9
+        0xFFFFFFFFu,                // 10
+        0xFFFFFFFFu,                // 11
+        0xFFFFFFFFu,                // 12
+        0xFFFFFFFFu,                // 13
+        0xFFFFFFFFu,                // 14
+        0xFFFFFFFFu,                // 15
+        0xFFFFFFFFu,                // 16: SelfRepair
+        kConceptSwitchPrimary,      // 17: VehicleSlot1
+        0xFFFFFFFFu,                // 18: VehicleSlot2
+        kConceptSwitchGadget1,      // 19: VehicleSlot3
+        kConceptSwitchGadget2,      // 20: VehicleSlot4
     };
 
     bool pulsedAny = false;
@@ -5647,10 +5867,8 @@ void InjectMountedTurretMouseDeltaLocked(uintptr_t imouseSelf, float deltaTime) 
         // Wave 4.3: 无 ClientAimEntity 的载具纯机枪席位（如 Mark V 3/4 号舱侧机枪）：
         //   每仿真 Tick 直接读取实时 ClientWeapon::m_shootSpace (+0x40)，计算相对枪管局部误差 (errYaw, errPitch) 驱动 IMouse 闭环！
         g_imouseOnlineHasPrev = false;
-        uintptr_t cwVp = 0;
         DirectX::XMFLOAT4X4 curShoot{};
-        if (SafeReadMem(snap.clientWeaponPtr, &cwVp, sizeof(cwVp)) &&
-            cwVp == imgBase + kRvaClientWeaponVTable &&
+        if (IsClientWeaponOrIndirectObject(snap.clientWeaponPtr, imgBase) &&
             SafeReadMem(snap.clientWeaponPtr + kOffShootSpaceInClientWeapon, &curShoot, sizeof(curShoot)) &&
             IsOrthonormal3x3(curShoot))
         {
@@ -5889,6 +6107,28 @@ void ReleaseAllInProcessKeysInternal() noexcept {
     std::memset(g_ikbHeld, 0, sizeof(g_ikbHeld));
     std::memset(g_ikbPulseTicks, 0, sizeof(g_ikbPulseTicks));
     std::memset(g_ikbPulseSec, 0, sizeof(g_ikbPulseSec));
+}
+
+// Wave 12: Phase 1 载具合成按键边沿与释放追踪（确保离车/退回菜单时绝不卡键 X/Space/LeftCtrl）
+bool   g_prevVehicleSelfRepairHeld = false;
+bool   g_prevAirshipAltUpHeld      = false;
+bool   g_prevAirshipAltDownHeld    = false;
+int8_t g_prevRequestedVehicleSlot  = -1;
+
+void ReleaseVehicleSyntheticKeys() noexcept {
+    if (g_prevVehicleSelfRepairHeld) {
+        SetInProcessKeyHoldInternal(IdkKey::X, false);
+        g_prevVehicleSelfRepairHeld = false;
+    }
+    if (g_prevAirshipAltUpHeld) {
+        SetInProcessKeyHoldInternal(IdkKey::Space, false);
+        g_prevAirshipAltUpHeld = false;
+    }
+    if (g_prevAirshipAltDownHeld) {
+        SetInProcessKeyHoldInternal(IdkKey::LeftCtrl, false);
+        g_prevAirshipAltDownHeld = false;
+    }
+    g_prevRequestedVehicleSlot = -1;
 }
 
 void __fastcall Hooked_IKeyboard_PreFrameUpdate(void* thisPtr, float deltaTime, void* r8, void* r9) {
@@ -7174,28 +7414,13 @@ bool IsStationaryVehicleMetadata(
     const std::string& vehCategory,
     const std::string& vehTypeStr,
     const std::string& vehNameSid,
-    int32_t maxPlayersInVehicle) noexcept
+    bool isHeavyStationaryFlag) noexcept
 {
-    if (ContainsCaseInsensitive(vehCategory, "stationary")) return true;
-    if (ContainsCaseInsensitive(vehTypeStr, "stationary") ||
-        ContainsCaseInsensitive(vehTypeStr, "vickers") ||
-        ContainsCaseInsensitive(vehTypeStr, "maxim") ||
-        ContainsCaseInsensitive(vehTypeStr, "fieldgun") ||
-        ContainsCaseInsensitive(vehTypeStr, "fk96") ||
-        ContainsCaseInsensitive(vehTypeStr, "flak") ||
-        ContainsCaseInsensitive(vehTypeStr, "coastal") ||
-        ContainsCaseInsensitive(vehTypeStr, "mortar") ||
-        ContainsCaseInsensitive(vehTypeStr, "aa_gun") ||
-        ContainsCaseInsensitive(vehTypeStr, "qf1") ||
-        ContainsCaseInsensitive(vehNameSid, "maxim") ||
-        ContainsCaseInsensitive(vehNameSid, "vickers") ||
-        ContainsCaseInsensitive(vehNameSid, "fk96") ||
-        ContainsCaseInsensitive(vehNameSid, "fieldgun") ||
-        ContainsCaseInsensitive(vehNameSid, "stationary"))
-    {
-        return true;
-    }
-    return (maxPlayersInVehicle == 1);
+    return FrostbiteWeaponBridge::IsAuthoritativeStationaryVehicleMetadata(
+        vehCategory.c_str(),
+        vehTypeStr.c_str(),
+        vehNameSid.c_str(),
+        isHeavyStationaryFlag);
 }
 
 bool DoesVehicleMetadataIndicateHeavyCannon(
@@ -7270,9 +7495,17 @@ bool ProbeMountedGunnerEntryFromCamera(
     }
 
     int32_t entryOrder = 0;
+    std::string inputConceptName;
     uintptr_t entryData = 0;
     if (SafeReadMem(entry + kOffEntryDataInEntry, &entryData, sizeof(entryData)) && IsValidUserPtr(entryData)) {
         SafeReadMem(entryData + kOffEntryOrderInEntryData, &entryOrder, sizeof(entryOrder));
+        uintptr_t conceptDefPtr = 0, conceptNamePtr = 0;
+        if (SafeReadMem(entryData + kOffEntryInputConceptDefInEntryData, &conceptDefPtr, sizeof(conceptDefPtr)) &&
+            IsValidUserPtr(conceptDefPtr) &&
+            SafeReadMem(conceptDefPtr + kOffAssetName, &conceptNamePtr, sizeof(conceptNamePtr)))
+        {
+            ReadSafeAsciiCString(conceptNamePtr, inputConceptName, 96);
+        }
     }
 
     uintptr_t veh = 0;
@@ -7290,6 +7523,7 @@ bool ProbeMountedGunnerEntryFromCamera(
 
     std::string vehCat, vehType, vehSid;
     int32_t maxPlayers = 0;
+    uint8_t isHeavyStatByte = 0;
     uintptr_t vehData = 0;
     if (SafeReadMem(veh + kOffVehicleDataInVehicle, &vehData, sizeof(vehData)) && IsValidUserPtr(vehData)) {
         uintptr_t pCat = 0, pType = 0, pSid = 0;
@@ -7297,11 +7531,25 @@ bool ProbeMountedGunnerEntryFromCamera(
         if (SafeReadMem(vehData + kOffVehTypeStrInVehData, &pType, sizeof(pType))) ReadSafeAsciiCString(pType, vehType);
         if (SafeReadMem(vehData + kOffVehNameSidInVehData, &pSid, sizeof(pSid))) ReadSafeAsciiCString(pSid, vehSid);
         SafeReadMem(vehData + kOffVehMaxPlayersInVehData, &maxPlayers, sizeof(maxPlayers));
+        SafeReadMem(vehData + kOffVehIsHeavyStationaryInVehData, &isHeavyStatByte, 1);
     }
 
-    const bool isStationary = IsStationaryVehicleMetadata(vehCat, vehType, vehSid, maxPlayers);
-    // 严格遵守 Wave 4 范围：固定武器座位 0 本身即炮手位；多座移动载具跳过主驾驶位 (entryOrder == 0)！
-    if (!isStationary && entryOrder == 0) {
+    const bool isStationary = IsStationaryVehicleMetadata(vehCat, vehType, vehSid, isHeavyStatByte != 0);
+    // Wave 12: Phase 1 全量覆盖 W1-W4 / D1-D3；严格放行 D4 固定翼飞行员与 D5 战马骑兵安全桩，绝不误劫持！
+    const VehicleSeatArchetype probeArch = FrostbiteWeaponBridge::ClassifyVehicleSeatArchetype(
+        vehCat.c_str(),
+        vehType.c_str(),
+        vehSid.c_str(),
+        isHeavyStatByte != 0,
+        entryOrder,
+        inputConceptName.c_str(),
+        1,
+        false,
+        false,
+        maxPlayers);
+    if (probeArch == VehicleSeatArchetype::D4_FixedWingPilot_Stub ||
+        probeArch == VehicleSeatArchetype::D5_CavalryRider_Stub)
+    {
         return false;
     }
 
@@ -7322,8 +7570,9 @@ void ProbeStaticCameraSpawnContext(
     outHasLiveSoldierCallback = false;
     if (!imgBase || !IsValidUserPtr(activeCam)) return;
 
-    // 凡 Win32 鼠标光标可见（战局部署大地图、载具/小队复活点预览、ESC 暂停菜单），一律属于 2D 交互界面，绝非实时操控炮位！
-    if (IsWin32MouseCursorVisibleInternal()) {
+    // 仅当 BF1 自身交互光标处于游戏客户区内（且 OpenXR FOCUSED、BF1 前台）时视为 2D 交互界面；
+    // OpenXR VISIBLE (SteamVR/VD 浮窗) 或桌面失焦时不误判，保持炮位/载具 3D 立体稳定！
+    if (IsInGameMenuCursorActiveForTrackedWindow()) {
         return;
     }
 
@@ -7443,13 +7692,33 @@ struct LiveMountedWeaponPointers {
     int32_t magCapacity = -1;
 
     bool isStationary = false;
+    bool isHeavyStationary = false;
+    bool canBeRepaired = false;
+    bool showSoldierInEntry = false;
+    bool show1pSoldierInEntry = false;
     bool isGunnerSeat = false;
     bool isDamped = false;
     bool activeWeaponIsCannon = false;
+    bool activeWeaponIsIndirectFire = false;
+    bool airshipBombSlotActive = false;
     bool hasOpticalScope = false;
+    bool altViewLockMesh = false;
+    bool regViewLockMesh = false;
+    float altViewFovDeg = 55.0f;
     bool hasDampedRotationBody = false;
     bool mountedHasMultipleWeapons = false;
     int32_t mountedActiveWeaponSlot = 0;
+    int32_t seatWeaponCountTotal = 0;
+    int32_t vehicleSlotCount = 0;
+    char vehicleSlotLabels[4][12]{ {""}, {""}, {""}, {""} };
+
+    VehicleSeatArchetype seatArchetype = VehicleSeatArchetype::None;
+    uint8_t humanEnterableSeatMask = 0x01;
+    int32_t humanEnterableSeatCount = 1;
+    uintptr_t vehicleHealthComp = 0;
+    bool hasVehicleHealth = false;
+    float vehicleHealth = 100.0f;
+    float vehicleMaxHealth = 100.0f;
 
     bool hasMountBase = false;
     DirectX::XMFLOAT4X4 mountBaseTransform = MakeIdentityFloat4x4();
@@ -7469,6 +7738,7 @@ struct LiveMountedWeaponPointers {
     std::string vehCategory;
     std::string vehTypeStr;
     std::string vehNameSid;
+    std::string inputConceptName;
     std::string activeWeaponDmgName;
 };
 
@@ -7530,35 +7800,23 @@ bool ReadVehicleHullWorldTransform(
     return false;
 }
 
-bool IsMountedWeaponIgnoredUtilityOrAi(const std::string& dmgName) noexcept {
+// Wave 12: 仅过滤内部 AI 哑武器，完整保留全部玩家可用战术配备槽 (repair/smoke/pigeon/flare/spotlight/mine/crate/gas/grenade/callin)！
+bool IsMountedWeaponIgnoredAiOnly(const std::string& dmgName) noexcept {
     if (dmgName.empty()) return false;
-    if (ContainsCaseInsensitive(dmgName, "ai ") ||
-        ContainsCaseInsensitive(dmgName, " ai") ||
-        ContainsCaseInsensitive(dmgName, "_ai"))
-    {
-        return true;
-    }
-    // 排除非火炮/非机枪的载具辅助触发器（保留迫击炮 mortar 与榴弹 grenade）
-    if (ContainsCaseInsensitive(dmgName, "mortar") || ContainsCaseInsensitive(dmgName, "grenade")) {
-        return false;
-    }
-    return ContainsCaseInsensitive(dmgName, "repair") ||
-           ContainsCaseInsensitive(dmgName, "dispenser") ||
-           ContainsCaseInsensitive(dmgName, "smoke") ||
-           ContainsCaseInsensitive(dmgName, "destruct") ||
-           ContainsCaseInsensitive(dmgName, "crate") ||
-           ContainsCaseInsensitive(dmgName, "bag") ||
-           ContainsCaseInsensitive(dmgName, "emergency") ||
-           ContainsCaseInsensitive(dmgName, "pigeon") ||
-           ContainsCaseInsensitive(dmgName, "flare") ||
-           ContainsCaseInsensitive(dmgName, "launcher");
+    return ContainsCaseInsensitive(dmgName, "ai ") ||
+           ContainsCaseInsensitive(dmgName, " ai") ||
+           ContainsCaseInsensitive(dmgName, "_ai") ||
+           ContainsCaseInsensitive(dmgName, "ai_") ||
+           ContainsCaseInsensitive(dmgName, "dummy");
 }
 
 bool ResolveLiveMountedFromActiveCamera(
     uintptr_t imgBase,
     uintptr_t activeCam,
     LiveMountedWeaponPointers& out,
-    FrostbiteWeaponBridge::MountedSeatLivenessState& inOutLiveness)
+    FrostbiteWeaponBridge::MountedSeatLivenessState& inOutLiveness,
+    uintptr_t patchedAltViewPtr = 0,
+    uint8_t savedOrigAltLockMesh = 0)
 {
     out = LiveMountedWeaponPointers{};
     if (!imgBase || !IsValidUserPtr(activeCam)) return false;
@@ -7590,19 +7848,33 @@ bool ResolveLiveMountedFromActiveCamera(
     uintptr_t camData = 0;
     if (SafeReadMem(camComp + kOffCamCompDataInCamComp, &camData, sizeof(camData)) && IsValidUserPtr(camData)) {
         out.cameraCompData = camData;
+        uint8_t regLock = 0;
+        if (SafeReadMem(camData + kOffRegViewLockMeshInCamCompData, &regLock, 1)) {
+            out.regViewLockMesh = (regLock != 0);
+        }
         uintptr_t altView = 0;
         if (SafeReadMem(camData + kOffAltViewInCamCompData, &altView, sizeof(altView)) && IsValidUserPtr(altView)) {
             out.altViewData = altView;
             uintptr_t altMesh = 0, altMask = 0;
             uint8_t altLock = 0, altFade = 0;
+            float altFov = 55.0f;
             SafeReadMem(altView + kOffAltViewMesh, &altMesh, sizeof(altMesh));
             SafeReadMem(altView + kOffAltViewMaskBlueprint, &altMask, sizeof(altMask));
             SafeReadMem(altView + kOffAltViewLockMesh, &altLock, 1);
             SafeReadMem(altView + kOffAltViewFadeToBlack, &altFade, 1);
+            if (SafeReadMem(altView + kOffAltViewFieldOfView, &altFov, sizeof(altFov)) &&
+                std::isfinite(altFov) && altFov >= 4.0f && altFov <= 65.0f)
+            {
+                out.altViewFovDeg = altFov;
+            }
+            const bool effectiveAltLock = (altView == patchedAltViewPtr)
+                ? (savedOrigAltLockMesh != 0)
+                : (altLock != 0);
+            out.altViewLockMesh = effectiveAltLock;
             out.altViewMeshPtr = altMesh;
             out.altViewMaskBlueprintPtr = altMask;
             out.hasOpticalScope = FrostbiteWeaponBridge::ClassifyMountedWeaponOpticalScope(
-                altMesh, altMask, altFade != 0, altLock != 0);
+                altMesh, altMask, altFade != 0, effectiveAltLock);
         }
     }
 
@@ -7616,6 +7888,20 @@ bool ResolveLiveMountedFromActiveCamera(
     if (SafeReadMem(entry + kOffEntryDataInEntry, &entryData, sizeof(entryData)) && IsValidUserPtr(entryData)) {
         out.entryCompData = entryData;
         SafeReadMem(entryData + kOffEntryOrderInEntryData, &out.entryOrderNumber, sizeof(out.entryOrderNumber));
+        uint8_t showSol = 0, show1pSol = 0;
+        if (SafeReadMem(entryData + kOffEntryShowSoldierInEntry, &showSol, 1)) {
+            out.showSoldierInEntry = (showSol != 0);
+        }
+        if (SafeReadMem(entryData + kOffEntryShow1pSoldierInEntry, &show1pSol, 1)) {
+            out.show1pSoldierInEntry = (show1pSol != 0);
+        }
+        uintptr_t conceptDefPtr = 0, conceptNamePtr = 0;
+        if (SafeReadMem(entryData + kOffEntryInputConceptDefInEntryData, &conceptDefPtr, sizeof(conceptDefPtr)) &&
+            IsValidUserPtr(conceptDefPtr) &&
+            SafeReadMem(conceptDefPtr + kOffAssetName, &conceptNamePtr, sizeof(conceptNamePtr)))
+        {
+            ReadSafeAsciiCString(conceptNamePtr, out.inputConceptName, 96);
+        }
     }
 
     uintptr_t playerPtr = 0, plVp = 0;
@@ -7732,19 +8018,23 @@ bool ResolveLiveMountedFromActiveCamera(
         if (SafeReadMem(vehData + kOffVehTypeStrInVehData, &pType, sizeof(pType))) ReadSafeAsciiCString(pType, out.vehTypeStr);
         if (SafeReadMem(vehData + kOffVehNameSidInVehData, &pSid, sizeof(pSid))) ReadSafeAsciiCString(pSid, out.vehNameSid);
         SafeReadMem(vehData + kOffVehMaxPlayersInVehData, &out.maxPlayersInVehicle, sizeof(out.maxPlayersInVehicle));
+        uint8_t heavyStatByte = 0, canRepairByte = 0;
+        if (SafeReadMem(vehData + kOffVehIsHeavyStationaryInVehData, &heavyStatByte, 1)) {
+            out.isHeavyStationary = (heavyStatByte != 0);
+        }
+        if (SafeReadMem(vehData + kOffVehCanBeRepairedInVehData, &canRepairByte, 1)) {
+            out.canBeRepaired = (canRepairByte != 0);
+        }
     }
 
-    out.isStationary = IsStationaryVehicleMetadata(out.vehCategory, out.vehTypeStr, out.vehNameSid, out.maxPlayersInVehicle);
-    out.isGunnerSeat = out.isStationary || (out.entryOrderNumber > 0);
-    if (!out.isGunnerSeat) {
-        return false;
-    }
+    out.isStationary = IsStationaryVehicleMetadata(out.vehCategory, out.vehTypeStr, out.vehNameSid, out.isHeavyStationary);
 
-    // Wave 4.3: 扫描完整 ClientVehicleEntity::m_components (+0x38, 步长 0x20 起始于 +0x20，上限 255 兼容 Mark V 183 组件！)
-    //   1) 读取车体世界变换 (ClientVehicleEntity Hull Transform) 供纯机枪席位水平锚定；
-    //   2) 定位当前 entry 所在前序切片 [entryIdx + 1 .. nextEntryIdx - 1]（兼顾固定武器 ownerEntry == entry），
-    //      收集本席位全部非 AI / 非辅助触发器的 ClientWeaponComponent，按 StanceFilter (+0xF4==1) 与
-    //      m_shootSpace 距炮口相机距离确定当前激活槽位，并按全席位武器列表统一判定火炮右摇杆 vs 纯机枪手柄模式！
+    // Wave 4.3 / 12: 扫描完整 ClientVehicleEntity::m_components (+0x38, 步长 0x20 起始于 +0x20，上限 255 兼容 Mark V 183 组件！)
+    //   1) 读取车体世界变换 (ClientVehicleEntity Hull Transform) 与真实载具车体血量组件 (ClientBFVehicleHealthComponent / ClientVehicleHealthComponent)；
+    //   2) 遍历全部 EntryComponent 构建人类可进入席位掩码 humanEnterableSeatMask (剔除 ForbiddenForHuman 与无畏舰空缺槽 2)；
+    //   3) 定位当前 entry 所在前序切片 [entryIdx + 1 .. nextEntryIdx - 1]（兼顾固定武器 ownerEntry == entry），
+    //      收集本席位全部非 AI 哑武器与战术配备槽（保留 1..4 槽位：火炮/机枪/烟雾/自修/毒气/信号弹/地雷/信鸽/呼叫镜），
+    //      并检测 ClientIndirectFireWeapon / IndirectFireWeaponData 曲射火炮！
     DirectX::XMFLOAT4X4 activeCamMat{};
     const bool hasActiveCamPos = TryReadLiveCameraWorldMatrix(imgBase, activeCam, activeCamMat);
     const DirectX::XMFLOAT3 activeCamPos(activeCamMat._41, activeCamMat._42, activeCamMat._43);
@@ -7766,12 +8056,14 @@ bool ResolveLiveMountedFromActiveCamera(
         uint32_t  cwcEcMarker = 0;
         bool      cwcActiveFlag = false;
         bool      isCannon = false;
+        bool      isIndirectFire = false;
         std::string dmgName;
     };
 
     bool seatHasAnyCannon = false;
     std::array<SeatWeaponCandidate, 8> seatWeapons{};
     size_t seatWeaponCount = 0;
+    uint8_t scannedHumanMask = 0u;
 
     uintptr_t compColl = 0;
     if (SafeReadMem(out.vehicleEntity + kOffCompCollInEntity, &compColl, sizeof(compColl)) && IsValidUserPtr(compColl)) {
@@ -7785,7 +8077,7 @@ bool ResolveLiveMountedFromActiveCamera(
             }
         }
 
-        // 先定位当前 entry 在 m_components 中的前序切片 [sliceBegin, sliceEnd)
+        // 先定位当前 entry 在 m_components 中的前序切片 [sliceBegin, sliceEnd)，并顺便构建 humanEnterableSeatMask 与载具血量指针
         int entryIdx = -1;
         int sliceEnd = static_cast<int>(totalCount);
         for (int idx = 0; idx < static_cast<int>(totalCount); ++idx) {
@@ -7795,13 +8087,30 @@ bool ResolveLiveMountedFromActiveCamera(
             {
                 continue;
             }
-            if (entryIdx < 0) {
-                if (comp == entry) {
-                    entryIdx = idx;
+            if (!out.vehicleHealthComp && IsVehicleHealthComponentObject(comp, imgBase)) {
+                out.vehicleHealthComp = comp;
+            }
+            if (IsMountedEntryObject(comp, imgBase)) {
+                uintptr_t eData = 0;
+                if (SafeReadMem(comp + kOffEntryDataInEntry, &eData, sizeof(eData)) && IsValidUserPtr(eData)) {
+                    int32_t eOrder = -1;
+                    uint8_t forbidden = 0;
+                    if (SafeReadMem(eData + kOffEntryOrderInEntryData, &eOrder, sizeof(eOrder)) &&
+                        eOrder >= 0 && eOrder < 8)
+                    {
+                        SafeReadMem(eData + kOffEntryForbiddenForHuman, &forbidden, 1);
+                        if (forbidden == 0) {
+                            scannedHumanMask |= static_cast<uint8_t>(1u << eOrder);
+                        }
+                    }
                 }
-            } else if (IsMountedEntryObject(comp, imgBase)) {
-                sliceEnd = idx;
-                break;
+                if (entryIdx < 0) {
+                    if (comp == entry) {
+                        entryIdx = idx;
+                    }
+                } else if (sliceEnd == static_cast<int>(totalCount)) {
+                    sliceEnd = idx;
+                }
             }
         }
 
@@ -7827,20 +8136,51 @@ bool ResolveLiveMountedFromActiveCamera(
                 if (SafeReadMem(wcd + kOffWcdWeaponFiringData, &wfd, sizeof(wfd)) && IsValidUserPtr(wfd)) {
                     cand.wfd = wfd;
                 }
+                uintptr_t customWepType = 0;
+                if (SafeReadMem(wcd + kOffWcdCustomWeaponType, &customWepType, sizeof(customWepType)) &&
+                    IsValidUserPtr(customWepType) &&
+                    FrostbiteTypeProbe::ResolveObjectInfoDataRva(customWepType) == kInfoRvaIndirectFireWeaponData)
+                {
+                    cand.isIndirectFire = true;
+                }
             }
-            if (IsMountedWeaponIgnoredUtilityOrAi(cand.dmgName)) {
+            if (IsMountedWeaponIgnoredAiOnly(cand.dmgName)) {
                 return false;
             }
 
-            uintptr_t cw = 0, cwVp = 0;
-            if (SafeReadMem(comp + kOffCwcClientWeapon, &cw, sizeof(cw)) && IsValidUserPtr(cw) &&
-                SafeReadMem(cw, &cwVp, sizeof(cwVp)) && cwVp == imgBase + kRvaClientWeaponVTable)
+            uintptr_t cw = 0;
+            bool cwIsIndirect = false;
+            if (SafeReadMem(comp + kOffCwcClientWeapon, &cw, sizeof(cw)) &&
+                IsClientWeaponOrIndirectObject(cw, imgBase, &cwIsIndirect))
             {
                 cand.cw = cw;
+                if (cwIsIndirect) {
+                    cand.isIndirectFire = true;
+                }
                 DirectX::XMFLOAT4X4 ss{};
                 if (SafeReadMem(cw + kOffShootSpaceInClientWeapon, &ss, sizeof(ss)) && IsOrthonormal3x3(ss)) {
                     cand.shootSpace = ss;
                     cand.hasShootSpace = true;
+                }
+            }
+
+            if (!cand.isIndirectFire &&
+                FrostbiteWeaponBridge::IsIndirectArtilleryMetadata(
+                    out.vehTypeStr.c_str(),
+                    out.vehNameSid.c_str(),
+                    cand.dmgName.c_str(),
+                    out.entryOrderNumber))
+            {
+                // 对于同时带有前机枪和迫击炮槽位的移动载具（如火炮车 / Mark V），仅在武器名本身指示曲射/迫击炮时标记该槽位；
+                // 对无畏舰 0/1 号主炮、BL9.2、305mm 岸防炮与装甲列车 0 号位则直接成立！
+                const bool isMultiRoleHull =
+                    ContainsCaseInsensitive(out.vehTypeStr, "markv") ||
+                    ContainsCaseInsensitive(out.vehTypeStr, "piercearrow");
+                if (!isMultiRoleHull ||
+                    ContainsCaseInsensitive(cand.dmgName, "mortar") ||
+                    ContainsCaseInsensitive(cand.dmgName, "indirect"))
+                {
+                    cand.isIndirectFire = true;
                 }
             }
 
@@ -8029,46 +8369,87 @@ bool ResolveLiveMountedFromActiveCamera(
                 inOutLiveness);
 
             const SeatWeaponCandidate& chosen = seatWeapons[bestIdx];
-            out.weaponComp                = chosen.cwc;
-            out.weaponCompData            = chosen.wcd;
-            out.clientWeapon              = chosen.cw;
-            out.hasShootSpace             = chosen.hasShootSpace;
-            out.shootSpace                = chosen.shootSpace;
-            out.weaponCompRepl            = chosen.repl;
-            out.weaponFiring              = chosen.wf;
-            out.weaponFiringData          = chosen.wfd;
-            out.firingFuncData            = chosen.ffd;
-            out.rateOfFireRpm             = chosen.rof;
-            out.magCapacity               = chosen.magCap;
-            out.activeWeaponIsCannon      = chosen.isCannon;
-            out.activeWeaponDmgName       = chosen.dmgName;
-            out.mountedHasMultipleWeapons = (seatWeaponCount >= 2u);
-            out.mountedActiveWeaponSlot   = static_cast<int32_t>(bestIdx);
+            out.weaponComp                 = chosen.cwc;
+            out.weaponCompData             = chosen.wcd;
+            out.clientWeapon               = chosen.cw;
+            out.hasShootSpace              = chosen.hasShootSpace;
+            out.shootSpace                 = chosen.shootSpace;
+            out.weaponCompRepl             = chosen.repl;
+            out.weaponFiring               = chosen.wf;
+            out.weaponFiringData           = chosen.wfd;
+            out.firingFuncData             = chosen.ffd;
+            out.rateOfFireRpm              = chosen.rof;
+            out.magCapacity                = chosen.magCap;
+            out.activeWeaponIsCannon       = chosen.isCannon;
+            out.activeWeaponIsIndirectFire = chosen.isIndirectFire;
+            out.activeWeaponDmgName        = chosen.dmgName;
+            out.mountedHasMultipleWeapons  = (seatWeaponCount >= 2u);
+            out.mountedActiveWeaponSlot    = static_cast<int32_t>(bestIdx);
+            out.seatWeaponCountTotal       = static_cast<int32_t>(seatWeaponCount);
+            const size_t slotCap = (std::min)(seatWeaponCount, size_t(4));
+            out.vehicleSlotCount = static_cast<int32_t>(slotCap);
+            for (size_t si = 0; si < slotCap; ++si) {
+                FrostbiteWeaponBridge::FormatVehicleSlotLabel(
+                    seatWeapons[si].dmgName.c_str(),
+                    seatWeapons[si].isCannon,
+                    out.isStationary,
+                    out.vehicleSlotLabels[si]);
+            }
         } else {
             if (!out.weaponComp && fallbackOwnedCwc) {
                 out.weaponComp = fallbackOwnedCwc;
             }
-            if (!out.weaponComp && fallbackActiveCwc) {
+            // 仅单席固定武器允许回退至任意活跃 CWC，防止无武装运输驾驶位 (D1) 或步兵乘员位 (W4) 误抓同车其他炮手席位的武器！
+            if (!out.weaponComp && out.isStationary && fallbackActiveCwc) {
                 out.weaponComp = fallbackActiveCwc;
             }
         }
     }
 
+    // 汇总人类可进入席位掩码 (确保当前玩家所在席位一定置位) 与真实载具车体血量
+    if (out.entryOrderNumber >= 0 && out.entryOrderNumber < 8) {
+        scannedHumanMask |= static_cast<uint8_t>(1u << out.entryOrderNumber);
+    }
+    out.humanEnterableSeatMask  = (scannedHumanMask != 0u) ? scannedHumanMask : 0x01u;
+    out.humanEnterableSeatCount = FrostbiteWeaponBridge::CountHumanEnterableSeats(out.humanEnterableSeatMask);
+    out.hasVehicleHealth = ReadVehicleHullHealth(
+        out.vehicleEntity,
+        out.vehicleData,
+        out.vehicleHealthComp,
+        imgBase,
+        out.vehicleHealth,
+        out.vehicleMaxHealth);
+
     if (out.weaponComp && seatWeaponCount == 0) {
         uintptr_t wcd = 0;
         if (SafeReadMem(out.weaponComp + kOffCwcDataInCwc, &wcd, sizeof(wcd)) && IsValidUserPtr(wcd)) {
             out.weaponCompData = wcd;
+            uintptr_t dmgStrPtr = 0;
+            if (SafeReadMem(wcd + kOffWcdDamageGiverName, &dmgStrPtr, sizeof(dmgStrPtr))) {
+                ReadSafeAsciiCString(dmgStrPtr, out.activeWeaponDmgName, 48);
+            }
             uintptr_t wfd = 0;
             if (SafeReadMem(wcd + kOffWcdWeaponFiringData, &wfd, sizeof(wfd)) && IsValidUserPtr(wfd)) {
                 out.weaponFiringData = wfd;
             }
+            uintptr_t customWepType = 0;
+            if (SafeReadMem(wcd + kOffWcdCustomWeaponType, &customWepType, sizeof(customWepType)) &&
+                IsValidUserPtr(customWepType) &&
+                FrostbiteTypeProbe::ResolveObjectInfoDataRva(customWepType) == kInfoRvaIndirectFireWeaponData)
+            {
+                out.activeWeaponIsIndirectFire = true;
+            }
         }
 
-        uintptr_t cw = 0, cwVp = 0;
-        if (SafeReadMem(out.weaponComp + kOffCwcClientWeapon, &cw, sizeof(cw)) && IsValidUserPtr(cw) &&
-            SafeReadMem(cw, &cwVp, sizeof(cwVp)) && cwVp == imgBase + kRvaClientWeaponVTable)
+        uintptr_t cw = 0;
+        bool cwIsIndirect = false;
+        if (SafeReadMem(out.weaponComp + kOffCwcClientWeapon, &cw, sizeof(cw)) &&
+            IsClientWeaponOrIndirectObject(cw, imgBase, &cwIsIndirect))
         {
             out.clientWeapon = cw;
+            if (cwIsIndirect) {
+                out.activeWeaponIsIndirectFire = true;
+            }
             DirectX::XMFLOAT4X4 ss{};
             if (SafeReadMem(cw + kOffShootSpaceInClientWeapon, &ss, sizeof(ss)) && IsOrthonormal3x3(ss)) {
                 out.shootSpace = ss;
@@ -8107,11 +8488,86 @@ bool ResolveLiveMountedFromActiveCamera(
                 }
             }
         }
+        out.seatWeaponCountTotal = 1;
+        out.vehicleSlotCount = 1;
+        out.activeWeaponIsCannon = FrostbiteWeaponBridge::ClassifyMountedSeatWeaponIsCannon(
+            out.activeWeaponDmgName.c_str(), out.rateOfFireRpm, out.magCapacity);
+        FrostbiteWeaponBridge::FormatVehicleSlotLabel(
+            out.activeWeaponDmgName.c_str(),
+            out.activeWeaponIsCannon,
+            out.isStationary,
+            out.vehicleSlotLabels[0]);
+    }
+
+    if (!out.activeWeaponIsIndirectFire &&
+        FrostbiteWeaponBridge::IsIndirectArtilleryMetadata(
+            out.vehTypeStr.c_str(),
+            out.vehNameSid.c_str(),
+            out.activeWeaponDmgName.c_str(),
+            out.entryOrderNumber))
+    {
+        const bool isMultiRoleHull =
+            ContainsCaseInsensitive(out.vehTypeStr, "markv") ||
+            ContainsCaseInsensitive(out.vehTypeStr, "piercearrow");
+        if (!isMultiRoleHull ||
+            ContainsCaseInsensitive(out.activeWeaponDmgName, "mortar") ||
+            ContainsCaseInsensitive(out.activeWeaponDmgName, "indirect"))
+        {
+            out.activeWeaponIsIndirectFire = true;
+        }
     }
 
     const bool nameHeavy = DoesVehicleMetadataIndicateHeavyCannon(out.vehTypeStr, out.vehNameSid);
-    out.isDamped = seatHasAnyCannon || FrostbiteWeaponBridge::ClassifyMountedWeaponDamped(
-        out.hasDampedRotationBody, out.rateOfFireRpm, out.magCapacity, nameHeavy);
+    const bool rawDamped = seatHasAnyCannon || out.activeWeaponIsIndirectFire ||
+        FrostbiteWeaponBridge::ClassifyMountedWeaponDamped(
+            out.hasDampedRotationBody, out.rateOfFireRpm, out.magCapacity, nameHeavy);
+
+    out.seatArchetype = FrostbiteWeaponBridge::ClassifyVehicleSeatArchetype(
+        out.vehCategory.c_str(),
+        out.vehTypeStr.c_str(),
+        out.vehNameSid.c_str(),
+        out.isHeavyStationary,
+        out.entryOrderNumber,
+        out.inputConceptName.c_str(),
+        out.seatWeaponCountTotal,
+        rawDamped,
+        out.activeWeaponIsIndirectFire,
+        out.maxPlayersInVehicle);
+
+    if (out.seatArchetype == VehicleSeatArchetype::D2_CombatDriver ||
+        out.seatArchetype == VehicleSeatArchetype::D3_HoverAirshipPilot ||
+        out.seatArchetype == VehicleSeatArchetype::W3_IndirectArtillery)
+    {
+        out.isDamped = true;
+    } else if (out.seatArchetype == VehicleSeatArchetype::D1_TransportDriver ||
+               out.seatArchetype == VehicleSeatArchetype::W4_InfantryPassenger)
+    {
+        out.isDamped = false;
+    } else {
+        out.isDamped = rawDamped;
+    }
+
+    if (out.seatArchetype == VehicleSeatArchetype::D3_HoverAirshipPilot) {
+        const bool isNonBombUtility =
+            ContainsCaseInsensitive(out.activeWeaponDmgName, "callin") ||
+            ContainsCaseInsensitive(out.activeWeaponDmgName, "barrage") ||
+            ContainsCaseInsensitive(out.activeWeaponDmgName, "binoc") ||
+            ContainsCaseInsensitive(out.activeWeaponDmgName, "camera") ||
+            ContainsCaseInsensitive(out.activeWeaponDmgName, "spot") ||
+            ContainsCaseInsensitive(out.activeWeaponDmgName, "mine") ||
+            ContainsCaseInsensitive(out.activeWeaponDmgName, "repair");
+        out.airshipBombSlotActive =
+            ContainsCaseInsensitive(out.activeWeaponDmgName, "bomb") ||
+            (!isNonBombUtility && (ContainsCaseInsensitive(out.vehTypeStr, "zeppelin") || out.mountedActiveWeaponSlot == 0));
+    }
+
+    out.isGunnerSeat =
+        (out.seatArchetype == VehicleSeatArchetype::W1_OpenPintle ||
+         out.seatArchetype == VehicleSeatArchetype::W2_DampedTurret ||
+         out.seatArchetype == VehicleSeatArchetype::W3_IndirectArtillery ||
+         out.seatArchetype == VehicleSeatArchetype::D1_TransportDriver ||
+         out.seatArchetype == VehicleSeatArchetype::D2_CombatDriver ||
+         out.seatArchetype == VehicleSeatArchetype::D3_HoverAirshipPilot);
 
     // 射界范围：默认三脚架固定机枪 ±75° 水平 / [-30°, +45°] 俯仰；360° 防空炮/球形炮塔放开至 ±180°
     if (ContainsCaseInsensitive(out.vehTypeStr, "aa_") ||
@@ -8227,10 +8683,8 @@ uintptr_t __fastcall Hooked_MountedCwc_Update(void* thisPtr, void* arg1, void* a
     DirectX::XMFLOAT3 liveRayOrigin = snap.muzzleOriginF;
     DirectX::XMFLOAT3 liveRayDir    = snap.muzzleDirF;
     if (snap.clientWeaponPtr && imgBase) {
-        uintptr_t cwVp = 0;
         DirectX::XMFLOAT4X4 curShoot{};
-        if (SafeReadMem(snap.clientWeaponPtr, &cwVp, sizeof(cwVp)) &&
-            cwVp == imgBase + kRvaClientWeaponVTable &&
+        if (IsClientWeaponOrIndirectObject(snap.clientWeaponPtr, imgBase) &&
             SafeReadMem(snap.clientWeaponPtr + kOffShootSpaceInClientWeapon, &curShoot, sizeof(curShoot)) &&
             IsOrthonormalLinearTransformNear(curShoot, snap.hmdPosF, 8.0f))
         {
@@ -9375,6 +9829,7 @@ void FrostbiteWeaponBridge::Initialize() {
 }
 
 void FrostbiteWeaponBridge::Shutdown() {
+    ReleaseVehicleSyntheticKeys();
     UninstallIKeyboardShadowVTable();
     UninstallIMouseShadowVTable();
     UninstallBorderInputShadowVTable();
@@ -9549,6 +10004,23 @@ bool FrostbiteWeaponBridge::IsVanillaHudDrawEnabled() const {
 
 bool FrostbiteWeaponBridge::IsWin32MouseCursorVisible() noexcept {
     return IsWin32MouseCursorVisibleInternal();
+}
+
+bool FrostbiteWeaponBridge::IsInGameInteractiveMenuCursorActive(HWND gameHwnd, bool xrFocused) noexcept {
+    return IsInGameInteractiveMenuCursorActiveInternal(gameHwnd, xrFocused);
+}
+
+void FrostbiteWeaponBridge::SetGameWindowAndXrFocus(HWND gameHwnd, bool xrFocused) noexcept {
+    g_trackedGameHwnd.store(gameHwnd, std::memory_order_release);
+    g_trackedXrFocused.store(xrFocused, std::memory_order_release);
+}
+
+HWND FrostbiteWeaponBridge::GetTrackedGameWindow() noexcept {
+    return g_trackedGameHwnd.load(std::memory_order_acquire);
+}
+
+bool FrostbiteWeaponBridge::IsTrackedXrFocused() noexcept {
+    return g_trackedXrFocused.load(std::memory_order_acquire);
 }
 
 float FrostbiteWeaponBridge::ReadLiveLocalEyeHeightMeters(uintptr_t renderViewVa, float fallbackMeters) {
@@ -9778,6 +10250,22 @@ void FrostbiteWeaponBridge::RestoreWeaponOverrides() {
         m_savedOverrides.mountedCamCompDataPtr = 0;
     }
 
+    if (m_savedOverrides.mountedAltViewLockPatched && IsValidUserPtr(m_savedOverrides.mountedAltViewDataPtr)) {
+        if (FrostbiteTypeProbe::ResolveObjectInfoDataRva(m_savedOverrides.mountedAltViewDataPtr) == kInfoRvaAltCameraViewData) {
+            SafeWriteByte(m_savedOverrides.mountedAltViewDataPtr + kOffAltViewLockMesh, m_savedOverrides.origAltViewLockMesh);
+        }
+        m_savedOverrides.mountedAltViewLockPatched = false;
+        m_savedOverrides.mountedAltViewDataPtr = 0;
+    }
+
+    if (m_savedOverrides.mountedRegViewLockPatched && IsValidUserPtr(m_savedOverrides.mountedRegViewCamDataPtr)) {
+        if (FrostbiteTypeProbe::ResolveObjectInfoDataRva(m_savedOverrides.mountedRegViewCamDataPtr) == kInfoRvaCameraCompData) {
+            SafeWriteByte(m_savedOverrides.mountedRegViewCamDataPtr + kOffRegViewLockMeshInCamCompData, m_savedOverrides.origRegViewLockMesh);
+        }
+        m_savedOverrides.mountedRegViewLockPatched = false;
+        m_savedOverrides.mountedRegViewCamDataPtr = 0;
+    }
+
     RestoreExtraWeaponOverrides();
 }
 
@@ -9803,6 +10291,7 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
         }
         NativeContinuousSnapshot offCont{};
         PublishNativeContinuous(offCont);
+        ReleaseVehicleSyntheticKeys();
         ResetAimAssistCalibration();
         ClearLiveForegrip();
         g_ikCrossfadeAlpha = 0.0f;
@@ -9874,7 +10363,7 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
         outState.hasBodyBasisXZ       = true;
     }
 
-    // 2b. Wave 2: 自发现并挂钩 BorderInputNode::preFrameUpdate 堆影子虚表，并发布当前帧原生动作输入
+    // 2b. Wave 2 / 12: 自发现并挂钩 BorderInputNode::preFrameUpdate 堆影子虚表，并发布当前帧原生动作输入
     EnsureBorderInputNodeReady(g_cachedImgBase, input.frameTickCounter);
     {
         NativeContinuousSnapshot cont{};
@@ -9892,15 +10381,38 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
         cont.sprint = input.nativeInput.sprint;
         cont.crouch = input.nativeInput.crouch;
         cont.jump   = input.nativeInput.jump;
+        cont.selfRepairHeld      = input.vehicleSelfRepairHeld || input.nativeInput.selfRepairHeld;
+        cont.airshipAltitudeAxis = (std::fabs(input.airshipAltitudeAxis) > 0.01f)
+            ? input.airshipAltitudeAxis
+            : input.nativeInput.airshipAltitudeAxis;
         PublishNativeContinuous(cont);
         if (input.nativeInput.discreteTriggerMask != 0) {
             QueueNativeActionPulseInternal(input.nativeInput.discreteTriggerMask, 4u);
         }
     }
 
+    // 2c. Wave 12: 若为 VehicleOrTurret3D，提前一次探测载具席位上下文（零重复遍历，同时支持 W4 步兵乘员位直通完整 6DoF 枪械/扳手管线！）
+    LiveMountedWeaponPointers earlyMounted{};
+    const bool hasEarlyMounted =
+        (effectiveCamKind == ActiveCameraKind::VehicleOrTurret3D) &&
+        ResolveLiveMountedFromActiveCamera(
+            g_cachedImgBase,
+            camDetails.activeCameraPtr,
+            earlyMounted,
+            g_mountedSeatLiveness,
+            m_savedOverrides.mountedAltViewLockPatched ? m_savedOverrides.mountedAltViewDataPtr : 0,
+            m_savedOverrides.origAltViewLockMesh);
+    const bool isW4PassengerFromCam =
+        hasEarlyMounted &&
+        (earlyMounted.seatArchetype == VehicleSeatArchetype::W4_InfantryPassenger);
+
     // 3. 解析并逐帧 SEH+TypeInfo 重校验本地士兵、血量、武器与 IK 组件（免疫阵亡切人与读档崩溃 A10）
     LiveSoldierPointers ptrs{};
-    const bool hasSoldier = ResolveLiveSoldierAndWeapon(g_cachedImgBase, input.frameTickCounter, ptrs);
+    const bool hasSoldier = ResolveLiveSoldierAndWeapon(
+        g_cachedImgBase,
+        input.frameTickCounter,
+        ptrs,
+        isW4PassengerFromCam ? earlyMounted.soldierEntity : 0);
     outState.validSoldier = hasSoldier;
     outState.localSoldierPtr = ptrs.soldier;
     outState.activeWeaponPtr = ptrs.activeWeapon;
@@ -9920,20 +10432,172 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
         outState.isAlive = true;
     }
 
+    // Wave 12: W4 步兵乘员/维修位（摩托挎斗/侦察车 3 号位/重轰炸机 4 号维修位）同时兼容 VehicleOrTurret3D 与 VeniceFPSCamera：
+    //   保持 inMountedWeapon=false、inVehiclePassenger6DoF=true，保留完整步兵 6DoF 枪械/护木/双骨 IK 与维修扳手，
+    //   同时导出车体三维姿态 mountBaseWorldMatrix、载具真实血量、人类席位掩码并封锁 3P 视角切换！
+    auto extractCamHorizYawTop = [](const XMFLOAT4X4& camM) noexcept -> float {
+        const float hLenSq = camM._31 * camM._31 + camM._33 * camM._33;
+        return (hLenSq > 1e-4f) ? std::atan2(camM._31, camM._33) : std::atan2(-camM._13, camM._11);
+    };
+    if (isW4PassengerFromCam) {
+        outState.seatArchetype           = VehicleSeatArchetype::W4_InfantryPassenger;
+        outState.inVehiclePassenger6DoF  = true;
+        outState.inMountedWeapon         = false;
+        outState.inVehicleDriver         = false;
+        outState.mountedEntryPtr         = earlyMounted.entryComp;
+        outState.currentEntryOrder       = earlyMounted.entryOrderNumber;
+        outState.humanEnterableSeatMask  = earlyMounted.humanEnterableSeatMask;
+        outState.humanEnterableSeatCount = earlyMounted.humanEnterableSeatCount;
+        outState.hasVehicleHealth        = earlyMounted.hasVehicleHealth;
+        outState.vehicleHealth           = earlyMounted.vehicleHealth;
+        outState.vehicleMaxHealth        = earlyMounted.vehicleMaxHealth;
+        if (earlyMounted.hasVehicleHullTransform || hasEffectiveIncomingCam) {
+            XMFLOAT4X4 w4Mat = earlyMounted.hasVehicleHullTransform
+                ? ConvertFrostbiteLinearToCameraMatrix(earlyMounted.vehicleHullTransform)
+                : effectiveIncomingCamMat;
+            if (hasEffectiveIncomingCam) {
+                w4Mat._41 = effectiveIncomingCamMat._41;
+                w4Mat._42 = effectiveIncomingCamMat._42;
+                w4Mat._43 = effectiveIncomingCamMat._43;
+                w4Mat._44 = 1.0f;
+            }
+            outState.mountBaseWorldMatrix  = w4Mat;
+            outState.hasMountHullTransform = true;
+            outState.hasVehicleFullAttitude = true;
+            outState.mountHullYawRad       = extractCamHorizYawTop(w4Mat);
+            outState.mountAnchorWorldPos   = XMFLOAT3(w4Mat._41, w4Mat._42, w4Mat._43);
+            ExtractPitchRollFromCameraMatrix(w4Mat, outState.vehicleHullPitchRad, outState.vehicleHullRollRad);
+        }
+        NativeContinuousSnapshot cont{};
+        if (TryReadNativeContinuous(cont)) {
+            cont.blockToggleCamera = true;
+            PublishNativeContinuous(cont);
+        }
+    } else if (effectiveCamKind == ActiveCameraKind::InfantryFirstPerson && hasSoldier && ptrs.localPlayer != 0) {
+        uintptr_t attachedVeh = 0;
+        if (SafeReadMem(ptrs.localPlayer + kOffAttachedControllableInPlayer, &attachedVeh, sizeof(attachedVeh)) &&
+            IsVehicleEntityObject(attachedVeh, g_cachedImgBase))
+        {
+            int32_t attEntryId = -1;
+            SafeReadMem(ptrs.localPlayer + kOffAttachedEntryIdInPlayer, &attEntryId, sizeof(attEntryId));
+
+            uintptr_t vehData = 0, compColl = 0, vehHc = 0;
+            std::string attVehCat, attVehType, attVehSid;
+            uint8_t attHeavyStat = 0;
+            if (SafeReadMem(attachedVeh + kOffVehicleDataInVehicle, &vehData, sizeof(vehData)) && IsValidUserPtr(vehData)) {
+                uintptr_t pCat = 0, pType = 0, pSid = 0;
+                if (SafeReadMem(vehData + kOffVehCategoryInVehData, &pCat, sizeof(pCat))) ReadSafeAsciiCString(pCat, attVehCat);
+                if (SafeReadMem(vehData + kOffVehTypeStrInVehData, &pType, sizeof(pType))) ReadSafeAsciiCString(pType, attVehType);
+                if (SafeReadMem(vehData + kOffVehNameSidInVehData, &pSid, sizeof(pSid))) ReadSafeAsciiCString(pSid, attVehSid);
+                SafeReadMem(vehData + kOffVehIsHeavyStationaryInVehData, &attHeavyStat, 1);
+            }
+
+            const bool isAttachedHorse =
+                ContainsCaseInsensitive(attVehCat, "horse") ||
+                ContainsCaseInsensitive(attVehType, "horse") ||
+                ContainsCaseInsensitive(attVehSid, "horse");
+            const bool isAttachedStationary =
+                IsStationaryVehicleMetadata(attVehCat, attVehType, attVehSid, attHeavyStat != 0);
+
+            if (isAttachedHorse) {
+                // 战马安全桩：绝不误归类为 W4_InfantryPassenger，不开全三维车体姿态、不封锁视角切换
+                outState.seatArchetype          = VehicleSeatArchetype::D5_CavalryRider_Stub;
+                outState.inVehiclePassenger6DoF = false;
+                outState.hasVehicleFullAttitude = false;
+                outState.currentEntryOrder      = 0;
+                outState.hasVehicleHealth = ReadVehicleHullHealth(
+                    attachedVeh, vehData, 0, g_cachedImgBase,
+                    outState.vehicleHealth, outState.vehicleMaxHealth);
+            } else if (!isAttachedStationary && attEntryId > 0 && attEntryId < 8) {
+                outState.seatArchetype          = VehicleSeatArchetype::W4_InfantryPassenger;
+                outState.inVehiclePassenger6DoF = true;
+                outState.currentEntryOrder      = attEntryId;
+
+                uint8_t seatMask = static_cast<uint8_t>(1u << attEntryId);
+                XMFLOAT4X4 hullFb{};
+                bool hasHull = false;
+                if (SafeReadMem(attachedVeh + kOffCompCollInEntity, &compColl, sizeof(compColl)) && IsValidUserPtr(compColl)) {
+                    hasHull = ReadVehicleHullWorldTransform(attachedVeh, compColl, g_cachedImgBase, hullFb);
+                    uint8_t totalCount = 0;
+                    if (!SafeReadMem(compColl + 0x09, &totalCount, 1) || totalCount == 0) {
+                        SafeReadMem(compColl + 0x08, &totalCount, 1);
+                    }
+                    for (int idx = 0; idx < static_cast<int>(totalCount); ++idx) {
+                        uintptr_t comp = 0;
+                        if (!SafeReadMem(compColl + 0x20 + static_cast<size_t>(idx) * 0x20, &comp, sizeof(comp)) ||
+                            !IsValidUserPtr(comp) || (comp & 0x7) != 0)
+                        {
+                            continue;
+                        }
+                        if (!vehHc && IsVehicleHealthComponentObject(comp, g_cachedImgBase)) {
+                            vehHc = comp;
+                        }
+                        if (IsMountedEntryObject(comp, g_cachedImgBase)) {
+                            uintptr_t eData = 0;
+                            int32_t eOrder = -1;
+                            uint8_t forbidden = 0;
+                            if (SafeReadMem(comp + kOffEntryDataInEntry, &eData, sizeof(eData)) && IsValidUserPtr(eData) &&
+                                SafeReadMem(eData + kOffEntryOrderInEntryData, &eOrder, sizeof(eOrder)) &&
+                                eOrder >= 0 && eOrder < 8)
+                            {
+                                SafeReadMem(eData + kOffEntryForbiddenForHuman, &forbidden, 1);
+                                if (forbidden == 0) {
+                                    seatMask |= static_cast<uint8_t>(1u << eOrder);
+                                }
+                                if (eOrder == outState.currentEntryOrder && outState.mountedEntryPtr == 0) {
+                                    outState.mountedEntryPtr = comp;
+                                }
+                            }
+                        }
+                    }
+                }
+                outState.humanEnterableSeatMask  = seatMask;
+                outState.humanEnterableSeatCount = CountHumanEnterableSeats(seatMask);
+                outState.hasVehicleHealth = ReadVehicleHullHealth(
+                    attachedVeh, vehData, vehHc, g_cachedImgBase,
+                    outState.vehicleHealth, outState.vehicleMaxHealth);
+                if (hasHull || hasEffectiveIncomingCam) {
+                    XMFLOAT4X4 w4Mat = hasHull ? ConvertFrostbiteLinearToCameraMatrix(hullFb) : effectiveIncomingCamMat;
+                    if (hasEffectiveIncomingCam) {
+                        w4Mat._41 = effectiveIncomingCamMat._41;
+                        w4Mat._42 = effectiveIncomingCamMat._42;
+                        w4Mat._43 = effectiveIncomingCamMat._43;
+                        w4Mat._44 = 1.0f;
+                    }
+                    outState.mountBaseWorldMatrix   = w4Mat;
+                    outState.hasMountHullTransform  = true;
+                    outState.hasVehicleFullAttitude = hasHull;
+                    outState.mountHullYawRad        = extractCamHorizYawTop(w4Mat);
+                    outState.mountAnchorWorldPos    = XMFLOAT3(w4Mat._41, w4Mat._42, w4Mat._43);
+                    if (hasHull) {
+                        ExtractPitchRollFromCameraMatrix(w4Mat, outState.vehicleHullPitchRad, outState.vehicleHullRollRad);
+                    }
+                }
+                NativeContinuousSnapshot cont{};
+                if (TryReadNativeContinuous(cont)) {
+                    cont.blockToggleCamera = true;
+                    PublishNativeContinuous(cont);
+                }
+            }
+        }
+    }
+
     // 3b. 菜单安全 UISettings::DrawEnable (+0x48) 策略：
-    //     仅在 VR 激活 + 步兵第一人称 + 本地存活士兵有效 + 未按 X 键查看 HUD + Win32 鼠标光标不可见时才隐藏原版 2D HUD；
-    //     主菜单、ESC 暂停菜单（光标可见）、大地图、过场/阵亡引言、载具内一律立即恢复 UISettings::DrawEnable = 1！
-    const bool cursorVisible = IsWin32MouseCursorVisibleInternal();
+    //     仅在 VR 激活 + (步兵第一人称存活 或 W4 步兵乘员位) + 未按 X 键查看 HUD + 游戏内归属鼠标光标不可见时才隐藏原版 2D HUD；
+    //     主菜单、ESC 暂停菜单（BF1 归属光标可见）、大地图、过场/阵亡引言、未接管载具一律立即恢复原版 HUD！
+    const bool cursorVisible = IsInGameMenuCursorActiveForTrackedWindow();
     const bool keepMortarMinimapGrace = (g_mortarRuntime.latchedAnchor && g_mortarRuntime.entryGraceTimerSec > 0.0f);
     const bool shouldHideHud = ShouldHideVanillaHud(
         input.vrActive,
         effectiveCamKind,
         hasSoldier && outState.isAlive,
         input.allowVanillaHudPeek,
-        cursorVisible);
+        cursorVisible,
+        isW4PassengerFromCam,
+        false);
     if (shouldHideHud) {
         outState.vanillaHudHidden = SetVanillaHudDrawEnable(false, keepMortarMinimapGrace);
-    } else {
+    } else if (effectiveCamKind == ActiveCameraKind::InfantryFirstPerson || isW4PassengerFromCam) {
         RestoreVanillaHudDrawEnable();
         outState.vanillaHudHidden = false;
     }
@@ -10227,9 +10891,9 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
         bf1vr::Log(oss.str());
     }
 
-    // 若为强制运镜/阵亡/载具与固定武器相机，步兵手持武器逻辑退出；
-    // 若为 Wave 4 固定武器或载具非驾驶炮手位 (VehicleOrTurret3D)，则进入零代码补丁炮手位接管分支！
-    if (effectiveCamKind != ActiveCameraKind::InfantryFirstPerson) {
+    // 若为强制运镜/阵亡/载具与固定武器相机（不含 W4 步兵乘员位），步兵手持武器逻辑退出；
+    // 若为 Phase 1 固定武器或全量陆海空悬停载具席位 (W1-W3 / D1-D3)，则进入零代码补丁载具/炮手位接管分支！
+    if (effectiveCamKind != ActiveCameraKind::InfantryFirstPerson && !isW4PassengerFromCam) {
         const bool keepAnt1ForMounted = (effectiveCamKind == ActiveCameraKind::VehicleOrTurret3D);
         UninstallInfantryShadowVTables(keepAnt1ForMounted);
         RestoreExtraWeaponOverrides();
@@ -10252,20 +10916,14 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
         }
         m_wasBarrelBlocked = false;
 
-        LiveMountedWeaponPointers mounted{};
-        const bool hasMounted =
-            (effectiveCamKind == ActiveCameraKind::VehicleOrTurret3D) &&
-            ResolveLiveMountedFromActiveCamera(
-                g_cachedImgBase,
-                camDetails.activeCameraPtr,
-                mounted,
-                g_mountedSeatLiveness) &&
-            mounted.isGunnerSeat;
+        const LiveMountedWeaponPointers& mounted = earlyMounted;
+        const bool hasMounted = hasEarlyMounted && mounted.isGunnerSeat;
 
         if (!hasMounted) {
             UninstallMountedCwcShadowVTable();
             UninstallAnt1Sub50ShadowVTable();
             UninstallAnt3Sub50ShadowVTable();
+            ReleaseVehicleSyntheticKeys();
             if (m_savedOverrides.mountedCamDataPatched && IsValidUserPtr(m_savedOverrides.mountedCamCompDataPtr)) {
                 if (FrostbiteTypeProbe::ResolveObjectInfoDataRva(m_savedOverrides.mountedCamCompDataPtr) == kInfoRvaCameraCompData) {
                     SafeWriteByte(m_savedOverrides.mountedCamCompDataPtr + kOffAltViewEnabledInCamCompData, m_savedOverrides.origMountedAltViewEnabled);
@@ -10273,12 +10931,45 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
                 m_savedOverrides.mountedCamDataPatched = false;
                 m_savedOverrides.mountedCamCompDataPtr = 0;
             }
+            if (m_savedOverrides.mountedAltViewLockPatched && IsValidUserPtr(m_savedOverrides.mountedAltViewDataPtr)) {
+                if (FrostbiteTypeProbe::ResolveObjectInfoDataRva(m_savedOverrides.mountedAltViewDataPtr) == kInfoRvaAltCameraViewData) {
+                    SafeWriteByte(m_savedOverrides.mountedAltViewDataPtr + kOffAltViewLockMesh, m_savedOverrides.origAltViewLockMesh);
+                }
+                m_savedOverrides.mountedAltViewLockPatched = false;
+                m_savedOverrides.mountedAltViewDataPtr = 0;
+            }
+            if (m_savedOverrides.mountedRegViewLockPatched && IsValidUserPtr(m_savedOverrides.mountedRegViewCamDataPtr)) {
+                if (FrostbiteTypeProbe::ResolveObjectInfoDataRva(m_savedOverrides.mountedRegViewCamDataPtr) == kInfoRvaCameraCompData) {
+                    SafeWriteByte(m_savedOverrides.mountedRegViewCamDataPtr + kOffRegViewLockMeshInCamCompData, m_savedOverrides.origRegViewLockMesh);
+                }
+                m_savedOverrides.mountedRegViewLockPatched = false;
+                m_savedOverrides.mountedRegViewCamDataPtr = 0;
+            }
             if (m_savedOverrides.aimingDataPatched && IsValidUserPtr(m_savedOverrides.aimingDataPtr)) {
                 if (FrostbiteTypeProbe::ResolveObjectInfoDataRva(m_savedOverrides.aimingDataPtr) == kInfoRvaAimingSimData) {
                     SafeWriteByte(m_savedOverrides.aimingDataPtr + kOffAimDataUpdateCameraFov, m_savedOverrides.origUpdateCameraFov);
                 }
                 m_savedOverrides.aimingDataPatched = false;
                 m_savedOverrides.aimingDataPtr = 0;
+            }
+            RestoreVanillaHudDrawEnable();
+            outState.vanillaHudHidden = false;
+            if (hasEarlyMounted &&
+                (mounted.seatArchetype == VehicleSeatArchetype::D4_FixedWingPilot_Stub ||
+                 mounted.seatArchetype == VehicleSeatArchetype::D5_CavalryRider_Stub))
+            {
+                // Phase 1 安全桩：准确上报 D4 固定翼飞行员 / D5 战马骑兵原型与只读遥测，绝不误入 isStationaryMount 或 inMountedWeapon！
+                outState.seatArchetype           = mounted.seatArchetype;
+                outState.currentEntryOrder       = mounted.entryOrderNumber;
+                outState.humanEnterableSeatMask  = mounted.humanEnterableSeatMask;
+                outState.humanEnterableSeatCount = mounted.humanEnterableSeatCount;
+                outState.hasVehicleHealth        = mounted.hasVehicleHealth;
+                outState.vehicleHealth           = mounted.vehicleHealth;
+                outState.vehicleMaxHealth        = mounted.vehicleMaxHealth;
+                outState.isStationaryMount       = false;
+                outState.inMountedWeapon         = false;
+                outState.inVehicleDriver         = false;
+                outState.hasVehicleFullAttitude  = false;
             }
             g_hasMountedSmoothedFwd = false;
             g_lastMountedEntryPtr = 0;
@@ -10318,34 +11009,78 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
             return;
         }
 
-        // ---- Wave 4 / 4.2 / 4.3 / 4.4 / 5: 固定武器 / 载具非驾驶炮手位实时接管 ----
+        // ---- Wave 4 / 5 / 12: Phase 1 全量载具驾驶位 (D1-D3) 与固定/载具武器炮手位 (W1-W3) 实时接管 ----
         g_grenadeHmdAimTimerSec = 0.0f;
         g_infantryRecoil = InfantryRecoilSpringState{};
-        outState.inMountedWeapon              = true;
+        const bool isDriverArchetype =
+            (mounted.seatArchetype == VehicleSeatArchetype::D1_TransportDriver ||
+             mounted.seatArchetype == VehicleSeatArchetype::D2_CombatDriver ||
+             mounted.seatArchetype == VehicleSeatArchetype::D3_HoverAirshipPilot);
+        outState.seatArchetype                = mounted.seatArchetype;
+        outState.inVehicleDriver              = isDriverArchetype;
+        outState.inHoverAirshipPilot          = (mounted.seatArchetype == VehicleSeatArchetype::D3_HoverAirshipPilot);
+        outState.inMountedWeapon              = !isDriverArchetype;
+        outState.inVehiclePassenger6DoF       = false;
+        outState.airshipBombSlotActive        = mounted.airshipBombSlotActive;
         outState.isMountedWeaponDamped        = mounted.isDamped;
         outState.mountedWeaponHasOpticalScope = mounted.hasOpticalScope;
         outState.mountedHasRealOpticalMask    = (mounted.altViewMeshPtr != 0) || (mounted.altViewMaskBlueprintPtr != 0);
-        outState.mountedOpticalScopeActive    = mounted.hasOpticalScope && input.opticalScopeActive;
+        outState.vehicleOpticalZoomFovDeg     = mounted.altViewFovDeg;
+        outState.vehicleOpticalSightShape     = ClassifyVehicleOpticalSightShape(
+            mounted.seatArchetype,
+            mounted.hasOpticalScope || outState.inHoverAirshipPilot,
+            mounted.altViewFovDeg,
+            mounted.vehTypeStr.c_str(),
+            mounted.activeWeaponDmgName.c_str(),
+            outState.airshipBombSlotActive);
+        outState.mountedOpticalScopeActive    =
+            (mounted.hasOpticalScope && input.opticalScopeActive) ||
+            (outState.inHoverAirshipPilot && input.airshipDownwardBombSightActive);
         // Wave 4.4: 仅开放式无阻尼固定机枪在瞄具旁 3D 锚定 HUD；全部载具席位与阻尼重炮一律切至 HMD 右下甜区悬浮 HUD！
         outState.mountedWeaponMeshVisible     = mounted.isStationary && !mounted.isDamped;
         outState.isStationaryMount            = mounted.isStationary;
         outState.mountedHasMultipleWeapons    = mounted.mountedHasMultipleWeapons;
         outState.mountedActiveWeaponSlot      = mounted.mountedActiveWeaponSlot;
         outState.mountedEntryPtr              = mounted.entryComp;
+        outState.currentEntryOrder            = mounted.entryOrderNumber;
+        outState.humanEnterableSeatMask       = mounted.humanEnterableSeatMask;
+        outState.humanEnterableSeatCount      = mounted.humanEnterableSeatCount;
+        outState.hasVehicleHealth             = mounted.hasVehicleHealth;
+        outState.vehicleHealth                = mounted.vehicleHealth;
+        outState.vehicleMaxHealth             = mounted.vehicleMaxHealth;
+        outState.vehicleSlotCount             = mounted.vehicleSlotCount;
+        for (int si = 0; si < 4; ++si) {
+            std::memcpy(outState.vehicleSlotLabels[si], mounted.vehicleSlotLabels[si], sizeof(outState.vehicleSlotLabels[si]));
+        }
+        {
+            const bool isNoSelfRepairTransport =
+                ContainsCaseInsensitive(mounted.vehTypeStr, "scoutcar") ||
+                ContainsCaseInsensitive(mounted.vehTypeStr, "m30") ||
+                ContainsCaseInsensitive(mounted.vehTypeStr, "kft") ||
+                ContainsCaseInsensitive(mounted.vehTypeStr, "37-95") ||
+                ContainsCaseInsensitive(mounted.vehTypeStr, "motorcycle") ||
+                ContainsCaseInsensitive(mounted.vehTypeStr, "mc18") ||
+                ContainsCaseInsensitive(mounted.vehTypeStr, "sidecar");
+            outState.vehicleCanSelfRepair =
+                isDriverArchetype &&
+                !mounted.isStationary &&
+                !isNoSelfRepairTransport &&
+                (mounted.canBeRepaired || mounted.seatArchetype == VehicleSeatArchetype::D2_CombatDriver);
+        }
         outState.validWeapon                  = (mounted.weaponComp != 0 || mounted.clientWeapon != 0);
         outState.isAlive                      = true;
         outState.weaponClass                  =
             (mounted.activeWeaponIsCannon || (mounted.isDamped && !mounted.mountedHasMultipleWeapons))
                 ? WeaponHapticClass::Shotgun
                 : WeaponHapticClass::LMG;
-        FormatMountedFireTypeLabel(
+        FormatVehicleSlotLabel(
             mounted.activeWeaponDmgName.c_str(),
             mounted.activeWeaponIsCannon,
             mounted.isStationary,
             outState.mountedFireTypeLabel);
         g_latestMountedActiveSlot.store(mounted.mountedActiveWeaponSlot, std::memory_order_release);
 
-        // Wave 5.1: 切弹种已改由 VRGamePresenter 单一权威幂等 IdkKey::Num1/Num2 直发，严禁看门狗秘密二次补发！
+        // Wave 5.1: 切弹种已改由 VRGamePresenter 单一权威幂等 IdkKey::Num1..4 直发，严禁看门狗秘密二次补发！
         {
             std::lock_guard<std::mutex> lock(g_switchWatchdogMutex);
             g_switchWatchdogPending = false;
@@ -10369,13 +11104,23 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
             outState.ammoMagCapacity = mounted.magCapacity;
         }
 
-        const bool isDeployedMortar = IsDeployedMortarMetadata(
-            mounted.vehTypeStr.c_str(),
-            mounted.vehNameSid.c_str(),
-            mounted.activeWeaponDmgName.c_str());
-        outState.inDeployedMortar = isDeployedMortar;
+        const bool isSupportMortar =
+            mounted.isStationary &&
+            IsDeployedMortarMetadata(
+                mounted.vehTypeStr.c_str(),
+                mounted.vehNameSid.c_str(),
+                mounted.activeWeaponDmgName.c_str()) &&
+            !ContainsCaseInsensitive(mounted.vehTypeStr, "bl9") &&
+            !ContainsCaseInsensitive(mounted.vehTypeStr, "ru_dago");
+        const bool isIndirectArtillery =
+            mounted.activeWeaponIsIndirectFire ||
+            isSupportMortar ||
+            (mounted.seatArchetype == VehicleSeatArchetype::W3_IndirectArtillery);
+        outState.inDeployedMortar    = isSupportMortar;
+        outState.inIndirectArtillery = isIndirectArtillery;
 
-        // 4-1. HUD 策略：开放照门炮手位隐藏原版全屏 2D HUD（支援兵迫击炮单独放行 4 项 Minimap 供 3D 悬空战术地图重投影！）
+        // 4-1. Wave 12 HUD 策略：全部 Phase 1 载具/固定武器（含光学开镜态，杜绝 20 项平面 2D HUD 泄漏！）隐藏原版 2D HUD；
+        //      凡支援兵迫击炮或任意 W3/D2 曲射火炮（BL9.2/305mm/无畏舰/装甲列车/迫击炮车/Mark V 迫击炮槽）均放行 4 项 Minimap 供 3D 512x512 战术地图圆盘重投影！
         const bool hideHudMounted = ShouldHideVanillaHud(
             input.vrActive,
             effectiveCamKind,
@@ -10385,14 +11130,15 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
             true,
             outState.mountedOpticalScopeActive);
         if (hideHudMounted) {
-            outState.vanillaHudHidden = SetVanillaHudDrawEnable(false, isDeployedMortar);
+            outState.vanillaHudHidden = SetVanillaHudDrawEnable(false, isSupportMortar || isIndirectArtillery);
         } else {
             RestoreVanillaHudDrawEnable();
             outState.vanillaHudHidden = false;
         }
 
-        // 4-2. 开放照门禁用引擎 22° FOV 强缩；光学瞄具恢复 AlternateViewEnabled 与 UpdateCameraFOV 供左扳机开镜
-        if (!mounted.hasOpticalScope) {
+        // 4-2. 开放照门禁用引擎 22° FOV 强缩；光学瞄具/D3 飞艇恢复 AlternateViewEnabled 与 UpdateCameraFOV 供左扳机/低头投弹镜开镜
+        const bool allowEngineAltView = mounted.hasOpticalScope || outState.inHoverAirshipPilot;
+        if (!allowEngineAltView) {
             if (mounted.aimingSimData) {
                 if (!m_savedOverrides.aimingDataPatched || m_savedOverrides.aimingDataPtr != mounted.aimingSimData) {
                     if (m_savedOverrides.aimingDataPatched && IsValidUserPtr(m_savedOverrides.aimingDataPtr)) {
@@ -10434,11 +11180,51 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
             }
         }
 
-        // 4-3. Wave 4.3 地平线绝对水平锁定基底：
-        //   - 右摇杆重炮席位 (isDamped == true，如 Mark V 侧炮 / FK96)：跟随炮口观察相机水平偏航（地平线绝对水平，炮口自然随右摇杆平滑转动）；
-        //   - 有 ClientAimEntity 的开放三脚架 (hasMountBase)：锁定 m_baseTransform (+0x100) 水平偏航；
-        //   - 无 ClientAimEntity 的载具纯机枪席位 (!isDamped && !hasMountBase，如 Mark V 3/4 号舱侧机枪)：
-        //     锁定 ClientVehicleEntity 车体水平偏航 + 进座瞬时局部炮口朝向偏置，确保手柄挥动枪管绝不导致头显自旋，且坦克转向时视角自然随车体转动！
+        // 4-2b. Wave 12: 抑制 AlternateView & RegularView 的 LockMeshToRenderView，防止载具光学分划板/观察缝网格随 HMD 歪头倾转！
+        if (mounted.altViewData) {
+            if (!m_savedOverrides.mountedAltViewLockPatched || m_savedOverrides.mountedAltViewDataPtr != mounted.altViewData) {
+                if (m_savedOverrides.mountedAltViewLockPatched && IsValidUserPtr(m_savedOverrides.mountedAltViewDataPtr)) {
+                    if (FrostbiteTypeProbe::ResolveObjectInfoDataRva(m_savedOverrides.mountedAltViewDataPtr) == kInfoRvaAltCameraViewData) {
+                        SafeWriteByte(m_savedOverrides.mountedAltViewDataPtr + kOffAltViewLockMesh, m_savedOverrides.origAltViewLockMesh);
+                    }
+                }
+                uint8_t origLock = 0;
+                if (SafeReadMem(mounted.altViewData + kOffAltViewLockMesh, &origLock, 1)) {
+                    m_savedOverrides.mountedAltViewDataPtr = mounted.altViewData;
+                    m_savedOverrides.origAltViewLockMesh = origLock;
+                    m_savedOverrides.mountedAltViewLockPatched = true;
+                }
+            }
+            SafeWriteByte(mounted.altViewData + kOffAltViewLockMesh, 0);
+        } else if (m_savedOverrides.mountedAltViewLockPatched && IsValidUserPtr(m_savedOverrides.mountedAltViewDataPtr)) {
+            if (FrostbiteTypeProbe::ResolveObjectInfoDataRva(m_savedOverrides.mountedAltViewDataPtr) == kInfoRvaAltCameraViewData) {
+                SafeWriteByte(m_savedOverrides.mountedAltViewDataPtr + kOffAltViewLockMesh, m_savedOverrides.origAltViewLockMesh);
+            }
+            m_savedOverrides.mountedAltViewLockPatched = false;
+            m_savedOverrides.mountedAltViewDataPtr = 0;
+        }
+        if (mounted.cameraCompData) {
+            if (!m_savedOverrides.mountedRegViewLockPatched || m_savedOverrides.mountedRegViewCamDataPtr != mounted.cameraCompData) {
+                if (m_savedOverrides.mountedRegViewLockPatched && IsValidUserPtr(m_savedOverrides.mountedRegViewCamDataPtr)) {
+                    if (FrostbiteTypeProbe::ResolveObjectInfoDataRva(m_savedOverrides.mountedRegViewCamDataPtr) == kInfoRvaCameraCompData) {
+                        SafeWriteByte(m_savedOverrides.mountedRegViewCamDataPtr + kOffRegViewLockMeshInCamCompData, m_savedOverrides.origRegViewLockMesh);
+                    }
+                }
+                uint8_t origRegLock = 0;
+                if (SafeReadMem(mounted.cameraCompData + kOffRegViewLockMeshInCamCompData, &origRegLock, 1)) {
+                    m_savedOverrides.mountedRegViewCamDataPtr = mounted.cameraCompData;
+                    m_savedOverrides.origRegViewLockMesh = origRegLock;
+                    m_savedOverrides.mountedRegViewLockPatched = true;
+                }
+            }
+            SafeWriteByte(mounted.cameraCompData + kOffRegViewLockMeshInCamCompData, 0);
+        }
+
+        // 4-3. Wave 4.3 / 12 全三维姿态与水平基准基底 (OpenXR/相机约定: row0=+Right, row1=+Up, row2=+Back/-Fwd):
+        //   - 固定阵地武器 (isStationary==true)：保持严格水平地平线锁定 (hasVehicleFullAttitude=false)；
+        //   - 移动运输/飞艇主驾 (D1/D3)：锁定车体完整三维姿态 (vehicleHullTransform -> Camera 基底)，解耦鼠标自由观望漂移；
+        //   - 移动重型炮塔/主战坦克驾驶位 (D2/W2/W3)：使用 1P 炮塔相机完整三维姿态（自动包含车体纵坡俯仰+侧倾+炮塔偏航，并兼容普季洛夫 2 号槽 180° 后炮塔翻转）；
+        //   - 移动敞开机枪炮手位 (W1)：锁定炮座/车体完整三维姿态 + 进座偏置，彻底解耦自由枪管挥动！
         auto extractCamHorizYaw = [](const XMFLOAT4X4& camM) noexcept -> float {
             const float hLenSq = camM._31 * camM._31 + camM._33 * camM._33;
             return (hLenSq > 1e-4f) ? std::atan2(camM._31, camM._33) : std::atan2(-camM._13, camM._11);
@@ -10447,35 +11233,154 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
             const float hLenSq = fbM._31 * fbM._31 + fbM._33 * fbM._33;
             return (hLenSq > 1e-4f) ? std::atan2(-fbM._31, -fbM._33) : std::atan2(fbM._13, -fbM._11);
         };
+        auto makeFlatCamMat = [](float yawRad, const XMFLOAT3& pos) noexcept -> XMFLOAT4X4 {
+            XMFLOAT4X4 m{};
+            XMStoreFloat4x4(&m, XMMatrixRotationY(yawRad));
+            m._41 = pos.x; m._42 = pos.y; m._43 = pos.z; m._44 = 1.0f;
+            return m;
+        };
 
-        if (mounted.isDamped && hasEffectiveIncomingCam) {
-            outState.hasMountHullTransform = true;
-            outState.mountHullYawRad       = extractCamHorizYaw(effectiveIncomingCamMat);
-            outState.mountAnchorWorldPos   = XMFLOAT3(
-                effectiveIncomingCamMat._41, effectiveIncomingCamMat._42, effectiveIncomingCamMat._43);
-        } else if (mounted.hasMountBase) {
-            outState.hasMountHullTransform = true;
-            outState.mountHullYawRad       = extractFbLinHorizYaw(mounted.mountBaseTransform);
-            outState.mountAnchorWorldPos   = XMFLOAT3(
-                mounted.mountBaseTransform._41, mounted.mountBaseTransform._42, mounted.mountBaseTransform._43);
-        } else if (mounted.hasVehicleHullTransform) {
-            const float hullYaw = extractFbLinHorizYaw(mounted.vehicleHullTransform);
-            if (!g_hasMountedSeatHullYawOffset || g_mountedSeatHullOffsetEntry != mounted.entryComp) {
-                const float initCamYaw = hasEffectiveIncomingCam ? extractCamHorizYaw(effectiveIncomingCamMat) : hullYaw;
-                g_mountedSeatHullYawOffsetRad = WrapAngleSignedPi(initCamYaw - hullYaw);
-                g_mountedSeatHullOffsetEntry  = mounted.entryComp;
-                g_hasMountedSeatHullYawOffset = true;
+        const bool isPutilovDriver =
+            (mounted.seatArchetype == VehicleSeatArchetype::D2_CombatDriver) &&
+            IsPutilovGarfordVehicle(mounted.vehTypeStr.c_str(), mounted.vehNameSid.c_str());
+        const bool isPutilovRearCannonActive =
+            isPutilovDriver &&
+            (mounted.mountedActiveWeaponSlot == 1 || mounted.activeWeaponIsCannon);
+
+        if (mounted.isStationary) {
+            if (mounted.isDamped && hasEffectiveIncomingCam) {
+                outState.hasMountHullTransform = true;
+                outState.mountHullYawRad       = extractCamHorizYaw(effectiveIncomingCamMat);
+                outState.mountAnchorWorldPos   = XMFLOAT3(
+                    effectiveIncomingCamMat._41, effectiveIncomingCamMat._42, effectiveIncomingCamMat._43);
+            } else if (mounted.hasMountBase) {
+                outState.hasMountHullTransform = true;
+                outState.mountHullYawRad       = extractFbLinHorizYaw(mounted.mountBaseTransform);
+                outState.mountAnchorWorldPos   = XMFLOAT3(
+                    mounted.mountBaseTransform._41, mounted.mountBaseTransform._42, mounted.mountBaseTransform._43);
+            } else if (mounted.hasVehicleHullTransform) {
+                outState.hasMountHullTransform = true;
+                outState.mountHullYawRad       = extractFbLinHorizYaw(mounted.vehicleHullTransform);
+                outState.mountAnchorWorldPos   = hasEffectiveIncomingCam
+                    ? XMFLOAT3(effectiveIncomingCamMat._41, effectiveIncomingCamMat._42, effectiveIncomingCamMat._43)
+                    : XMFLOAT3(mounted.vehicleHullTransform._41, mounted.vehicleHullTransform._42, mounted.vehicleHullTransform._43);
+            } else if (hasEffectiveIncomingCam) {
+                outState.hasMountHullTransform = true;
+                outState.mountHullYawRad       = extractCamHorizYaw(effectiveIncomingCamMat);
+                outState.mountAnchorWorldPos   = XMFLOAT3(
+                    effectiveIncomingCamMat._41, effectiveIncomingCamMat._42, effectiveIncomingCamMat._43);
             }
-            outState.hasMountHullTransform = true;
-            outState.mountHullYawRad       = WrapAngleSignedPi(hullYaw + g_mountedSeatHullYawOffsetRad);
-            outState.mountAnchorWorldPos   = hasEffectiveIncomingCam
-                ? XMFLOAT3(effectiveIncomingCamMat._41, effectiveIncomingCamMat._42, effectiveIncomingCamMat._43)
-                : XMFLOAT3(mounted.vehicleHullTransform._41, mounted.vehicleHullTransform._42, mounted.vehicleHullTransform._43);
-        } else if (hasEffectiveIncomingCam) {
-            outState.hasMountHullTransform = true;
-            outState.mountHullYawRad       = extractCamHorizYaw(effectiveIncomingCamMat);
-            outState.mountAnchorWorldPos   = XMFLOAT3(
-                effectiveIncomingCamMat._41, effectiveIncomingCamMat._42, effectiveIncomingCamMat._43);
+            outState.hasVehicleFullAttitude = false;
+            outState.mountBaseWorldMatrix   = makeFlatCamMat(outState.mountHullYawRad, outState.mountAnchorWorldPos);
+            outState.vehicleHullPitchRad    = 0.0f;
+            outState.vehicleHullRollRad     = 0.0f;
+        } else if (mounted.seatArchetype == VehicleSeatArchetype::D1_TransportDriver ||
+                   mounted.seatArchetype == VehicleSeatArchetype::D3_HoverAirshipPilot)
+        {
+            XMFLOAT4X4 basisMat = mounted.hasVehicleHullTransform
+                ? ConvertFrostbiteLinearToCameraMatrix(mounted.vehicleHullTransform)
+                : (hasEffectiveIncomingCam ? effectiveIncomingCamMat : MakeIdentityFloat4x4());
+            if (hasEffectiveIncomingCam) {
+                basisMat._41 = effectiveIncomingCamMat._41;
+                basisMat._42 = effectiveIncomingCamMat._42;
+                basisMat._43 = effectiveIncomingCamMat._43;
+                basisMat._44 = 1.0f;
+            }
+            outState.hasMountHullTransform  = (mounted.hasVehicleHullTransform || hasEffectiveIncomingCam);
+            outState.hasVehicleFullAttitude = outState.hasMountHullTransform;
+            outState.mountBaseWorldMatrix   = basisMat;
+            outState.mountHullYawRad        = extractCamHorizYaw(basisMat);
+            outState.mountAnchorWorldPos    = XMFLOAT3(basisMat._41, basisMat._42, basisMat._43);
+            ExtractPitchRollFromCameraMatrix(basisMat, outState.vehicleHullPitchRad, outState.vehicleHullRollRad);
+        } else if (mounted.isDamped) {
+            // Wave 12 防晕铁律：移动阻尼炮塔/主战坦克必须以真实车体三维平面 (hullCam) 叠加炮塔水平方位角合成 mountBaseWorldMatrix，
+            // 严禁把高仰角炮管俯仰 (+45°..+85° AA/主炮) 直接喂入 VR 地平线或 vehicleHullPitchRad！
+            XMFLOAT4X4 basisMat = MakeIdentityFloat4x4();
+            bool hasBasis = false;
+            bool hasFull3DHull = false;
+            if (mounted.hasVehicleHullTransform) {
+                const XMFLOAT4X4 hullCam = ConvertFrostbiteLinearToCameraMatrix(mounted.vehicleHullTransform);
+                if (hasEffectiveIncomingCam) {
+                    basisMat = ComposeHullAttitudeWithTurretAzimuth(
+                        hullCam,
+                        effectiveIncomingCamMat,
+                        isPutilovDriver,
+                        isPutilovRearCannonActive);
+                } else {
+                    basisMat = ComputePutilovRearTurretMountBase(
+                        hullCam,
+                        isPutilovDriver,
+                        isPutilovRearCannonActive);
+                }
+                hasBasis = true;
+                hasFull3DHull = true;
+                ExtractPitchRollFromCameraMatrix(hullCam, outState.vehicleHullPitchRad, outState.vehicleHullRollRad);
+            } else if (hasEffectiveIncomingCam) {
+                // 极少数未读到车体矩阵的兜底：严格剥离炮管俯仰/滚转，仅保留水平方位角，防止炮管抬高倾转地平线！
+                const float flatYaw = extractCamHorizYaw(effectiveIncomingCamMat);
+                const XMFLOAT3 camPos(
+                    effectiveIncomingCamMat._41,
+                    effectiveIncomingCamMat._42,
+                    effectiveIncomingCamMat._43);
+                basisMat = makeFlatCamMat(flatYaw, camPos);
+                hasBasis = true;
+                hasFull3DHull = false;
+                outState.vehicleHullPitchRad = 0.0f;
+                outState.vehicleHullRollRad  = 0.0f;
+            }
+            outState.hasMountHullTransform  = hasBasis;
+            outState.hasVehicleFullAttitude = hasFull3DHull;
+            outState.mountBaseWorldMatrix   = basisMat;
+            outState.mountHullYawRad        = hasBasis ? extractCamHorizYaw(basisMat) : 0.0f;
+            outState.mountAnchorWorldPos    = XMFLOAT3(basisMat._41, basisMat._42, basisMat._43);
+        } else {
+            // 移动载具 W1 敞开枢轴机枪：严格解耦枪管摆动，以炮座/车体三维姿态为基底
+            XMFLOAT4X4 basisMat = MakeIdentityFloat4x4();
+            bool hasBasis = false;
+            if (mounted.hasMountBase) {
+                basisMat = ConvertFrostbiteLinearToCameraMatrix(mounted.mountBaseTransform);
+                if (hasEffectiveIncomingCam) {
+                    basisMat._41 = effectiveIncomingCamMat._41;
+                    basisMat._42 = effectiveIncomingCamMat._42;
+                    basisMat._43 = effectiveIncomingCamMat._43;
+                    basisMat._44 = 1.0f;
+                }
+                hasBasis = true;
+            } else if (mounted.hasVehicleHullTransform) {
+                const float hullYaw = extractFbLinHorizYaw(mounted.vehicleHullTransform);
+                if (!g_hasMountedSeatHullYawOffset || g_mountedSeatHullOffsetEntry != mounted.entryComp) {
+                    const float initCamYaw = hasEffectiveIncomingCam ? extractCamHorizYaw(effectiveIncomingCamMat) : hullYaw;
+                    g_mountedSeatHullYawOffsetRad = WrapAngleSignedPi(initCamYaw - hullYaw);
+                    g_mountedSeatHullOffsetEntry  = mounted.entryComp;
+                    g_hasMountedSeatHullYawOffset = true;
+                }
+                const XMFLOAT4X4 hullCam = ConvertFrostbiteLinearToCameraMatrix(mounted.vehicleHullTransform);
+                const XMMATRIX rotSeatY = XMMatrixRotationY(g_mountedSeatHullYawOffsetRad);
+                XMMATRIX seatMat = XMMatrixMultiply(rotSeatY, LoadAffineLinearTransform(hullCam));
+                XMStoreFloat4x4(&basisMat, seatMat);
+                if (hasEffectiveIncomingCam) {
+                    basisMat._41 = effectiveIncomingCamMat._41;
+                    basisMat._42 = effectiveIncomingCamMat._42;
+                    basisMat._43 = effectiveIncomingCamMat._43;
+                } else {
+                    basisMat._41 = mounted.vehicleHullTransform._41;
+                    basisMat._42 = mounted.vehicleHullTransform._42;
+                    basisMat._43 = mounted.vehicleHullTransform._43;
+                }
+                basisMat._44 = 1.0f;
+                hasBasis = true;
+            } else if (hasEffectiveIncomingCam) {
+                basisMat = effectiveIncomingCamMat;
+                hasBasis = true;
+            }
+            outState.hasMountHullTransform  = hasBasis;
+            outState.hasVehicleFullAttitude = hasBasis;
+            outState.mountBaseWorldMatrix   = basisMat;
+            outState.mountHullYawRad        = hasBasis ? extractCamHorizYaw(basisMat) : 0.0f;
+            outState.mountAnchorWorldPos    = XMFLOAT3(basisMat._41, basisMat._42, basisMat._43);
+            if (hasBasis) {
+                ExtractPitchRollFromCameraMatrix(basisMat, outState.vehicleHullPitchRad, outState.vehicleHullRollRad);
+            }
         }
 
         // 4-4. 实时读取过热值、弹药与实弹发射边沿脉冲 (WeaponFiring +0x220/+0x224/+0x22E/+0x230/+0x2C4)
@@ -10529,9 +11434,9 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
             m_prevMountedOverheat  = 0.0f;
         }
 
-        // 4-4b. Wave 11 / 11.1: 支援兵迫击炮第一人称跪姿公转眼位与空中炮弹跟随镜头虹膜过渡状态机
+        // 4-4b. Wave 11 / 12: 支援兵迫击炮第一人称跪姿公转眼位与空中炮弹跟随镜头虹膜过渡状态机
         const bool isUavOrProjectileCamera = (camDetails.activeCameraInfoDataRva == kInfoRvaUavCamera);
-        if (isDeployedMortar) {
+        if (isSupportMortar) {
             const XMFLOAT3 incomingCamPos = hasEffectiveIncomingCam
                 ? XMFLOAT3(effectiveIncomingCamMat._41, effectiveIncomingCamMat._42, effectiveIncomingCamMat._43)
                 : outState.mountAnchorWorldPos;
@@ -10578,11 +11483,78 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
                 outState.hasMountHullTransform = true;
                 outState.mountHullYawRad       = outState.mortar1pBaseYawRad;
                 outState.mountAnchorWorldPos   = outState.mortar1pEyeWorldPos;
+                outState.mountBaseWorldMatrix  = makeFlatCamMat(outState.mountHullYawRad, outState.mountAnchorWorldPos);
             }
         } else {
             StepMortarShellCameraAndBlinkState(
                 g_mortarRuntime, 0, false, false, XMFLOAT3{}, XMFLOAT3{}, 0.0f, input.deltaTimeSeconds, isUavOrProjectileCamera);
             outState.mortarBlinkFadeAlpha = g_mortarRuntime.blinkFadeAlpha;
+        }
+
+        // 4-4c. Wave 12: Phase 1 载具统一输入路由（1P 强制锁定屏蔽 ConceptToggleCamera 15、车体局部驾驶、自修 X、1..4 槽位直选、D3 飞艇升降与投弹镜 Zoom）
+        const bool effSelfRepairHeld = input.vehicleSelfRepairHeld || input.nativeInput.selfRepairHeld;
+        const float effAirshipAltAxis = outState.inHoverAirshipPilot
+            ? std::clamp(
+                (std::fabs(input.airshipAltitudeAxis) > 0.01f) ? input.airshipAltitudeAxis : input.nativeInput.airshipAltitudeAxis,
+                -1.0f, 1.0f)
+            : 0.0f;
+        const bool allowDampedAim =
+            mounted.isDamped && (!outState.inHoverAirshipPilot || input.opticalScopeActive);
+
+        if (effSelfRepairHeld != g_prevVehicleSelfRepairHeld) {
+            SetInProcessKeyHoldInternal(IdkKey::X, effSelfRepairHeld);
+            g_prevVehicleSelfRepairHeld = effSelfRepairHeld;
+        }
+        const bool wantAirshipUp   = outState.inHoverAirshipPilot && (effAirshipAltAxis > 0.15f);
+        const bool wantAirshipDown = outState.inHoverAirshipPilot && (effAirshipAltAxis < -0.15f);
+        if (wantAirshipUp != g_prevAirshipAltUpHeld) {
+            SetInProcessKeyHoldInternal(IdkKey::Space, wantAirshipUp);
+            g_prevAirshipAltUpHeld = wantAirshipUp;
+        }
+        if (wantAirshipDown != g_prevAirshipAltDownHeld) {
+            SetInProcessKeyHoldInternal(IdkKey::LeftCtrl, wantAirshipDown);
+            g_prevAirshipAltDownHeld = wantAirshipDown;
+        }
+
+        if (input.requestedVehicleSlot >= 0 && input.requestedVehicleSlot <= 3) {
+            if (input.requestedVehicleSlot != g_prevRequestedVehicleSlot) {
+                static constexpr uint32_t kSlotNativeBits[4] = {
+                    kNativeActVehicleSlot1,
+                    kNativeActVehicleSlot2,
+                    kNativeActVehicleSlot3,
+                    kNativeActVehicleSlot4,
+                };
+                static constexpr uint8_t kSlotIdkKeys[4] = {
+                    IdkKey::Num1,
+                    IdkKey::Num2,
+                    IdkKey::Num3,
+                    IdkKey::Num4,
+                };
+                QueueNativeActionPulseInternal(kSlotNativeBits[input.requestedVehicleSlot], 4u);
+                QueueInProcessKeyPulseInternal(kSlotIdkKeys[input.requestedVehicleSlot], 4u, 0.070f);
+                g_prevRequestedVehicleSlot = input.requestedVehicleSlot;
+            }
+        } else {
+            g_prevRequestedVehicleSlot = -1;
+        }
+
+        {
+            NativeContinuousSnapshot cont{};
+            TryReadNativeContinuous(cont);
+            cont.active = true;
+            cont.moveAlreadyInBodySpace = true;
+            cont.blockToggleCamera      = true;
+            cont.selfRepairHeld         = effSelfRepairHeld;
+            cont.airshipAltitudeAxis    = effAirshipAltAxis;
+            if (outState.inHoverAirshipPilot &&
+                (input.airshipDownwardBombSightActive || (mounted.hasOpticalScope && input.opticalScopeActive)))
+            {
+                cont.zoom = true;
+            }
+            cont.dampedTurretAimActive = allowDampedAim;
+            cont.turretAimStickX       = allowDampedAim ? std::clamp(input.turretAimStick.x, -1.0f, 1.0f) : 0.0f;
+            cont.turretAimStickY       = allowDampedAim ? std::clamp(input.turretAimStick.y, -1.0f, 1.0f) : 0.0f;
+            PublishNativeContinuous(cont);
         }
 
         // 4-5. 挂载 Shadow VTable #5 (ClientWeaponComponent::vt[44]) 并驱动炮塔瞄准
@@ -10634,7 +11606,7 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
 
         SimMountedWeaponSnapshot mSnap{};
         mSnap.active              = true;
-        mSnap.isDamped            = mounted.isDamped;
+        mSnap.isDamped            = allowDampedAim;
         mSnap.wrapYaw360          = mounted.wrapYaw360;
         mSnap.preferSnapMuzzleRay = useLiveCamForDampedBore;
         mSnap.clientGameContext   = mounted.clientGameContext;
@@ -10642,8 +11614,8 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
         mSnap.weaponCompDataPtr = mounted.weaponCompData;
         mSnap.clientWeaponPtr   = mounted.clientWeapon;
         mSnap.aimingSimPtr      = mounted.aimingSim;
-        mSnap.turretAimStickX   = std::clamp(input.turretAimStick.x, -1.0f, 1.0f);
-        mSnap.turretAimStickY   = std::clamp(input.turretAimStick.y, -1.0f, 1.0f);
+        mSnap.turretAimStickX   = allowDampedAim ? std::clamp(input.turretAimStick.x, -1.0f, 1.0f) : 0.0f;
+        mSnap.turretAimStickY   = allowDampedAim ? std::clamp(input.turretAimStick.y, -1.0f, 1.0f) : 0.0f;
         mSnap.hmdPosF           = hmdPosF;
         mSnap.frameTickCounter  = input.frameTickCounter;
 
@@ -10652,7 +11624,10 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
             (g_mountedMouseHookTicks.load(std::memory_order_relaxed) > 0);
         float loggedTargetSimYaw = 0.0f, loggedTargetSimPitch = 0.0f;
 
-        if (!mounted.isDamped &&
+        const bool useOpenPintleHandLever =
+            !mounted.isDamped && (mounted.seatArchetype == VehicleSeatArchetype::W1_OpenPintle);
+
+        if (useOpenPintleHandLever &&
             (input.isRightHandTracked || input.isLeftHandTracked || g_tripodHasParkedAimDir) &&
             (mounted.hasMountBase || shootSpaceNearSeat || hasEffectiveIncomingCam))
         {
@@ -10771,16 +11746,7 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
                 ComputeDirectBarrelLocalErrorYawPitch(
                     effectiveShootSpace, desiredFwd, loggedTargetSimYaw, loggedTargetSimPitch);
             }
-        } else if (mounted.isDamped) {
-            // 阻尼重炮（野战炮 FK96 / 重型炮塔）：通过 IMouse 连续增量 + BorderInputNode ConceptYaw/Pitch 驱动！
-            NativeContinuousSnapshot cont{};
-            TryReadNativeContinuous(cont);
-            cont.active = true;
-            cont.dampedTurretAimActive = true;
-            cont.turretAimStickX = mSnap.turretAimStickX;
-            cont.turretAimStickY = mSnap.turretAimStickY;
-            PublishNativeContinuous(cont);
-
+        } else if (allowDampedAim) {
             if (!imouseServoActive && mounted.aimingSim &&
                 (std::fabs(input.turretAimStick.x) > 0.01f || std::fabs(input.turretAimStick.y) > 0.01f))
             {
@@ -10816,8 +11782,10 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
         mSnap.muzzleDirF    = muzzleDir;
         PublishSimMountedWeapon(mSnap);
 
-        // 4-5b. Wave 4.2 / 11.1 炮手身体隐藏（固定机枪保留双臂贴合铲形握把，走离 > 0.48m 收束双臂；支援兵迫击炮 100% 隐藏全骨含双臂！）
-        if ((input.hide1pTorsoMesh || outState.inDeployedMortar) &&
+        // 4-5b. Wave 4.2 / 11.1 / 12 炮手与敞篷驾驶位 (D1 侦察车/摩托/舰艇) 躯干/头部隐藏（保留扶握双臂，防止头胸穿模 HMD！）
+        if ((input.hide1pTorsoMesh || outState.inDeployedMortar ||
+             mounted.seatArchetype == VehicleSeatArchetype::D1_TransportDriver ||
+             mounted.showSoldierInEntry || mounted.show1pSoldierInEntry) &&
             mounted.soldierEntity &&
             (mounted.ant1Entity || mounted.ant3Entity))
         {
@@ -10911,21 +11879,30 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
                 SafeReadMem(mounted.aimingSim + kOffPitchInAimSim, &liveSimP, sizeof(liveSimP));
             }
             std::ostringstream oss;
-            oss << "[WeaponBridge MOUNTED LIVE] entry=0x" << std::hex << std::uppercase << mounted.entryComp
+            oss << "[WeaponBridge MOUNTED LIVE] arch=" << static_cast<int>(outState.seatArchetype)
+                << " entry=0x" << std::hex << std::uppercase << mounted.entryComp
                 << " veh=0x" << mounted.vehicleEntity
                 << " cwc=0x" << mounted.weaponComp
                 << " wf=0x" << mounted.weaponFiring
                 << " type=\"" << mounted.vehTypeStr << "\""
                 << " dmg=\"" << mounted.activeWeaponDmgName << "\""
                 << " label=\"" << outState.mountedFireTypeLabel << "\""
-                << " slot=" << std::dec << outState.mountedActiveWeaponSlot << (outState.mountedHasMultipleWeapons ? "/multi" : "/single")
+                << " slot=" << std::dec << outState.mountedActiveWeaponSlot << "/" << outState.vehicleSlotCount
+                << " seat=" << outState.currentEntryOrder << "/" << outState.humanEnterableSeatCount
+                << "(mask=0x" << std::hex << static_cast<unsigned>(outState.humanEnterableSeatMask) << std::dec << ")"
+                << " hullHP=" << std::fixed << std::setprecision(0) << outState.vehicleHealth << "/" << outState.vehicleMaxHealth
+                << "(ok=" << (outState.hasVehicleHealth ? 1 : 0) << ")"
                 << " ikb=" << (outState.inProcessKeyboardActive ? 1 : 0) << "(t=" << outState.inProcessKeyboardTicks << ")"
                 << " stationary=" << (mounted.isStationary ? 1 : 0)
                 << " damped=" << (mounted.isDamped ? 1 : 0)
+                << " indirect=" << (outState.inIndirectArtillery ? 1 : 0)
                 << " directServo=" << (mSnap.useDirectBarrelServo ? 1 : 0)
                 << " hull=" << (mounted.hasVehicleHullTransform ? 1 : 0)
+                << " fullAtt=" << (outState.hasVehicleFullAttitude ? 1 : 0)
                 << " optical=" << (mounted.hasOpticalScope ? 1 : 0)
-                << "(mask=" << (outState.mountedHasRealOpticalMask ? 1 : 0) << ")"
+                << "(shape=" << static_cast<int>(outState.vehicleOpticalSightShape)
+                << ",fov=" << std::setprecision(1) << outState.vehicleOpticalZoomFovDeg
+                << ",mask=" << (outState.mountedHasRealOpticalMask ? 1 : 0) << ")"
                 << " rof=" << std::fixed << std::setprecision(1) << mounted.rateOfFireRpm
                 << " oh=" << std::setprecision(2) << outState.mountedOverheat
                 << "(uses=" << (outState.mountedUsesOverheat ? 1 : 0)
@@ -10952,15 +11929,30 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
         return;
     }
 
-    // 步兵模式：确保固定武器 Shadow VTable #5 & #7 已安全卸载并恢复固定武器相机覆写
+    // 步兵模式（含 W4 步兵乘员位）：确保固定武器 Shadow VTable #5 & #7 已安全卸载并恢复固定武器相机覆写与载具合成按键
     UninstallMountedCwcShadowVTable();
     UninstallAnt3Sub50ShadowVTable();
+    ReleaseVehicleSyntheticKeys();
     if (m_savedOverrides.mountedCamDataPatched && IsValidUserPtr(m_savedOverrides.mountedCamCompDataPtr)) {
         if (FrostbiteTypeProbe::ResolveObjectInfoDataRva(m_savedOverrides.mountedCamCompDataPtr) == kInfoRvaCameraCompData) {
             SafeWriteByte(m_savedOverrides.mountedCamCompDataPtr + kOffAltViewEnabledInCamCompData, m_savedOverrides.origMountedAltViewEnabled);
         }
         m_savedOverrides.mountedCamDataPatched = false;
         m_savedOverrides.mountedCamCompDataPtr = 0;
+    }
+    if (m_savedOverrides.mountedAltViewLockPatched && IsValidUserPtr(m_savedOverrides.mountedAltViewDataPtr)) {
+        if (FrostbiteTypeProbe::ResolveObjectInfoDataRva(m_savedOverrides.mountedAltViewDataPtr) == kInfoRvaAltCameraViewData) {
+            SafeWriteByte(m_savedOverrides.mountedAltViewDataPtr + kOffAltViewLockMesh, m_savedOverrides.origAltViewLockMesh);
+        }
+        m_savedOverrides.mountedAltViewLockPatched = false;
+        m_savedOverrides.mountedAltViewDataPtr = 0;
+    }
+    if (m_savedOverrides.mountedRegViewLockPatched && IsValidUserPtr(m_savedOverrides.mountedRegViewCamDataPtr)) {
+        if (FrostbiteTypeProbe::ResolveObjectInfoDataRva(m_savedOverrides.mountedRegViewCamDataPtr) == kInfoRvaCameraCompData) {
+            SafeWriteByte(m_savedOverrides.mountedRegViewCamDataPtr + kOffRegViewLockMeshInCamCompData, m_savedOverrides.origRegViewLockMesh);
+        }
+        m_savedOverrides.mountedRegViewLockPatched = false;
+        m_savedOverrides.mountedRegViewCamDataPtr = 0;
     }
     g_hasMountedSmoothedFwd = false;
     g_lastMountedEntryPtr = 0;

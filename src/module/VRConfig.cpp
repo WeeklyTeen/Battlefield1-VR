@@ -209,10 +209,27 @@ bool ApplyKeyValueUnsanitized(VRConfig& cfg, const std::string& rawKey, const st
         cfg.reuseLeftEyeSunShadows = bVal;
         return true;
     }
+    if (key == "openxrruntime") {
+        cfg.openxrRuntime = val;
+        return true;
+    }
     return false;
 }
 
 } // namespace
+
+std::string VRConfig::NormalizeOpenXrRuntime(const std::string& raw) {
+    const std::string normalized = ToLowerAscii(Trim(raw));
+    if (normalized == "auto" ||
+        normalized == "vdxr" ||
+        normalized == "steamvr" ||
+        normalized == "oculus" ||
+        normalized == "pico")
+    {
+        return normalized;
+    }
+    return "auto";
+}
 
 void VRConfig::Sanitize() {
     comfortVignetteInnerRadius = SanitizeFloat(comfortVignetteInnerRadius, 0.36f, 0.05f, 0.90f);
@@ -248,6 +265,8 @@ void VRConfig::Sanitize() {
     turretStickSensitivity         = SanitizeFloat(turretStickSensitivity, 1.0f, 0.15f, 4.0f);
     chestGrenadePullDistanceMeters = SanitizeFloat(chestGrenadePullDistanceMeters, 0.22f, 0.10f, 0.45f);
     tripodTwoHandSmoothHz          = SanitizeFloat(tripodTwoHandSmoothHz, 8.5f, 2.0f, 30.0f);
+
+    openxrRuntime = NormalizeOpenXrRuntime(openxrRuntime);
 }
 
 bool VRConfig::SetKeyValue(const std::string& key, const std::string& value) {
@@ -382,7 +401,11 @@ std::string VRConfig::SerializeToString() const {
     ss << "# Runtime Frostbite parallel culling & DX11 command-list dispatcher job scaling across logical CPU threads\n";
     ss << "unlockEngineMultithreading = " << (clean.unlockEngineMultithreading ? "true" : "false") << "\n";
     ss << "# Reuse Pass-0 directional shadowmaps on same-tick Pass-1 right eye when verified visually lossless\n";
-    ss << "reuseLeftEyeSunShadows = " << (clean.reuseLeftEyeSunShadows ? "true" : "false") << "\n";
+    ss << "reuseLeftEyeSunShadows = " << (clean.reuseLeftEyeSunShadows ? "true" : "false") << "\n\n";
+
+    ss << "[OpenXR]\n";
+    ss << "# Preferred OpenXR runtime: auto | vdxr | steamvr | oculus | pico\n";
+    ss << "openxrRuntime = " << clean.openxrRuntime << "\n";
 
     return ss.str();
 }
@@ -511,6 +534,7 @@ bool VRConfigStore::Initialize(const std::wstring& iniPath) {
        << " asyncXr=" << (m_config.enableAsyncXrSubmit ? "1" : "0")
        << " multicore=" << (m_config.unlockEngineMultithreading ? "1" : "0")
        << " reuseShadow=" << (m_config.reuseLeftEyeSunShadows ? "1" : "0")
+       << " openxrRuntime=" << m_config.openxrRuntime
        << " aimOfs=(" << m_config.weaponAimPitchOffsetDeg << "," << m_config.weaponAimYawOffsetDeg << "," << m_config.weaponAimRollOffsetDeg << ")";
     bf1vr::Log(ss.str());
     return ok;

@@ -2,6 +2,7 @@
 
 #include <openxr/openxr.h>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "../module/VRConfig.hpp"
@@ -47,8 +48,14 @@ enum class GameplayAction {
     ToggleCrouch,                 // Short-press R3 (infantry)
     ToggleProne,                  // 'Z' (long-press R3 >= 0.45s, infantry)
     ToggleDebugHud,               // Left Grip (> 0.55, not 2H gripping) + short-press X
-    CycleVehicleSeat,             // Short-press R3 while in mounted weapon / vehicle gunner seat (handled by Presenter F1..F6 cycler)
-    SwitchVehicleFireType         // Short-press A while in mounted weapon / vehicle gunner seat ('F' default VK; Presenter toggles '1' <-> '2')
+    CycleVehicleSeat,             // Short-press R3 legacy action (kept for compatibility)
+    SwitchVehicleFireType,        // Short-press A while in controlled vehicle seat (cycles primary/secondary fire types)
+    SelectVehicleSlot1,           // '1' (Right Grip + Right Stick Up)
+    SelectVehicleSlot2,           // '2' (Right Grip + Right Stick Down)
+    SelectVehicleSlot3,           // '3' (Right Grip + Right Stick Right)
+    SelectVehicleSlot4,           // '4' (Right Grip + Right Stick Left)
+    NextVehicleSeat,              // Left Grip + Left Stick Right (human-enterable seat mask forward)
+    PrevOrDriverVehicleSeat       // Left Grip + Left Stick Left (human-enterable seat mask backward)
 };
 
 /**
@@ -105,8 +112,13 @@ struct VRInputFrameInput {
     bool isIronSightAiming = false;            // Suppresses outer-ring auto-sprint while aiming down sights
     bool inVehicleOrTurret = false;            // Switches Right Grip world-zone to long-press ExitVehicle
     bool inMountedWeapon = false;              // Stationary emplacements & non-driver vehicle gunner seats (Wave 4)
-    bool isMountedWeaponDamped = false;        // True for rate-limited heavy weapons (Field Gun FK96 -> Right-Stick continuous aim)
+    bool isMountedWeaponDamped = false;        // True for rate-limited heavy weapons (Field Gun FK96 / D2 combat driver -> Right-Stick continuous aim)
     bool mountedWeaponHasOpticalScope = false; // True for optical/periscope gunner seats (Left Trigger -> optical zoom + fine-aim)
+    bool inVehicleDriver = false;              // Phase 1 D1/D2/D3 mobile vehicle driver/pilot seat
+    bool inHoverAirshipPilot = false;          // Phase 1 D3 hover airship pilot (Airship L30 / C-Class Airship)
+    bool inVehiclePassenger6DoF = false;       // Phase 1 W4 open infantry passenger / repair cabin (Sidecar / Scout Car / Heavy Bomber)
+    bool inIndirectArtillery = false;          // Phase 1 W3 indirect-fire artillery map seat (Mortar / BL 9.2 / 305mm / Train / Dreadnought)
+    bool airshipBombSlotActive = false;        // Phase 1 D3 active bomb slot eligible for downward HMD bomb sight
     bool inPauseMenu = false;                  // Allows R3 click to recenter HMD & standing height
 
     // Live Frostbite soldier local camera eye height (e.g. ~1.56m standing, ~1.10m crouched, ~0.40m prone)
@@ -185,6 +197,16 @@ struct VRInputFrameOutput {
     uint8_t dominantAimingEyeIndex = 1;  // 0=Left Eye, 1=Right Eye
     bool sniperBreathHoldActive = false; // Auto in-process LeftShift breath control while stationary & scoped
 
+    // ---- Wave 12: Phase 1 Vehicle Driving, D3 Airship & Grip+Stick 4-Way Chords ----
+    XrVector2f vehicleDriveStick{ 0.0f, 0.0f }; // Deadzoned seat-local vehicle drive stick (muted while vehicleLeftChordHeld)
+    float airshipAltitudeAxis = 0.0f;           // D3 Right-Stick Y vertical ascent/descent [-1..1] (muted in chord or optical scope)
+    bool vehicleSelfRepairHeld = false;         // Left Grip + Left Stick Down (<= -0.50f) continuous self-repair hold
+    bool airshipDownwardBombSightActive = false;// D3 HMD downward pitch latch (-35 deg engage / -27 deg release)
+    bool vehicleLeftChordHeld = false;          // Left Grip vehicle 4-way chord modifier active
+    bool vehicleRightChordHeld = false;         // Right Grip vehicle 4-way chord modifier active
+    uint8_t vehicleLeftChordDir = 0;            // 0=None, 1=Up(Spot), 2=Right(Seat+), 3=Down(Repair), 4=Left(Seat-)
+    uint8_t vehicleRightChordDir = 0;           // 0=None, 1=Up(Slot1), 2=Right(Slot3), 3=Down(Slot2), 4=Left(Slot4)
+
     // ---- Discrete Edge-Triggered Actions & Recommended Haptics ----
     std::vector<GameplayAction> triggeredActions;
     std::vector<xr::WeaponHapticKind> hapticEvents;
@@ -211,6 +233,11 @@ public:
     static constexpr float kSnapTurnResetThreshold = 0.35f;
     static constexpr float kSpotEngageThreshold = 0.65f;
     static constexpr float kSpotResetThreshold = 0.35f;
+    static constexpr float kVehicleChordEngageThreshold = 0.58f;
+    static constexpr float kVehicleChordResetThreshold = 0.28f;
+    static constexpr float kVehicleSelfRepairStickThreshold = -0.50f;
+    static constexpr float kAirshipBombSightEngagePitchDeg = -35.0f;
+    static constexpr float kAirshipBombSightReleasePitchDeg = -27.0f;
     static constexpr float kPhysicalCrouchReleaseHysteresisMeters = 0.05f;
 
     // Long-press durations (seconds)
@@ -249,26 +276,45 @@ public:
     // Extract horizontal yaw (radians, OpenXR Y-up -Z forward convention) from an XrQuaternionf.
     static float ExtractYawRadians(const XrQuaternionf& orientation);
 
+    // Extract vertical pitch (degrees, OpenXR Y-up -Z forward: looking down = negative, looking up = positive).
+    static float ExtractPitchDegrees(const XrQuaternionf& orientation) noexcept;
+
+    // Classify 4-way Grip+Stick modifier chord direction (0=None, 1=Up, 2=Right, 3=Down, 4=Left; dominant axis wins).
+    static uint8_t ClassifyChordStickDirection(
+        XrVector2f stick,
+        float engageThreshold = kVehicleChordEngageThreshold) noexcept;
+
+    // Pure hysteresis latch for D3 Airship downward bomb sight (engages at <= engageDeg, releases above releaseDeg).
+    static bool UpdateAirshipDownwardBombSightLatch(
+        bool currentlyActive,
+        bool eligible,
+        float hmdPitchDegrees,
+        float engageDeg = kAirshipBombSightEngagePitchDeg,
+        float releaseDeg = kAirshipBombSightReleasePitchDeg) noexcept;
+
     // Build palm-centered right weapon base pose:
     //   - Anchors BOTH position and base orientation on rightGripPose when active & valid
     //     (falls back to rightAimPose only when GripPose is invalid), eliminating 6-8cm AimPose ring arc.
-    //   - Unconditionally applies (kDefaultNaturalBarrelPitchDeg + extraLocalPitchDeg) around local +X so
-    //     PICO 4 / Touch handles point dead-level horizontally (handheld: -45 deg; mounted MG: -45 + -25 = -70 deg).
-    //   - Applies ApplyWeaponErgonomicOffset around the palm anchor (0.0-centered fine-tune).
+    //   - Applies calibrated per-(runtime, controllerProfile) natural barrel pitch (default -45 deg;
+    //     resolved from baseNaturalPitchDeg if finite, else sourcePose.naturalBarrelPitchDeg, else kDefaultNaturalBarrelPitchDeg)
+    //     plus optional extraLocalPitchDeg around local +X.
+    //   - Applies ApplyWeaponErgonomicOffset around the palm anchor (0.0-centered user fine-tune).
     static XrPosef BuildBaseRightWeaponPose(
         const xr::HandPoseState& rightGripPose,
         const xr::HandPoseState& rightAimPose,
         const VRConfig& cfg,
-        float extraLocalPitchDeg = 0.0f);
+        float extraLocalPitchDeg = 0.0f,
+        float baseNaturalPitchDeg = std::numeric_limits<float>::quiet_NaN());
 
     // Build palm-centered left weapon/spade-grip base pose with identical
-    // (kDefaultNaturalBarrelPitchDeg + extraLocalPitchDeg) local +X pitch parity to BuildBaseRightWeaponPose
+    // (resolvedBasePitchDeg + extraLocalPitchDeg) local +X pitch parity to BuildBaseRightWeaponPose
     // (mirroring lateral right/yaw/roll ergonomic offsets).
     static XrPosef BuildBaseLeftWeaponPose(
         const xr::HandPoseState& leftGripPose,
         const xr::HandPoseState& leftAimPose,
         const VRConfig& cfg,
-        float extraLocalPitchDeg = 0.0f);
+        float extraLocalPitchDeg = 0.0f,
+        float baseNaturalPitchDeg = std::numeric_limits<float>::quiet_NaN());
 
     // Smooth damped tank/cannon Right-Stick response curve:
     //   Radial power curve: magOut = clamp(pow(magIn, 1.45f) * 1.35f * clamp(turretStickSensitivity, 0.15f, 4.0f), 0.0f, 1.0f),
@@ -410,6 +456,15 @@ private:
     bool m_periscopeScopeActive = false;
     uint8_t m_lastAimingEyeIdx = 1;
     float m_periscopeSpotCooldownSec = 0.0f;
+
+    // Wave 12: Vehicle Grip+Stick 4-way chord latches & D3 downward bomb-sight hysteresis
+    bool m_rightVehicleChordLatched = false;
+    uint8_t m_rightVehicleChordLatchedDir = 0;
+    bool m_rightVehicleChordTriggeredThisHold = false;
+    bool m_leftVehicleChordLatched = false;
+    uint8_t m_leftVehicleChordLatchedDir = 0;
+    bool m_leftVehicleSelfRepairWasHeld = false;
+    bool m_airshipBombSightLatched = false;
 };
 
 } // namespace bf1vr::input

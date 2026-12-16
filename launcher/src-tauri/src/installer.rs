@@ -1,12 +1,14 @@
 use crate::config::{default_bf1vr_ini_content, VrUserConfig};
 use crate::detector::{
     detect_install_mode, detect_platform, find_running_blocking_processes, is_legacy_vr_dir,
-    is_reparse_point, resolve_junction_target, sibling_vanilla_dir, sibling_vr_dir, PayloadPaths,
-    BF1_STEAM_APP_ID, LEGACY_BF1_EXE_SHA256, LEGACY_BF1_EXE_SIZE,
+    is_reparse_point, resolve_active_vr_sandbox_dir, resolve_junction_target, sibling_vanilla_dir,
+    sibling_vr_dir, strip_verbatim_prefix, PayloadPaths, BF1_STEAM_APP_ID, LEGACY_BF1_EXE_SHA256,
+    LEGACY_BF1_EXE_SIZE,
 };
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -14,16 +16,32 @@ use windows::Win32::System::SystemInformation::{
     GetLogicalProcessorInformationEx, RelationProcessorCore, GROUP_AFFINITY,
     PROCESSOR_RELATIONSHIP, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
 };
+use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
+use winreg::RegKey;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const HEAVY_VANILLA_SUBDIRS: &[&str] = &["Data", "Patch", "__Installer", "Support", "__overlay"];
 const USER_CFG_MANAGED_BEGIN: &str = "// >>> BF1VR MANAGED MULTICORE BEGIN";
 const USER_CFG_MANAGED_END: &str = "// <<< BF1VR MANAGED MULTICORE END";
+pub const USER_GPU_PREFERENCES_SUBKEY: &str = r"Software\Microsoft\DirectX\UserGpuPreferences";
+pub const HIGH_PERF_GPU_PREFERENCE_VALUE: &str = "GpuPreference=2;";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostCpuCoreCounts {
+    pub physical_cores: u32,
+    pub p_cores: u32,
+    pub e_cores: u32,
+    pub logical_threads: u32,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrostbiteThreadBudget {
     pub logical_threads: u32,
     pub physical_cores: u32,
+    pub p_cores: u32,
+    pub e_cores: u32,
+    pub safe_fb_workers: u32,
     pub max_processor_count: u32,
     pub min_free_processor_count: u32,
     pub worker_job_count: u32,
@@ -31,11 +49,34 @@ pub struct FrostbiteThreadBudget {
     pub cull_job_count: u32,
 }
 
+pub fn compute_frostbite_safe_worker_count(counts: &HostCpuCoreCounts) -> u32 {
+    if counts.p_cores > 0 && counts.e_cores > 0 {
+        counts.p_cores.clamp(4, 8)
+    } else {
+        counts.physical_cores.clamp(4, 8)
+    }
+}
+
 /// Pure thread-budget formula mirrored 1:1 with `bf1vr::ComputeFrostbiteThreadBudget` in `VRConfig.cpp`.
 pub fn compute_frostbite_thread_budget(
-    mut logical_threads: u32,
-    mut physical_cores: u32,
+    logical_threads: u32,
+    physical_cores: u32,
 ) -> FrostbiteThreadBudget {
+    let counts = HostCpuCoreCounts {
+        physical_cores,
+        p_cores: physical_cores,
+        e_cores: 0,
+        logical_threads,
+    };
+    compute_frostbite_thread_budget_for_cores(&counts)
+}
+
+pub fn compute_frostbite_thread_budget_for_cores(
+    counts: &HostCpuCoreCounts,
+) -> FrostbiteThreadBudget {
+    let mut logical_threads = counts.logical_threads;
+    let mut physical_cores = counts.physical_cores;
+
     if logical_threads == 0 {
         logical_threads = if physical_cores > 0 { physical_cores } else { 8 };
     }
@@ -45,6 +86,19 @@ pub fn compute_frostbite_thread_budget(
         physical_cores = (logical_threads / 2).max(1);
     }
     physical_cores = physical_cores.clamp(1, logical_threads);
+
+    let (p_cores, e_cores) = if counts.p_cores > 0 && counts.e_cores > 0 {
+        (counts.p_cores, counts.e_cores)
+    } else {
+        (physical_cores, 0)
+    };
+    let normalized_counts = HostCpuCoreCounts {
+        physical_cores,
+        p_cores,
+        e_cores,
+        logical_threads,
+    };
+    let safe_fb_workers = compute_frostbite_safe_worker_count(&normalized_counts);
 
     let max_processor_count = logical_threads.clamp(4, 32);
     let min_free_processor_count = 0u32;
@@ -57,6 +111,9 @@ pub fn compute_frostbite_thread_budget(
     FrostbiteThreadBudget {
         logical_threads,
         physical_cores,
+        p_cores,
+        e_cores,
+        safe_fb_workers,
         max_processor_count,
         min_free_processor_count,
         worker_job_count,
@@ -65,11 +122,12 @@ pub fn compute_frostbite_thread_budget(
     }
 }
 
-pub fn parse_processor_core_topology_buffer(buf: &[u8]) -> (u32, u32) {
-    let mut physical_cores = 0u32;
+pub fn parse_processor_core_counts_buffer(buf: &[u8]) -> HostCpuCoreCounts {
+    let mut core_classes: Vec<u8> = Vec::new();
     let mut logical_threads = 0u32;
 
     let header_sz = std::mem::offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous);
+    let eff_class_off = header_sz + std::mem::offset_of!(PROCESSOR_RELATIONSHIP, EfficiencyClass);
     let group_count_off = header_sz + std::mem::offset_of!(PROCESSOR_RELATIONSHIP, GroupCount);
     let group_mask_off = header_sz + std::mem::offset_of!(PROCESSOR_RELATIONSHIP, GroupMask);
     let ga_sz = std::mem::size_of::<GROUP_AFFINITY>();
@@ -101,7 +159,8 @@ pub fn parse_processor_core_topology_buffer(buf: &[u8]) -> (u32, u32) {
             ]) as usize;
             let needed = group_mask_off.saturating_add(group_count.saturating_mul(ga_sz));
             if rec_size >= needed {
-                physical_cores += 1;
+                let eff_class = buf[offset + eff_class_off];
+                core_classes.push(eff_class);
                 for g in 0..group_count {
                     let ga_mask_off = offset + group_mask_off + g * ga_sz + mask_off;
                     if let Ok(bytes) = buf[ga_mask_off..ga_mask_off + mask_sz].try_into() {
@@ -114,12 +173,41 @@ pub fn parse_processor_core_topology_buffer(buf: &[u8]) -> (u32, u32) {
         offset += rec_size;
     }
 
-    (physical_cores, logical_threads)
+    let physical_cores = core_classes.len() as u32;
+    let (p_cores, e_cores) = if let (Some(&min_c), Some(&max_c)) =
+        (core_classes.iter().min(), core_classes.iter().max())
+    {
+        if max_c > min_c {
+            let p = core_classes.iter().filter(|&&c| c == max_c).count() as u32;
+            let e = physical_cores.saturating_sub(p);
+            (p, e)
+        } else {
+            (physical_cores, 0)
+        }
+    } else {
+        (0, 0)
+    };
+
+    HostCpuCoreCounts {
+        physical_cores,
+        p_cores,
+        e_cores,
+        logical_threads,
+    }
 }
 
-pub fn detect_host_cpu_topology() -> (u32, u32) {
-    let mut physical_cores = 0u32;
-    let mut logical_threads = 0u32;
+pub fn parse_processor_core_topology_buffer(buf: &[u8]) -> (u32, u32) {
+    let counts = parse_processor_core_counts_buffer(buf);
+    (counts.physical_cores, counts.logical_threads)
+}
+
+pub fn detect_host_cpu_core_counts() -> HostCpuCoreCounts {
+    let mut counts = HostCpuCoreCounts {
+        physical_cores: 0,
+        p_cores: 0,
+        e_cores: 0,
+        logical_threads: 0,
+    };
 
     unsafe {
         let mut req_len: u32 = 0;
@@ -133,46 +221,59 @@ pub fn detect_host_cpu_topology() -> (u32, u32) {
             )
             .is_ok()
             {
-                let parsed = parse_processor_core_topology_buffer(&buf[..req_len as usize]);
-                physical_cores = parsed.0;
-                logical_threads = parsed.1;
+                counts = parse_processor_core_counts_buffer(&buf[..req_len as usize]);
             }
         }
     }
 
-    if logical_threads == 0 {
-        logical_threads = std::thread::available_parallelism()
+    if counts.logical_threads == 0 {
+        counts.logical_threads = std::thread::available_parallelism()
             .map(|n| n.get() as u32)
             .unwrap_or(8);
     }
-    if physical_cores == 0 {
-        physical_cores = (logical_threads / 2).max(1);
+    if counts.physical_cores == 0 {
+        counts.physical_cores = (counts.logical_threads / 2).max(1);
+        counts.p_cores = counts.physical_cores;
+        counts.e_cores = 0;
     }
-    (physical_cores, logical_threads)
+    counts
+}
+
+pub fn detect_host_cpu_topology() -> (u32, u32) {
+    let counts = detect_host_cpu_core_counts();
+    (counts.physical_cores, counts.logical_threads)
 }
 
 pub fn build_managed_user_cfg_block(budget: &FrostbiteThreadBudget) -> String {
     // Frostbite 3 (BF1 Build 3779779) allocates fixed 8-slot per-worker pools in JobManager / render jobs:
     // setting Thread.ProcessorCount / MaxProcessorCount > 8 (e.g. 16 -> worker #15 / 0x0F) overflows the
-    // per-worker pool array (0xC0000005 @ +0x8CE47E6). Cap strictly at min(physical_cores, 8) so all 8
-    // physical cores serve Frostbite while leaving remaining SMT threads for bf1bot, BF1VR_XrSubmit & SteamVR.
-    let safe_fb_threads = budget.physical_cores.clamp(4, 8);
+    // per-worker pool array (0xC0000005 @ +0x8CE47E6). On Intel P+E hybrid CPUs, clamp strictly to
+    // p_cores.clamp(4, 8) so Frostbite render workers stay on high-frequency P-cores without E-core stalls.
+    let safe_fb_threads = budget.safe_fb_workers;
+    let topology_note = if budget.p_cores > 0 && budget.e_cores > 0 {
+        format!(
+            "{}C/{}T, {}P+{}E hybrid -> {} P-core workers",
+            budget.physical_cores,
+            budget.logical_threads,
+            budget.p_cores,
+            budget.e_cores,
+            safe_fb_threads
+        )
+    } else {
+        format!("{}C/{}T", budget.physical_cores, budget.logical_threads)
+    };
     format!(
         "{USER_CFG_MANAGED_BEGIN}\r\n\
-// Auto-managed by BF1VRLauncher for host CPU ({}C/{}T) — 100% visually lossless (Frostbite BF1 safe <=8 worker cap)\r\n\
-Thread.ProcessorCount {}\r\n\
-Thread.MaxProcessorCount {}\r\n\
+// Auto-managed by BF1VRLauncher for host CPU ({topology_note}) — 100% visually lossless (Frostbite BF1 safe <=8 worker cap)\r\n\
+Thread.ProcessorCount {safe_fb_threads}\r\n\
+Thread.MaxProcessorCount {safe_fb_threads}\r\n\
 Thread.MinFreeProcessorCount 0\r\n\
 Thread.JobThreadPriority 0\r\n\
 RenderDevice.RenderAheadLimit 1\r\n\
 RenderDevice.Dx11Enable 1\r\n\
 RenderDevice.Dx11Dot1Enable 1\r\n\
 RenderDevice.Dx11Dot1RuntimeEnable 1\r\n\
-{USER_CFG_MANAGED_END}",
-        budget.physical_cores,
-        budget.logical_threads,
-        safe_fb_threads,
-        safe_fb_threads,
+{USER_CFG_MANAGED_END}"
     )
 }
 
@@ -207,12 +308,11 @@ pub fn strip_managed_user_cfg_block(existing: &str) -> String {
     }
 }
 
-pub fn upsert_managed_user_cfg(
+pub fn upsert_managed_user_cfg_for_cores(
     target_dir: &Path,
-    physical_cores: u32,
-    logical_threads: u32,
+    counts: &HostCpuCoreCounts,
 ) -> Result<(), String> {
-    let budget = compute_frostbite_thread_budget(logical_threads, physical_cores);
+    let budget = compute_frostbite_thread_budget_for_cores(counts);
     let block = build_managed_user_cfg_block(&budget);
     let cfg_path = target_dir.join("user.cfg");
     let custom_part = fs::read_to_string(&cfg_path)
@@ -229,9 +329,23 @@ pub fn upsert_managed_user_cfg(
         .map_err(|e| format!("写入多核优化 user.cfg 失败 {}: {e}", cfg_path.display()))
 }
 
+pub fn upsert_managed_user_cfg(
+    target_dir: &Path,
+    physical_cores: u32,
+    logical_threads: u32,
+) -> Result<(), String> {
+    let counts = HostCpuCoreCounts {
+        physical_cores,
+        p_cores: physical_cores,
+        e_cores: 0,
+        logical_threads,
+    };
+    upsert_managed_user_cfg_for_cores(target_dir, &counts)
+}
+
 pub fn upsert_managed_user_cfg_for_host(target_dir: &Path) -> Result<(), String> {
-    let (phys, logi) = detect_host_cpu_topology();
-    upsert_managed_user_cfg(target_dir, phys, logi)
+    let counts = detect_host_cpu_core_counts();
+    upsert_managed_user_cfg_for_cores(target_dir, &counts)
 }
 
 pub fn strip_or_remove_managed_user_cfg(target_dir: &Path) -> Result<(), String> {
@@ -278,6 +392,59 @@ pub fn compute_file_sha256_upper(path: &Path) -> Result<String, String> {
     Ok(hex)
 }
 
+/// Computes an integrity fingerprint for a file:
+/// - Full SHA-256 for files <= 32 MB (`dbdata.dll`, `bf1bot.dll`, `2042LSX.dll`, `dinput8.dll`, etc.)
+/// - Size + head/middle/tail 64 KB sampled SHA-256 (`FAST:...`) for huge files > 32 MB
+///   (`BF1OFFLINE.exe`, `navigation.bf1pack`) so same-size mismatched executables are always caught quickly.
+pub fn compute_file_fingerprint(path: &Path) -> Result<(u64, String), String> {
+    const FULL_HASH_THRESHOLD: u64 = 32 * 1024 * 1024;
+    const SAMPLE_CHUNK: usize = 65536;
+
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("无法读取文件元数据 {}: {e}", path.display()))?;
+    let len = meta.len();
+    if len <= FULL_HASH_THRESHOLD {
+        let sha = compute_file_sha256_upper(path)?;
+        return Ok((len, sha));
+    }
+
+    let mut file = File::open(path)
+        .map_err(|e| format!("无法打开采样校验文件 {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    hasher.update(len.to_le_bytes());
+
+    let mut buf = vec![0u8; SAMPLE_CHUNK];
+    let offsets = [
+        0u64,
+        (len / 2).saturating_sub((SAMPLE_CHUNK / 2) as u64),
+        len.saturating_sub(SAMPLE_CHUNK as u64),
+    ];
+    for off in offsets {
+        file.seek(SeekFrom::Start(off))
+            .map_err(|e| format!("定位采样校验文件失败 {}: {e}", path.display()))?;
+        let mut read_total = 0usize;
+        while read_total < SAMPLE_CHUNK {
+            let n = file
+                .read(&mut buf[read_total..])
+                .map_err(|e| format!("读取采样校验文件失败 {}: {e}", path.display()))?;
+            if n == 0 {
+                break;
+            }
+            read_total += n;
+        }
+        hasher.update(&buf[..read_total]);
+    }
+
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(69);
+    hex.push_str("FAST:");
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02X}");
+    }
+    Ok((len, hex))
+}
+
 pub fn verify_runtime_bf1_exe(runtime_bf1: &Path) -> Result<(), String> {
     let meta = fs::metadata(runtime_bf1)
         .map_err(|e| format!("未找到运行依赖 runtime/bf1.exe: {e}"))?;
@@ -309,26 +476,56 @@ pub fn ensure_no_blocking_processes() -> Result<(), String> {
     }
 }
 
-pub fn patch_profsave_dx12_to_dx11_content(content: &str) -> (String, bool) {
+pub const PROFSAVE_VR_NORMALIZED_KEYS: &[(&str, &str)] = &[
+    ("GstRender.Dx12Enabled", "0"),
+    ("GstRender.FullscreenEnabled", "0"),
+    ("GstRender.FullscreenMode", "1"),
+    ("GstRender.VSyncEnabled", "0"),
+    ("GstRender.HighDynamicRangeMode", "0"),
+    ("GstRender.HdrEnable", "0"),
+];
+
+pub fn profsave_vr_backup_path(profile_path: &Path) -> PathBuf {
+    let mut backup_os = profile_path.as_os_str().to_os_string();
+    backup_os.push(".vr_bak");
+    PathBuf::from(backup_os)
+}
+
+pub fn patch_profsave_vr_content(content: &str) -> (String, bool) {
     let line_ending = if content.contains("\r\n") { "\r\n" } else { "\n" };
     let mut changed = false;
+    let mut seen = [false; 6];
     let mut lines: Vec<String> = Vec::new();
 
     for raw_line in content.lines() {
         let trimmed = raw_line.trim();
         let mut parts = trimmed.split_whitespace();
+        let mut handled = false;
         if let (Some(key), Some(val)) = (parts.next(), parts.next()) {
-            if key.eq_ignore_ascii_case("GstRender.Dx12Enabled") {
-                if let Ok(num) = val.parse::<i32>() {
-                    if num != 0 {
-                        lines.push("GstRender.Dx12Enabled 0".to_string());
+            for (idx, (canon_key, target_val)) in PROFSAVE_VR_NORMALIZED_KEYS.iter().enumerate() {
+                if key.eq_ignore_ascii_case(canon_key) {
+                    seen[idx] = true;
+                    handled = true;
+                    if val.trim() != *target_val {
+                        lines.push(format!("{canon_key} {target_val}"));
                         changed = true;
-                        continue;
+                    } else {
+                        lines.push(raw_line.to_string());
                     }
+                    break;
                 }
             }
         }
-        lines.push(raw_line.to_string());
+        if !handled {
+            lines.push(raw_line.to_string());
+        }
+    }
+
+    for (idx, (canon_key, target_val)) in PROFSAVE_VR_NORMALIZED_KEYS.iter().enumerate() {
+        if !seen[idx] {
+            lines.push(format!("{canon_key} {target_val}"));
+            changed = true;
+        }
     }
 
     if !changed {
@@ -336,10 +533,14 @@ pub fn patch_profsave_dx12_to_dx11_content(content: &str) -> (String, bool) {
     }
 
     let mut out = lines.join(line_ending);
-    if content.ends_with('\n') {
+    if content.ends_with('\n') || content.is_empty() {
         out.push_str(line_ending);
     }
     (out, true)
+}
+
+pub fn patch_profsave_dx12_to_dx11_content(content: &str) -> (String, bool) {
+    patch_profsave_vr_content(content)
 }
 
 pub fn enforce_profsave_dx11(profile_path: &Path) -> Result<bool, String> {
@@ -348,22 +549,88 @@ pub fn enforce_profsave_dx11(profile_path: &Path) -> Result<bool, String> {
     }
     let content = fs::read_to_string(profile_path)
         .map_err(|e| format!("读取 PROFSAVE_profile 失败: {e}"))?;
-    let (patched, changed) = patch_profsave_dx12_to_dx11_content(&content);
+    let (patched, changed) = patch_profsave_vr_content(&content);
     if !changed {
         return Ok(false);
     }
 
-    let mut backup_os = profile_path.as_os_str().to_os_string();
-    backup_os.push(".vr_bak");
-    let backup_path = PathBuf::from(backup_os);
+    let backup_path = profsave_vr_backup_path(profile_path);
     if !backup_path.exists() {
         fs::copy(profile_path, &backup_path)
             .map_err(|e| format!("备份 PROFSAVE_profile.vr_bak 失败: {e}"))?;
     }
 
     fs::write(profile_path, patched)
-        .map_err(|e| format!("将 PROFSAVE_profile 切换为 DX11 失败: {e}"))?;
+        .map_err(|e| format!("规范化 PROFSAVE_profile 为 VR 窗口化 DX11 失败: {e}"))?;
     Ok(true)
+}
+
+pub fn restore_profsave_from_vr_backup(profile_path: &Path) -> Result<bool, String> {
+    let backup_path = profsave_vr_backup_path(profile_path);
+    if !backup_path.is_file() {
+        return Ok(false);
+    }
+    fs::copy(&backup_path, profile_path)
+        .map_err(|e| format!("从 PROFSAVE_profile.vr_bak 还原画质配置失败: {e}"))?;
+    fs::remove_file(&backup_path)
+        .map_err(|e| format!("清理 PROFSAVE_profile.vr_bak 失败: {e}"))?;
+    Ok(true)
+}
+
+pub fn register_dgpu_preferences_in_subkey(
+    subkey: &str,
+    vr_sandbox_dir: &Path,
+) -> Result<Vec<String>, String> {
+    let clean_dir = strip_verbatim_prefix(vr_sandbox_dir);
+    let mut targets = vec![clean_dir.join("bf1.exe")];
+    let offline_exe = clean_dir.join("BF1OFFLINE.exe");
+    if offline_exe.is_file() {
+        targets.push(offline_exe);
+    }
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let (key, _) = hkcu
+        .create_subkey(subkey)
+        .map_err(|e| format!("打开或创建 Windows 高性能独显注册表项失败: {e}"))?;
+
+    let mut written = Vec::new();
+    for exe_path in targets {
+        let value_name = exe_path.to_string_lossy().to_string();
+        key.set_value(&value_name, &HIGH_PERF_GPU_PREFERENCE_VALUE)
+            .map_err(|e| format!("写入高性能独显偏好失败 ({value_name}): {e}"))?;
+        written.push(value_name);
+    }
+    Ok(written)
+}
+
+pub fn unregister_dgpu_preferences_in_subkey(
+    subkey: &str,
+    vr_sandbox_dir: &Path,
+) -> Result<usize, String> {
+    let clean_dir = strip_verbatim_prefix(vr_sandbox_dir);
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let Ok(key) = hkcu.open_subkey_with_flags(subkey, KEY_READ | KEY_WRITE) else {
+        return Ok(0);
+    };
+
+    let mut removed = 0usize;
+    for exe_name in ["bf1.exe", "BF1OFFLINE.exe"] {
+        let value_name = clean_dir.join(exe_name).to_string_lossy().to_string();
+        match key.delete_value(&value_name) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("清理高性能独显偏好失败 ({value_name}): {e}")),
+        }
+    }
+    Ok(removed)
+}
+
+pub fn register_vr_sandbox_dgpu_preference(vr_sandbox_dir: &Path) -> Result<Vec<String>, String> {
+    register_dgpu_preferences_in_subkey(USER_GPU_PREFERENCES_SUBKEY, vr_sandbox_dir)
+}
+
+pub fn unregister_vr_sandbox_dgpu_preference(vr_sandbox_dir: &Path) -> Result<usize, String> {
+    unregister_dgpu_preferences_in_subkey(USER_GPU_PREFERENCES_SUBKEY, vr_sandbox_dir)
 }
 
 pub fn create_ntfs_junction(link: &Path, target: &Path) -> Result<(), String> {
@@ -656,12 +923,13 @@ pub(crate) fn install_vr_mode_impl(
                     .map_err(|e| format!("更新 VR 沙盒 dxgi.dll 失败: {e}"))?;
                 ensure_bf1vr_ini_present(&target, payload.mod_ini.as_deref())?;
                 upsert_managed_user_cfg_for_host(&target)?;
+                let _ = register_vr_sandbox_dgpu_preference(&target);
                 let dx11_patched = match profsave_path {
                     Some(p) => enforce_profsave_dx11(p)?,
                     None => false,
                 };
                 return Ok(if dx11_patched {
-                    "已更新现有 VR 沙盒模组，并自动切换为 DX11 模式。".to_string()
+                    "已更新现有 VR 沙盒模组，并自动规范化 DX11/窗口化配置。".to_string()
                 } else {
                     "已更新现有 VR 沙盒模组（dxgi.dll 已同步至最新版本）。".to_string()
                 });
@@ -686,12 +954,13 @@ pub(crate) fn install_vr_mode_impl(
         ensure_bf1vr_ini_present(game_dir, payload.mod_ini.as_deref())?;
         upsert_managed_user_cfg_for_host(game_dir)?;
         verify_and_strip_anticheat_in_vr_dir(game_dir)?;
+        let _ = register_vr_sandbox_dgpu_preference(game_dir);
         let dx11_patched = match profsave_path {
             Some(p) => enforce_profsave_dx11(p)?,
             None => false,
         };
         return Ok(if dx11_patched {
-            "已向离线沙盒部署 VR 模组与战役运行依赖，并自动切换为 DX11 模式。".to_string()
+            "已向离线沙盒部署 VR 模组与战役运行依赖，并自动规范化 DX11/窗口化配置。".to_string()
         } else {
             "已向离线沙盒部署 VR 模组与战役运行依赖（支持单人战役与离线多人双启动）。".to_string()
         });
@@ -768,14 +1037,18 @@ pub(crate) fn install_vr_mode_impl(
         create_ntfs_junction(game_dir, &vr_dir)?;
     }
 
-    // 5. Enforce DX11 in PROFSAVE_profile
+    // 4b. Pre-register high-performance dGPU preference for VR sandbox executables (HKCU, zero admin)
+    let _ = register_vr_sandbox_dgpu_preference(&vr_dir);
+
+    // 5. Enforce VR-safe DX11/Windowed/NoVSync/NoHDR in PROFSAVE_profile (with lossless .vr_bak)
     let dx11_patched = match profsave_path {
         Some(p) => enforce_profsave_dx11(p)?,
         None => false,
     };
 
     Ok(if dx11_patched {
-        "VR 模式安装完成（零拷贝沙盒已挂载，并已自动关闭 DX12 切换至 DX11）。".to_string()
+        "VR 模式安装完成（零拷贝沙盒已挂载，已自动规范化 DX11/窗口化并绑定高性能独显）。"
+            .to_string()
     } else {
         "VR 模式安装完成（零拷贝沙盒已挂载，可直接启动游戏）。".to_string()
     })
@@ -815,16 +1088,19 @@ pub fn remount_existing_vr_sandbox(
         let _ = enforce_profsave_dx11(p)?;
     }
     let _ = upsert_managed_user_cfg_for_host(&vr_dir);
+    let _ = register_vr_sandbox_dgpu_preference(&vr_dir);
 
     Ok("已切换至 VR 模式。".to_string())
 }
 
 pub fn restore_vanilla_mode_for_dir(game_dir: &Path) -> Result<String, String> {
-    restore_vanilla_mode_impl(game_dir, false)
+    let profsave = crate::detector::profsave_profile_path();
+    restore_vanilla_mode_impl(game_dir, profsave.as_deref(), false)
 }
 
 pub(crate) fn restore_vanilla_mode_impl(
     game_dir: &Path,
+    profsave_path: Option<&Path>,
     skip_process_check: bool,
 ) -> Result<String, String> {
     if !skip_process_check {
@@ -844,6 +1120,8 @@ pub(crate) fn restore_vanilla_mode_impl(
         ));
     }
 
+    let active_vr_target = resolve_junction_target(game_dir);
+
     remove_ntfs_junction_only(game_dir)?;
     fs::rename(&vanilla_dir, game_dir).map_err(|e| {
         format!(
@@ -853,11 +1131,30 @@ pub(crate) fn restore_vanilla_mode_impl(
         )
     })?;
 
-    // Clean any accidental offline MP residue (if someone previously dropped files into vanilla),
+    // Clean any accidental offline MP files out of the restored vanilla directory,
     // preserving config.txt credentials safely in launcher data dir before running purity audit.
     let cfg_backup = crate::config::launcher_data_dir().join("offline_mp_config_backup.txt");
     cleanup_offline_mp_residue_preserving_config(game_dir, Some(&cfg_backup))?;
     strip_or_remove_managed_user_cfg(game_dir)?;
+
+    // Losslessly restore player's original PROFSAVE_profile (DX12 / Fullscreen / VSync / HDR) from .vr_bak
+    if let Some(p) = profsave_path {
+        let _ = restore_profsave_from_vr_backup(p)?;
+    }
+
+    // Zero-residue cleanup of HKCU high-performance dGPU registry values for VR sandbox executables
+    if let Some(target_dir) = active_vr_target.as_deref() {
+        let _ = unregister_vr_sandbox_dgpu_preference(target_dir);
+    }
+    if let Some(vr_dir) = sibling_vr_dir(game_dir) {
+        let same_as_target = active_vr_target.as_ref().is_some_and(|t| {
+            t.to_string_lossy()
+                .eq_ignore_ascii_case(&vr_dir.to_string_lossy())
+        });
+        if !same_as_target {
+            let _ = unregister_vr_sandbox_dgpu_preference(&vr_dir);
+        }
+    }
 
     let residues = audit_vanilla_purity(game_dir)?;
     if !residues.is_empty() {
@@ -939,8 +1236,13 @@ pub fn launch_vr_game_for_dir(
         } else {
             remount_existing_vr_sandbox(game_dir, profsave_path, false)?;
         }
-    } else if let Some(p) = profsave_path {
-        let _ = enforce_profsave_dx11(p)?;
+    } else {
+        if let Some(p) = profsave_path {
+            let _ = enforce_profsave_dx11(p)?;
+        }
+        if let Some(vr_sandbox) = resolve_active_vr_sandbox_dir(game_dir) {
+            let _ = register_vr_sandbox_dgpu_preference(&vr_sandbox);
+        }
     }
 
     let _ = disarm_ea_igo_shared_memory_best_effort();
@@ -1107,12 +1409,45 @@ mod tests {
         assert!(vr_dir.join("steam_appid.txt").is_file());
         assert!(!vr_dir.join("EAAntiCheat.GameServiceLauncher.exe").exists());
 
-        // Verify PROFSAVE_profile patched to DX11
-        assert!(fs::read_to_string(&prof).unwrap().contains("GstRender.Dx12Enabled 0"));
+        // Verify PROFSAVE_profile patched to DX11 + Windowed + NoVSync + NoHDR
+        let prof_patched = fs::read_to_string(&prof).unwrap();
+        assert!(prof_patched.contains("GstRender.Dx12Enabled 0"));
+        assert!(prof_patched.contains("GstRender.FullscreenEnabled 0"));
+        assert!(prof_patched.contains("GstRender.FullscreenMode 1"));
+        assert!(prof_patched.contains("GstRender.VSyncEnabled 0"));
+        assert!(prof_patched.contains("GstRender.HighDynamicRangeMode 0"));
+        assert!(prof_patched.contains("GstRender.HdrEnable 0"));
+        assert!(profsave_vr_backup_path(&prof).is_file());
 
-        // 2. Restore Vanilla Mode -> removes ONLY the Junction and restores original folder
-        let restore_msg = restore_vanilla_mode_impl(&game_dir, true).unwrap();
+        // Verify HKCU UserGpuPreferences registered for VR sandbox bf1.exe
+        let expected_reg_name = strip_verbatim_prefix(&vr_dir)
+            .join("bf1.exe")
+            .to_string_lossy()
+            .to_string();
+        let reg_val_after_install: Option<String> = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags(USER_GPU_PREFERENCES_SUBKEY, KEY_READ)
+            .ok()
+            .and_then(|k| k.get_value(&expected_reg_name).ok());
+        assert_eq!(
+            reg_val_after_install.as_deref(),
+            Some(HIGH_PERF_GPU_PREFERENCE_VALUE)
+        );
+
+        // 2. Restore Vanilla Mode -> removes ONLY the Junction, restores original folder,
+        //    losslessly restores PROFSAVE_profile from .vr_bak, and cleans HKCU dGPU registry value!
+        let restore_msg = restore_vanilla_mode_impl(&game_dir, Some(&prof), true).unwrap();
         assert_eq!(restore_msg, "已恢复纯净官方原版，可安全进行在线联机。");
+
+        // Verify PROFSAVE_profile restored byte-for-byte and .vr_bak removed
+        assert_eq!(fs::read_to_string(&prof).unwrap(), "GstRender.Dx12Enabled 1\n");
+        assert!(!profsave_vr_backup_path(&prof).exists());
+
+        // Verify HKCU UserGpuPreferences cleaned with zero residue
+        let reg_val_after_restore: Option<String> = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags(USER_GPU_PREFERENCES_SUBKEY, KEY_READ)
+            .ok()
+            .and_then(|k| k.get_value(&expected_reg_name).ok());
+        assert!(reg_val_after_restore.is_none());
 
         // Verify Battlefield 1 is back as a real directory with 0 residue, and Battlefield 1_VR survived intact!
         assert!(game_dir.is_dir() && !is_reparse_point(&game_dir));
@@ -1216,5 +1551,170 @@ mod tests {
         assert!(block.contains("Thread.MaxProcessorCount 8"));
         assert!(block.contains("RenderDevice.RenderAheadLimit 1"));
         assert!(!block.contains("DriverInternalThreadingEnable"));
+    }
+
+    fn build_synthetic_core_buffer(cores: &[(u8, u32)]) -> Vec<u8> {
+        let header_sz = std::mem::offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous);
+        let eff_class_off =
+            header_sz + std::mem::offset_of!(PROCESSOR_RELATIONSHIP, EfficiencyClass);
+        let group_count_off = header_sz + std::mem::offset_of!(PROCESSOR_RELATIONSHIP, GroupCount);
+        let group_mask_off = header_sz + std::mem::offset_of!(PROCESSOR_RELATIONSHIP, GroupMask);
+        let ga_sz = std::mem::size_of::<GROUP_AFFINITY>();
+        let rec_size = group_mask_off + ga_sz;
+
+        let mut buf = vec![0u8; cores.len() * rec_size];
+        let mut bit_cursor = 0usize;
+        for (idx, &(eff_class, thread_count)) in cores.iter().enumerate() {
+            let base = idx * rec_size;
+            buf[base..base + 4].copy_from_slice(&RelationProcessorCore.0.to_ne_bytes());
+            buf[base + 4..base + 8].copy_from_slice(&(rec_size as u32).to_ne_bytes());
+            buf[base + eff_class_off] = eff_class;
+            buf[base + group_count_off..base + group_count_off + 2]
+                .copy_from_slice(&1u16.to_ne_bytes());
+            let mut mask: usize = 0;
+            for t in 0..(thread_count as usize) {
+                let shift = (bit_cursor + t) % (usize::BITS as usize);
+                mask |= 1usize << shift;
+            }
+            bit_cursor += thread_count as usize;
+            let mask_off = base + group_mask_off + std::mem::offset_of!(GROUP_AFFINITY, Mask);
+            buf[mask_off..mask_off + std::mem::size_of::<usize>()]
+                .copy_from_slice(&mask.to_ne_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn hybrid_pe_core_efficiency_class_topology_and_worker_counts() {
+        // 1. Intel i5-13600K / 14600K: 6P (SMT=2, EffClass=1) + 8E (1T, EffClass=0) = 14C/20T -> 6 workers!
+        let mut cores_6p8e = vec![(1u8, 2u32); 6];
+        cores_6p8e.extend(vec![(0u8, 1u32); 8]);
+        let buf_6p8e = build_synthetic_core_buffer(&cores_6p8e);
+        let counts_6p8e = parse_processor_core_counts_buffer(&buf_6p8e);
+        assert_eq!(
+            counts_6p8e,
+            HostCpuCoreCounts {
+                physical_cores: 14,
+                p_cores: 6,
+                e_cores: 8,
+                logical_threads: 20,
+            }
+        );
+        assert_eq!(compute_frostbite_safe_worker_count(&counts_6p8e), 6);
+        let block_6p8e =
+            build_managed_user_cfg_block(&compute_frostbite_thread_budget_for_cores(&counts_6p8e));
+        assert!(block_6p8e.contains("6P+8E hybrid -> 6 P-core workers"));
+        assert!(block_6p8e.contains("Thread.ProcessorCount 6"));
+        assert!(block_6p8e.contains("Thread.MaxProcessorCount 6"));
+
+        // 2. Intel i7/i9: 8P (SMT=2, EffClass=1) + 8E (1T, EffClass=0) = 16C/24T -> 8 workers
+        let mut cores_8p8e = vec![(1u8, 2u32); 8];
+        cores_8p8e.extend(vec![(0u8, 1u32); 8]);
+        let counts_8p8e = parse_processor_core_counts_buffer(&build_synthetic_core_buffer(&cores_8p8e));
+        assert_eq!(counts_8p8e.p_cores, 8);
+        assert_eq!(counts_8p8e.e_cores, 8);
+        assert_eq!(compute_frostbite_safe_worker_count(&counts_8p8e), 8);
+
+        // 3. Homogeneous 8C/16T (all EffClass=0): 8P+0E -> 8 workers
+        let cores_8p0e = vec![(0u8, 2u32); 8];
+        let counts_8p0e = parse_processor_core_counts_buffer(&build_synthetic_core_buffer(&cores_8p0e));
+        assert_eq!(
+            counts_8p0e,
+            HostCpuCoreCounts {
+                physical_cores: 8,
+                p_cores: 8,
+                e_cores: 0,
+                logical_threads: 16,
+            }
+        );
+        assert_eq!(compute_frostbite_safe_worker_count(&counts_8p0e), 8);
+    }
+
+    #[test]
+    fn profsave_full_vr_normalization_and_lossless_restore_roundtrip() {
+        let root = make_temp_test_root("profsave_full_vr");
+        let prof = root.join("PROFSAVE_profile");
+        let original = "\
+GstRender.AmbientOcclusion 2\r\n\
+GstRender.Dx12Enabled 1\r\n\
+GstRender.FullscreenEnabled 1\r\n\
+GstRender.FullscreenMode 2\r\n\
+GstRender.VSyncEnabled 1\r\n\
+GstRender.HighDynamicRangeMode 2\r\n\
+GstRender.HdrEnable 1\r\n\
+GstAudio.Volume 0.800000\r\n";
+        fs::write(&prof, original).unwrap();
+
+        assert!(enforce_profsave_dx11(&prof).unwrap());
+        let normalized = fs::read_to_string(&prof).unwrap();
+        assert!(normalized.contains("GstRender.Dx12Enabled 0"));
+        assert!(normalized.contains("GstRender.FullscreenEnabled 0"));
+        assert!(normalized.contains("GstRender.FullscreenMode 1"));
+        assert!(normalized.contains("GstRender.VSyncEnabled 0"));
+        assert!(normalized.contains("GstRender.HighDynamicRangeMode 0"));
+        assert!(normalized.contains("GstRender.HdrEnable 0"));
+        assert!(normalized.contains("GstRender.AmbientOcclusion 2"));
+        assert!(normalized.contains("GstAudio.Volume 0.800000"));
+
+        // Backup preserves untouched original vanilla file
+        let bak = profsave_vr_backup_path(&prof);
+        assert!(bak.is_file());
+        assert_eq!(fs::read_to_string(&bak).unwrap(), original);
+
+        // Idempotent second run
+        assert!(!enforce_profsave_dx11(&prof).unwrap());
+
+        // Lossless restore brings back every vanilla setting and deletes .vr_bak
+        assert!(restore_profsave_from_vr_backup(&prof).unwrap());
+        assert_eq!(fs::read_to_string(&prof).unwrap(), original);
+        assert!(!bak.exists());
+
+        // Calling restore again is a clean no-op
+        assert!(!restore_profsave_from_vr_backup(&prof).unwrap());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hkcu_dgpu_preference_register_and_zero_residue_cleanup() {
+        let root = make_temp_test_root("dgpu_reg");
+        let vr_dir = root.join("Battlefield 1_VR");
+        fs::create_dir_all(&vr_dir).unwrap();
+        fs::write(vr_dir.join("bf1.exe"), b"EXE").unwrap();
+        fs::write(vr_dir.join("BF1OFFLINE.exe"), b"OFFLINE").unwrap();
+
+        let test_subkey = format!(
+            r"Software\BF1VRLauncher_Test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+
+        let written = register_dgpu_preferences_in_subkey(&test_subkey, &vr_dir).unwrap();
+        assert_eq!(written.len(), 2);
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        {
+            let key = hkcu.open_subkey_with_flags(&test_subkey, KEY_READ).unwrap();
+            for val_name in &written {
+                let got: String = key.get_value(val_name).unwrap();
+                assert_eq!(got, HIGH_PERF_GPU_PREFERENCE_VALUE);
+            }
+        }
+
+        let removed = unregister_dgpu_preferences_in_subkey(&test_subkey, &vr_dir).unwrap();
+        assert_eq!(removed, 2);
+
+        {
+            let key = hkcu.open_subkey_with_flags(&test_subkey, KEY_READ).unwrap();
+            for val_name in &written {
+                assert!(key.get_value::<String, _>(val_name).is_err());
+            }
+        }
+
+        let _ = hkcu.delete_subkey_all(&test_subkey);
+        let _ = fs::remove_dir_all(&root);
     }
 }

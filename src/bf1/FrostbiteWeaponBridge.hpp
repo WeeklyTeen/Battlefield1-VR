@@ -40,6 +40,8 @@ namespace IdkKey {
     inline constexpr uint8_t G         = 0x22;
     inline constexpr uint8_t LeftShift = 0x2A;
     inline constexpr uint8_t Z         = 0x2C;
+    inline constexpr uint8_t X         = 0x2D;
+    inline constexpr uint8_t C         = 0x2E;
     inline constexpr uint8_t V         = 0x2F;
     inline constexpr uint8_t M         = 0x32;
     inline constexpr uint8_t Space     = 0x39;
@@ -49,6 +51,8 @@ namespace IdkKey {
     inline constexpr uint8_t F4        = 0x3E;
     inline constexpr uint8_t F5        = 0x3F;
     inline constexpr uint8_t F6        = 0x40;
+    inline constexpr uint8_t F7        = 0x41;
+    inline constexpr uint8_t F8        = 0x42;
 } // namespace IdkKey
 
 /**
@@ -72,6 +76,29 @@ enum class WeaponHapticClass : uint8_t {
     LMG           = 4,
     Shotgun       = 5,
     MeleeOrGadget = 6,
+};
+
+// Wave 12: Phase 1 全量载具与武器席位 9 大统一 VR 操控原型（W1-W4 武器/乘员位 + D1-D3 陆海空悬停驾驶位 + D4/D5 安全桩）
+enum class VehicleSeatArchetype : uint8_t {
+    None                   = 0,
+    W1_OpenPintle          = 1,
+    W2_DampedTurret        = 2,
+    W3_IndirectArtillery   = 3,
+    W4_InfantryPassenger   = 4,
+    D1_TransportDriver     = 5,
+    D2_CombatDriver        = 6,
+    D3_HoverAirshipPilot   = 7,
+    D4_FixedWingPilot_Stub = 8,
+    D5_CavalryRider_Stub   = 9,
+};
+
+// Wave 12: 载具原生光学瞄具 / 观察缝 / 望远镜 / 向下投弹镜几何形态分类
+enum class VehicleOpticalSightShape : uint8_t {
+    None                 = 0,
+    CircularTelescopic   = 1,
+    RectangularVisorSlit = 2,
+    DualTubeBinocular    = 3,
+    DownwardBombSight    = 4,
 };
 
 struct CameraClassificationState {
@@ -110,6 +137,11 @@ enum NativeActionBit : uint32_t {
     kNativeActToggleProne     = 1u << 13,
     kNativeActToggleBigMap    = 1u << 14,
     kNativeActCycleVehicleSeat = 1u << 15,
+    kNativeActSelfRepair      = 1u << 16,
+    kNativeActVehicleSlot1    = 1u << 17,
+    kNativeActVehicleSlot2    = 1u << 18,
+    kNativeActVehicleSlot3    = 1u << 19,
+    kNativeActVehicleSlot4    = 1u << 20,
 };
 
 struct NativeActionInput {
@@ -122,6 +154,8 @@ struct NativeActionInput {
     bool sprint = false;
     bool crouch = false;
     bool jump = false;
+    bool selfRepairHeld = false;       // Wave 12: 载具长按自修 (ConceptFireCountermeasure 12 + IdkKey::X)
+    float airshipAltitudeAxis = 0.0f;  // Wave 12: D3 飞艇垂直升降轴 [-1..+1] (+Space / -LeftCtrl)
     uint32_t discreteTriggerMask = 0;  // 本帧边沿触发的 NativeActionBit 位掩码（自动维持 4 仿真 Tick）
 };
 
@@ -220,6 +254,12 @@ struct WeaponBridgeInput {
     bool infantryOpticalScopeActive = false;
     bool elevatedPeriscopeActive = false;
     float elevatedPeriscopeLiftMeters = 0.38f;
+
+    // Wave 12: Phase 1 载具自修、D3 飞艇垂直升降、向下投弹镜与 1..4 槽位直选输入
+    bool vehicleSelfRepairHeld = false;
+    float airshipAltitudeAxis = 0.0f;
+    bool airshipDownwardBombSightActive = false;
+    int8_t requestedVehicleSlot = -1;
 };
 
 struct WeaponBridgeState {
@@ -355,6 +395,29 @@ struct WeaponBridgeState {
     int32_t opticalSightType = 0;                   // WeaponZoomLevelData::SightType (+0x2C): 2=Magnifier, 3=Iron, 4=Short, 5=Medium, 6=Long
     float opticalZoomFovDeg = 55.0f;                // ZoomLevelData::FieldOfView (+0x10)
     float opticalMagnification = 1.0f;              // 55.0 / opticalZoomFovDeg, clamped [2.0 .. 12.0]
+
+    // Wave 12: Phase 1 载具全量席位分类、三维姿态、真实载具血量、1..4 槽位与人类可进席位掩码
+    VehicleSeatArchetype seatArchetype = VehicleSeatArchetype::None;
+    bool inVehicleDriver = false;
+    bool inHoverAirshipPilot = false;
+    bool inVehiclePassenger6DoF = false;
+    bool inIndirectArtillery = false;
+    bool airshipBombSlotActive = false;
+    bool hasVehicleFullAttitude = false;
+    DirectX::XMFLOAT4X4 mountBaseWorldMatrix = MakeIdentityFloat4x4();
+    float vehicleHullPitchRad = 0.0f;
+    float vehicleHullRollRad = 0.0f;
+    bool hasVehicleHealth = false;
+    float vehicleHealth = 100.0f;
+    float vehicleMaxHealth = 100.0f;
+    int32_t vehicleSlotCount = 0;
+    int32_t currentEntryOrder = 0;
+    int32_t humanEnterableSeatCount = 1;
+    uint8_t humanEnterableSeatMask = 0x01;
+    bool vehicleCanSelfRepair = false;
+    VehicleOpticalSightShape vehicleOpticalSightShape = VehicleOpticalSightShape::None;
+    float vehicleOpticalZoomFovDeg = 55.0f;
+    char vehicleSlotLabels[4][12]{ {""}, {""}, {""}, {""} };
 };
 
 struct WeaponBridgeDiagnostics {
@@ -446,6 +509,24 @@ public:
     // 查询当前 Win32 硬件鼠标指针是否处于显示状态（主菜单、战局部署大地图、ESC 暂停菜单及配装页均为 true；实时 3D 战斗与过场为 false）
     static bool IsWin32MouseCursorVisible() noexcept;
 
+    // Branch 3 纯函数：严格判定光标归属（仅当 OpenXR FOCUSED + BF1 窗口为前台 + 光标显示且落于 BF1 客户区内时才视为游戏内交互菜单）
+    static constexpr bool EvaluateMenuCursorOwnership(
+        bool xrFocused,
+        bool isForegroundGameWindow,
+        bool cursorShowing,
+        bool cursorInsideClientArea) noexcept
+    {
+        return xrFocused && isForegroundGameWindow && cursorShowing && cursorInsideClientArea;
+    }
+
+    // Branch 3: 寒霜进程内归属光标判定（彻底杜绝 OpenXR VISIBLE 系统面板/桌面副屏失焦误判为游戏内 ESC 菜单引发分辨率死循环）
+    static bool IsInGameInteractiveMenuCursorActive(HWND gameHwnd, bool xrFocused) noexcept;
+
+    // 由 VRGamePresenter 原子同步主游戏窗口句柄与 OpenXR FOCUSED 状态供引擎主线程查询
+    static void SetGameWindowAndXrFocus(HWND gameHwnd, bool xrFocused) noexcept;
+    static HWND GetTrackedGameWindow() noexcept;
+    static bool IsTrackedXrFocused() noexcept;
+
     // 读取 fb::RenderView::localTransform.y (+0x034) 实时士兵眼高（站 ~1.56m / 蹲 ~1.10m / 趴 ~0.40m）
     static float ReadLiveLocalEyeHeightMeters(uintptr_t renderViewVa, float fallbackMeters = 1.56f);
 
@@ -496,8 +577,9 @@ public:
     }
 
     // 菜单安全 UISettings::DrawEnable 策略（纯函数，供运行时与单元测试共用）：
-    // 仅当 VR 激活 + (步兵第一人称存活 或 非光学开镜态的固定武器/炮手位) + 未按 X 键查看 HUD + Win32 鼠标光标隐藏时，才隐藏原版全屏 2D HUD；
-    // 主菜单、ESC 暂停菜单（光标可见）、大地图、过场/阵亡引言、以及光学瞄具/潜望镜开镜期间一律保持/恢复 UISettings::DrawEnable = 1！
+    // 仅当 VR 激活 + (步兵第一人称存活 或 已接管的 Phase 1 固定武器/载具席位，含载具光学开镜态，杜绝 20 项平面 2D HUD 重影泄漏！)
+    // + 未按 X 键查看 HUD + Win32 鼠标光标隐藏时，才隐藏原版全屏 2D HUD；
+    // 主菜单、ESC 暂停菜单（光标可见）、大地图、过场/阵亡引言、以及未接管载具（如 D4/D5 Stub）一律保持/恢复原版 HUD！
     static constexpr bool ShouldHideVanillaHud(
         bool vrActive,
         ActiveCameraKind effectiveCamKind,
@@ -505,16 +587,15 @@ public:
         bool allowVanillaHudPeek,
         bool isWin32CursorVisible,
         bool inMountedWeapon = false,
-        bool mountedOpticalScopeActive = false) noexcept
+        bool /*mountedOpticalScopeActive*/ = false) noexcept
     {
         const bool infantryCombat =
             (effectiveCamKind == ActiveCameraKind::InfantryFirstPerson) && hasAliveSoldier;
-        const bool openSightMountedCombat =
+        const bool vehicleControlledCombat =
             (effectiveCamKind == ActiveCameraKind::VehicleOrTurret3D) &&
-            inMountedWeapon &&
-            !mountedOpticalScopeActive;
+            inMountedWeapon;
         return vrActive &&
-               (infantryCombat || openSightMountedCombat) &&
+               (infantryCombat || vehicleControlledCombat) &&
                !allowVanillaHudPeek &&
                !isWin32CursorVisible;
     }
@@ -1235,6 +1316,23 @@ public:
                 }
                 return false;
             };
+            if (hasSubCi(damageGiverName, "repair") ||
+                hasSubCi(damageGiverName, "smoke") ||
+                hasSubCi(damageGiverName, "pigeon") ||
+                hasSubCi(damageGiverName, "flare") ||
+                hasSubCi(damageGiverName, "spotlight") ||
+                hasSubCi(damageGiverName, "mine") ||
+                hasSubCi(damageGiverName, "crate") ||
+                hasSubCi(damageGiverName, "bag") ||
+                hasSubCi(damageGiverName, "emergency") ||
+                hasSubCi(damageGiverName, "dispenser") ||
+                hasSubCi(damageGiverName, "camera") ||
+                hasSubCi(damageGiverName, "callin") ||
+                hasSubCi(damageGiverName, "grenade") ||
+                hasSubCi(damageGiverName, "gas"))
+            {
+                return false;
+            }
             if (hasSubCi(damageGiverName, "shell") ||
                 hasSubCi(damageGiverName, "cannon") ||
                 hasSubCi(damageGiverName, "howitzer") ||
@@ -2337,6 +2435,670 @@ public:
         return fg;
     }
 
+    // =========================================================================
+    // Wave 12 纯函数库：Phase 1 全量载具席位分类 (W1-W4 / D1-D3 + D4/D5 Stub)、
+    // 光学瞄具几何分类、人类可进席位循环掩码、普季洛夫 180° 后炮塔翻转与 4 槽位铭牌
+    // =========================================================================
+
+    // 基于权威 EBX 元数据判定固定阵地/部署武器（彻底移除 maxPlayers == 1 误判单座战斗机/FT-17/火炮车/战马的缺陷！）
+    static inline bool IsAuthoritativeStationaryVehicleMetadata(
+        const char* vehCategoryIcon,
+        const char* vehTypeStr,
+        const char* vehNameSid,
+        bool isHeavyStationaryFlag) noexcept
+    {
+        if (isHeavyStationaryFlag) {
+            return true;
+        }
+        if (ContainsAsciiCaseInsensitive(vehCategoryIcon, "vehicles.stationary") ||
+            ContainsAsciiCaseInsensitive(vehCategoryIcon, "fortressturret") ||
+            ContainsAsciiCaseInsensitive(vehCategoryIcon, "stationary"))
+        {
+            return true;
+        }
+        // 显式排除全部移动载具（含所有 maxPlayers == 1 的单座飞机/FT-17/火炮车/战马与多座巨兽）
+        if (ContainsAsciiCaseInsensitive(vehTypeStr, "horse") ||
+            ContainsAsciiCaseInsensitive(vehNameSid, "horse") ||
+            ContainsAsciiCaseInsensitive(vehCategoryIcon, "horse") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "plane") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "fighter") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "bomber") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "spad") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "camel") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "albatros") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "fokker") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "bristol") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "rumpler") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "halberstadt") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "salmson") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "gotha") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "caproni") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "muromets") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "pigeon") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "ft17") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "ft_17") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "piercearrow") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "artillerytruck") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "markv") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "a7v") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "chamond") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "putilov") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "garford") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "char2c") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "armoredtrain") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "dreadnought") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "ironduke") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "destroyer") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "zeppelin") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "airship") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "astratorres"))
+        {
+            return false;
+        }
+        return ContainsAsciiCaseInsensitive(vehTypeStr, "stationary") ||
+               ContainsAsciiCaseInsensitive(vehTypeStr, "vickers") ||
+               ContainsAsciiCaseInsensitive(vehTypeStr, "maxim") ||
+               ContainsAsciiCaseInsensitive(vehTypeStr, "beckerm") ||
+               ContainsAsciiCaseInsensitive(vehTypeStr, "fieldgun") ||
+               ContainsAsciiCaseInsensitive(vehTypeStr, "fk96") ||
+               ContainsAsciiCaseInsensitive(vehTypeStr, "fk_96") ||
+               ContainsAsciiCaseInsensitive(vehTypeStr, "qf1") ||
+               ContainsAsciiCaseInsensitive(vehTypeStr, "fortressturret") ||
+               ContainsAsciiCaseInsensitive(vehTypeStr, "coastalcannon") ||
+               ContainsAsciiCaseInsensitive(vehTypeStr, "sk45") ||
+               ContainsAsciiCaseInsensitive(vehTypeStr, "ru_dago") ||
+               ContainsAsciiCaseInsensitive(vehTypeStr, "bl9") ||
+               ContainsAsciiCaseInsensitive(vehTypeStr, "siegegun") ||
+               ContainsAsciiCaseInsensitive(vehTypeStr, "mortar") ||
+               ContainsAsciiCaseInsensitive(vehTypeStr, "aa_gun") ||
+               ContainsAsciiCaseInsensitive(vehNameSid, "stationary") ||
+               ContainsAsciiCaseInsensitive(vehNameSid, "maxim") ||
+               ContainsAsciiCaseInsensitive(vehNameSid, "vickers") ||
+               ContainsAsciiCaseInsensitive(vehNameSid, "fk96") ||
+               ContainsAsciiCaseInsensitive(vehNameSid, "fieldgun") ||
+               ContainsAsciiCaseInsensitive(vehNameSid, "fortressturret") ||
+               ContainsAsciiCaseInsensitive(vehNameSid, "coastal") ||
+               ContainsAsciiCaseInsensitive(vehNameSid, "mortar") ||
+               ContainsAsciiCaseInsensitive(vehNameSid, "bl9") ||
+               ContainsAsciiCaseInsensitive(vehNameSid, "qf1");
+    }
+
+    // 判定曲射地图火炮武器/席位（覆盖支援兵迫击炮、BL 9.2 攻城炮、305mm 岸防巨炮、无畏舰 0/1 号主炮、装甲列车迫击炮、火炮车/Mark V 迫击炮槽）
+    static inline bool IsIndirectArtilleryMetadata(
+        const char* vehTypeStr,
+        const char* vehNameSid,
+        const char* activeWeaponDmgName,
+        int32_t entryOrder = 0) noexcept
+    {
+        if (ContainsAsciiCaseInsensitive(activeWeaponDmgName, "mortar") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "indirect") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "bl9") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "siege") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "dreadnought") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "305mm") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "coastalgun"))
+        {
+            return true;
+        }
+        if (ContainsAsciiCaseInsensitive(vehTypeStr, "bl9") ||
+            ContainsAsciiCaseInsensitive(vehNameSid, "bl9") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "ru_dago") ||
+            ContainsAsciiCaseInsensitive(vehNameSid, "ru_dago"))
+        {
+            return true;
+        }
+        if ((ContainsAsciiCaseInsensitive(vehTypeStr, "ironduke") ||
+             ContainsAsciiCaseInsensitive(vehTypeStr, "dreadnought") ||
+             ContainsAsciiCaseInsensitive(vehNameSid, "dreadnought")) &&
+            (entryOrder == 0 || entryOrder == 1))
+        {
+            return true;
+        }
+        if ((ContainsAsciiCaseInsensitive(vehTypeStr, "armoredtrain") ||
+             ContainsAsciiCaseInsensitive(vehNameSid, "armoredtrain")) &&
+            entryOrder == 0)
+        {
+            return true;
+        }
+        // 支援兵迫击炮（固定部署武器，非移动载具）
+        if (IsAuthoritativeStationaryVehicleMetadata(nullptr, vehTypeStr, vehNameSid, false) &&
+            (ContainsAsciiCaseInsensitive(vehTypeStr, "mortar") ||
+             ContainsAsciiCaseInsensitive(vehNameSid, "mortar")))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    // Wave 12 核心纯函数：从权威 EBX 元数据分类 9 大 VR 席位原型 (W1-W4 / D1-D3 + D4/D5 安全桩)
+    static inline VehicleSeatArchetype ClassifyVehicleSeatArchetype(
+        const char* vehCategoryIcon,
+        const char* vehTypeStr,
+        const char* vehNameSid,
+        bool isHeavyStationary,
+        int32_t entryOrder,
+        const char* inputConceptName,
+        int32_t seatWeaponCount,
+        bool isDamped,
+        bool hasIndirectFireWeapon,
+        int32_t /*maxPlayers*/) noexcept
+    {
+        // 1. 战马骑兵 (Horse) 严格归入 D5_CavalryRider_Stub，绝不误判为固定武器或坦克！
+        if (ContainsAsciiCaseInsensitive(vehCategoryIcon, "horse") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "horse") ||
+            ContainsAsciiCaseInsensitive(vehNameSid, "horse") ||
+            ContainsAsciiCaseInsensitive(inputConceptName, "horse"))
+        {
+            return VehicleSeatArchetype::D5_CavalryRider_Stub;
+        }
+
+        // 2. 权威固定阵地/部署武器 (Vickers/Maxim/Becker/QF1/FK96/Fortress/SK45/Support Mortar/BL9.2/305mm)
+        const bool isStationary = IsAuthoritativeStationaryVehicleMetadata(
+            vehCategoryIcon, vehTypeStr, vehNameSid, isHeavyStationary);
+        if (isStationary) {
+            if (hasIndirectFireWeapon) {
+                return VehicleSeatArchetype::W3_IndirectArtillery;
+            }
+            return isDamped
+                ? VehicleSeatArchetype::W2_DampedTurret
+                : VehicleSeatArchetype::W1_OpenPintle;
+        }
+
+        const bool isSoldierConcept = ContainsAsciiCaseInsensitive(inputConceptName, "soldier");
+        const bool isGunnerConcept  = ContainsAsciiCaseInsensitive(inputConceptName, "gunner");
+
+        // 3. W4 敞开步兵乘员/维修位 (摩托挎斗 Entry[1] / 侦察车 Entry[2] / 重轰炸机维修舱 Entry[3])
+        if (entryOrder > 0 && seatWeaponCount <= 0 && !hasIndirectFireWeapon &&
+            (isSoldierConcept || !isGunnerConcept))
+        {
+            return VehicleSeatArchetype::W4_InfantryPassenger;
+        }
+
+        // 4. 移动载具主驾 / 飞行员 / 舵手位 (entryOrder == 0 且非纯炮手概念)
+        if (entryOrder == 0 && !isGunnerConcept) {
+            // 4a. D3 平飞悬停飞艇主驾 (L30 齐柏林 / C 级飞艇 —— 必须在固定翼飞机前判定，因 C 级使用 InputConcepts_Airplane!)
+            const bool isAirship =
+                ContainsAsciiCaseInsensitive(vehCategoryIcon, "airship") ||
+                ContainsAsciiCaseInsensitive(vehCategoryIcon, "zeppelin") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "zeppelin") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "airship") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "astratorres") ||
+                ContainsAsciiCaseInsensitive(vehNameSid, "zeppelin") ||
+                ContainsAsciiCaseInsensitive(vehNameSid, "airship");
+            if (isAirship) {
+                return VehicleSeatArchetype::D3_HoverAirshipPilot;
+            }
+
+            // 4b. D4 固定翼飞机飞行员安全桩 (全部单座战斗机/双座攻击机/三座轰炸机/四座重轰炸机/信鸽)
+            const bool isFixedWing =
+                ContainsAsciiCaseInsensitive(inputConceptName, "airplane") ||
+                ContainsAsciiCaseInsensitive(vehCategoryIcon, "plane") ||
+                ContainsAsciiCaseInsensitive(vehCategoryIcon, "fighter") ||
+                ContainsAsciiCaseInsensitive(vehCategoryIcon, "bomber") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "plane") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "fighter") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "bomber") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "spad") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "camel") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "albatros") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "fokker") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "bristol") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "rumpler") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "halberstadt") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "salmson") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "gotha") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "caproni") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "muromets") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "pigeon") ||
+                ContainsAsciiCaseInsensitive(vehNameSid, "fighter") ||
+                ContainsAsciiCaseInsensitive(vehNameSid, "bomber") ||
+                ContainsAsciiCaseInsensitive(vehNameSid, "attackplane") ||
+                ContainsAsciiCaseInsensitive(vehNameSid, "pigeon");
+            if (isFixedWing) {
+                return VehicleSeatArchetype::D4_FixedWingPilot_Stub;
+            }
+
+            // 4c. D2 主战装甲/巨舰驾驶位 (全系坦克/火炮装甲车/普季洛夫/驱逐舰/装甲列车/无畏舰/Char 2C)
+            const bool isCombatDriverVehicle =
+                ContainsAsciiCaseInsensitive(vehTypeStr, "ft17") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "ft_17") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "markv") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "a7v") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "chamond") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "piercearrow") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "artillerytruck") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "putilov") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "garford") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "char2c") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "destroyer") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "armoredtrain") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "dreadnought") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "ironduke") ||
+                ContainsAsciiCaseInsensitive(vehNameSid, "tank") ||
+                ContainsAsciiCaseInsensitive(vehNameSid, "destroyer") ||
+                ContainsAsciiCaseInsensitive(vehNameSid, "armoredtrain") ||
+                ContainsAsciiCaseInsensitive(vehNameSid, "dreadnought") ||
+                ContainsAsciiCaseInsensitive(vehNameSid, "char2c") ||
+                ContainsAsciiCaseInsensitive(vehNameSid, "putilov");
+
+            const bool isCarConcept =
+                ContainsAsciiCaseInsensitive(inputConceptName, "_car") ||
+                ContainsAsciiCaseInsensitive(inputConceptName, "carinput") ||
+                ContainsAsciiCaseInsensitive(inputConceptName, "boat");
+            const bool isTankConcept =
+                ContainsAsciiCaseInsensitive(inputConceptName, "tank");
+
+            // 4d. D1 纯运输驾驶/鱼雷艇位 (侦察车/摩托/装甲车主驾/登陆艇/M.A.S. 鱼雷快艇)
+            const bool isTransportDriverVehicle =
+                !isCombatDriverVehicle &&
+                (isCarConcept ||
+                 ContainsAsciiCaseInsensitive(vehCategoryIcon, "transport") ||
+                 ContainsAsciiCaseInsensitive(vehCategoryIcon, "car") ||
+                 ContainsAsciiCaseInsensitive(vehCategoryIcon, "boat") ||
+                 ContainsAsciiCaseInsensitive(vehTypeStr, "motorcycle") ||
+                 ContainsAsciiCaseInsensitive(vehTypeStr, "mc18") ||
+                 ContainsAsciiCaseInsensitive(vehTypeStr, "sidecar") ||
+                 ContainsAsciiCaseInsensitive(vehTypeStr, "scoutcar") ||
+                 ContainsAsciiCaseInsensitive(vehTypeStr, "m30") ||
+                 ContainsAsciiCaseInsensitive(vehTypeStr, "kft") ||
+                 ContainsAsciiCaseInsensitive(vehTypeStr, "37-95") ||
+                 ContainsAsciiCaseInsensitive(vehTypeStr, "rollsroyce") ||
+                 ContainsAsciiCaseInsensitive(vehTypeStr, "rnas") ||
+                 ContainsAsciiCaseInsensitive(vehTypeStr, "ev4") ||
+                 ContainsAsciiCaseInsensitive(vehTypeStr, "romfell") ||
+                 ContainsAsciiCaseInsensitive(vehTypeStr, "fiat") ||
+                 ContainsAsciiCaseInsensitive(vehTypeStr, "armoredcar") ||
+                 ContainsAsciiCaseInsensitive(vehTypeStr, "ylighter") ||
+                 ContainsAsciiCaseInsensitive(vehTypeStr, "y_lighter") ||
+                 ContainsAsciiCaseInsensitive(vehTypeStr, "landingcraft") ||
+                 ContainsAsciiCaseInsensitive(vehTypeStr, "mas15") ||
+                 ContainsAsciiCaseInsensitive(vehTypeStr, "mas_") ||
+                 ContainsAsciiCaseInsensitive(vehTypeStr, "torpedoboat") ||
+                 (!isTankConcept && seatWeaponCount <= 0 && !hasIndirectFireWeapon));
+            if (isTransportDriverVehicle) {
+                return VehicleSeatArchetype::D1_TransportDriver;
+            }
+            return VehicleSeatArchetype::D2_CombatDriver;
+        }
+
+        // 5. 多乘员载具非驾驶炮手位 (entryOrder > 0 或显式 VeniceGunnerInputConcepts)
+        if (hasIndirectFireWeapon) {
+            return VehicleSeatArchetype::W3_IndirectArtillery;
+        }
+        return isDamped
+            ? VehicleSeatArchetype::W2_DampedTurret
+            : VehicleSeatArchetype::W1_OpenPintle;
+    }
+
+    // Wave 12 核心纯函数：分类载具原生光学瞄具几何形态 (CircularTelescopic / RectangularVisorSlit / DualTubeBinocular / DownwardBombSight)
+    static inline VehicleOpticalSightShape ClassifyVehicleOpticalSightShape(
+        VehicleSeatArchetype archetype,
+        bool hasOpticalScope,
+        float altViewFovDeg,
+        const char* vehTypeStr,
+        const char* activeWeaponDmgName,
+        bool airshipBombSlotActive = false) noexcept
+    {
+        if (archetype == VehicleSeatArchetype::D3_HoverAirshipPilot) {
+            if (airshipBombSlotActive ||
+                ContainsAsciiCaseInsensitive(activeWeaponDmgName, "bomb"))
+            {
+                return VehicleOpticalSightShape::DownwardBombSight;
+            }
+            if (ContainsAsciiCaseInsensitive(activeWeaponDmgName, "callin") ||
+                ContainsAsciiCaseInsensitive(activeWeaponDmgName, "barrage") ||
+                ContainsAsciiCaseInsensitive(activeWeaponDmgName, "binoc") ||
+                ContainsAsciiCaseInsensitive(activeWeaponDmgName, "spot") ||
+                (hasOpticalScope && std::isfinite(altViewFovDeg) && altViewFovDeg > 1.0f && altViewFovDeg <= 15.0f))
+            {
+                return VehicleOpticalSightShape::DualTubeBinocular;
+            }
+            return hasOpticalScope
+                ? VehicleOpticalSightShape::DownwardBombSight
+                : VehicleOpticalSightShape::None;
+        }
+
+        if (!hasOpticalScope) {
+            return VehicleOpticalSightShape::None;
+        }
+
+        // 11° 无畏舰炮击呼叫望远镜 (L 级驱逐舰 Entry[0] / 任意望远镜与炮击呼叫镜)
+        if (ContainsAsciiCaseInsensitive(activeWeaponDmgName, "callin") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "barrage") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "binoc") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "periscope") ||
+            (std::isfinite(altViewFovDeg) && altViewFovDeg > 1.0f && altViewFovDeg <= 13.5f))
+        {
+            return VehicleOpticalSightShape::DualTubeBinocular;
+        }
+
+        if (ContainsAsciiCaseInsensitive(activeWeaponDmgName, "bomb")) {
+            return VehicleOpticalSightShape::DownwardBombSight;
+        }
+
+        const bool isHighMagCannonWeapon =
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "shell") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "cannon") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "howitzer") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "fieldgun") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "fk96") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "anti-tank") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "at_") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "at ") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "tankgewehr") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "13pdr") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "57mm") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "75mm") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "76mm") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "4inch") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "sk45") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "fortress") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "fk96") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "fk_96") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "fortressturret") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "coastalcannon") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "destroyer");
+
+        const bool isArmoredVisorVehicle =
+            ContainsAsciiCaseInsensitive(vehTypeStr, "a7v") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "chamond") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "markv") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "ft17") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "ft_17") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "char2c") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "rnas") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "ev4") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "romfell") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "fiat") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "rollsroyce") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "armoredcar") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "putilov") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "garford");
+
+        const bool isMgOrVisorWeapon =
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "hmg") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "lmg") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "mg") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "flamer") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "flame") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "case") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "visor") ||
+            (!activeWeaponDmgName || activeWeaponDmgName[0] == '\0');
+
+        if (isArmoredVisorVehicle &&
+            (isMgOrVisorWeapon || (std::isfinite(altViewFovDeg) && altViewFovDeg >= 28.0f && !isHighMagCannonWeapon)))
+        {
+            return VehicleOpticalSightShape::RectangularVisorSlit;
+        }
+        if (isHighMagCannonWeapon || (std::isfinite(altViewFovDeg) && altViewFovDeg > 1.0f && altViewFovDeg < 28.0f)) {
+            return VehicleOpticalSightShape::CircularTelescopic;
+        }
+        return isArmoredVisorVehicle
+            ? VehicleOpticalSightShape::RectangularVisorSlit
+            : VehicleOpticalSightShape::CircularTelescopic;
+    }
+
+    // Wave 12 纯函数：按人类可进席位掩码 (bit i = EntryOrderNumber i -> F1..F8) 循环切换下一/上一有效席位，
+    // 自动跳过 ForbiddenForHuman AI 席位（如空战飞艇 Entry[0]）与空槽缺口（如无畏舰空缺 Entry[2]）！
+    static constexpr int32_t CycleHumanEnterableSeat(
+        int32_t currentEntryOrder,
+        uint8_t humanEnterableSeatMask,
+        int32_t stepDirection) noexcept
+    {
+        const int32_t cur = (currentEntryOrder >= 0 && currentEntryOrder < 8) ? currentEntryOrder : 0;
+        if (humanEnterableSeatMask == 0u) {
+            return cur;
+        }
+        const int32_t dir = (stepDirection < 0) ? -1 : 1;
+        for (int32_t offset = 1; offset <= 8; ++offset) {
+            const int32_t cand = (cur + dir * offset + 8) & 7;
+            if ((humanEnterableSeatMask & static_cast<uint8_t>(1u << cand)) != 0u) {
+                return cand;
+            }
+        }
+        return cur;
+    }
+
+    static constexpr int32_t CountHumanEnterableSeats(uint8_t humanEnterableSeatMask) noexcept {
+        int32_t cnt = 0;
+        for (int32_t i = 0; i < 8; ++i) {
+            if ((humanEnterableSeatMask & static_cast<uint8_t>(1u << i)) != 0u) {
+                ++cnt;
+            }
+        }
+        return (cnt > 0) ? cnt : 1;
+    }
+
+    static constexpr uint8_t GetSeatIdkScanCodeForEntryOrder(int32_t entryOrder) noexcept {
+        switch (entryOrder) {
+        case 0: return IdkKey::F1;
+        case 1: return IdkKey::F2;
+        case 2: return IdkKey::F3;
+        case 3: return IdkKey::F4;
+        case 4: return IdkKey::F5;
+        case 5: return IdkKey::F6;
+        case 6: return IdkKey::F7;
+        case 7: return IdkKey::F8;
+        default: return 0u;
+        }
+    }
+
+    // Wave 12 纯函数：寒霜车体 LinearTransform (row0=+Left, row1=+Up, row2=+Fwd) -> OpenXR/相机基底 (row0=+Right, row1=+Up, row2=+Back)
+    static inline DirectX::XMFLOAT4X4 ConvertFrostbiteLinearToCameraMatrix(
+        const DirectX::XMFLOAT4X4& fbMat) noexcept
+    {
+        DirectX::XMFLOAT4X4 out{};
+        out._11 = -fbMat._11; out._12 = -fbMat._12; out._13 = -fbMat._13; out._14 = 0.0f;
+        out._21 =  fbMat._21; out._22 =  fbMat._22; out._23 =  fbMat._23; out._24 = 0.0f;
+        out._31 = -fbMat._31; out._32 = -fbMat._32; out._33 = -fbMat._33; out._34 = 0.0f;
+        out._41 =  fbMat._41; out._42 =  fbMat._42; out._43 =  fbMat._43; out._44 = 1.0f;
+        return out;
+    }
+
+    // Wave 12 纯函数：普季洛夫·加福德突击车 (Putilov-Garford) 驾驶员 2 号车尾 76mm 火炮槽位激活时，
+    // 将相机参考基底 mountBaseWorldMatrix 绕局部 +Up 轴精确旋转 180°（row0=-row0, row1=+row1, row2=-row2, det=+1）
+    static inline bool IsPutilovGarfordVehicle(const char* vehTypeStr, const char* vehNameSid) noexcept {
+        return ContainsAsciiCaseInsensitive(vehTypeStr, "putilov") ||
+               ContainsAsciiCaseInsensitive(vehTypeStr, "garford") ||
+               ContainsAsciiCaseInsensitive(vehNameSid, "putilov") ||
+               ContainsAsciiCaseInsensitive(vehNameSid, "garford");
+    }
+
+    static inline DirectX::XMFLOAT4X4 ComputePutilovRearTurretMountBase(
+        const DirectX::XMFLOAT4X4& baseCamWorldMatrix,
+        bool isPutilovGarford,
+        bool isRearCannonSlotActive) noexcept
+    {
+        if (!isPutilovGarford || !isRearCannonSlotActive) {
+            return baseCamWorldMatrix;
+        }
+        DirectX::XMFLOAT4X4 out = baseCamWorldMatrix;
+        out._11 = -baseCamWorldMatrix._11; out._12 = -baseCamWorldMatrix._12; out._13 = -baseCamWorldMatrix._13; out._14 = 0.0f;
+        out._21 =  baseCamWorldMatrix._21; out._22 =  baseCamWorldMatrix._22; out._23 =  baseCamWorldMatrix._23; out._24 = 0.0f;
+        out._31 = -baseCamWorldMatrix._31; out._32 = -baseCamWorldMatrix._32; out._33 = -baseCamWorldMatrix._33; out._34 = 0.0f;
+        out._41 =  baseCamWorldMatrix._41; out._42 =  baseCamWorldMatrix._42; out._43 =  baseCamWorldMatrix._43; out._44 = 1.0f;
+        return out;
+    }
+
+    // Wave 12 纯函数：将移动载具真实车体三维姿态 (hullCam: OpenXR/相机约定 row0=+Right, row1=+Up, row2=+Back)
+    // 与炮塔观察相机 (incomingCam) 的水平相对方位角合成——严格保留车体三维纵坡俯仰与侧倾平面，彻底剔除炮管高仰角 (+45°..+85° AA/主炮) 对 VR 地平线的错误倾转！
+    //   - 当 incomingCam 接近天顶/天底 (|projBack|^2 < 0.04) 时，无缝回退至 camRight 投影求方位角，零奇点抖动；
+    //   - 普季洛夫·加福德后炮塔槽激活且 cos(turretRelYaw) > 0.707 时自动叠加 180° 后向翻转，且避免对已朝后相机二次翻转；
+    //   - 输出矩阵平移采用 incomingCam 眼位，行基严格正交右手 (det = +1)。
+    static inline DirectX::XMFLOAT4X4 ComposeHullAttitudeWithTurretAzimuth(
+        const DirectX::XMFLOAT4X4& hullCam,
+        const DirectX::XMFLOAT4X4& incomingCam,
+        bool isPutilovGarford = false,
+        bool isRearCannonActive = false) noexcept
+    {
+        using namespace DirectX;
+        XMVECTOR hRight = XMVectorSet(hullCam._11, hullCam._12, hullCam._13, 0.0f);
+        XMVECTOR hUp    = XMVectorSet(hullCam._21, hullCam._22, hullCam._23, 0.0f);
+        if (!std::isfinite(hullCam._11) || !std::isfinite(hullCam._12) || !std::isfinite(hullCam._13) ||
+            XMVectorGetX(XMVector3LengthSq(hRight)) < 1e-6f)
+        {
+            hRight = XMVectorSet(1.0f, 0.0f, 0.0f, 0.0f);
+        } else {
+            hRight = XMVector3Normalize(hRight);
+        }
+        if (!std::isfinite(hullCam._21) || !std::isfinite(hullCam._22) || !std::isfinite(hullCam._23) ||
+            XMVectorGetX(XMVector3LengthSq(hUp)) < 1e-6f)
+        {
+            hUp = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+        } else {
+            hUp = XMVector3Normalize(hUp);
+        }
+        XMVECTOR hBack = XMVector3Cross(hRight, hUp);
+        if (XMVectorGetX(XMVector3LengthSq(hBack)) < 1e-5f) {
+            const XMVECTOR fallbackUp = (std::fabs(XMVectorGetY(hRight)) < 0.9f)
+                ? XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f)
+                : XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f);
+            hBack = XMVector3Normalize(XMVector3Cross(hRight, fallbackUp));
+        } else {
+            hBack = XMVector3Normalize(hBack);
+        }
+        hUp = XMVector3Normalize(XMVector3Cross(hBack, hRight));
+
+        // 投影炮塔相机 Back (row2) 至车体局部水平面 (hRight, hBack)；接近天顶/天底时回退至 camRight (row0)
+        float turretRelYaw = 0.0f;
+        const XMVECTOR cBack = XMVectorSet(incomingCam._31, incomingCam._32, incomingCam._33, 0.0f);
+        const XMVECTOR cRight = XMVectorSet(incomingCam._11, incomingCam._12, incomingCam._13, 0.0f);
+        const bool cBackValid =
+            std::isfinite(incomingCam._31) && std::isfinite(incomingCam._32) && std::isfinite(incomingCam._33) &&
+            XMVectorGetX(XMVector3LengthSq(cBack)) > 1e-6f;
+        const bool cRightValid =
+            std::isfinite(incomingCam._11) && std::isfinite(incomingCam._12) && std::isfinite(incomingCam._13) &&
+            XMVectorGetX(XMVector3LengthSq(cRight)) > 1e-6f;
+
+        if (cBackValid) {
+            const XMVECTOR cBackN = XMVector3Normalize(cBack);
+            const float projR = XMVectorGetX(XMVector3Dot(cBackN, hRight));
+            const float projB = XMVectorGetX(XMVector3Dot(cBackN, hBack));
+            const float projLenSq = projR * projR + projB * projB;
+            if (projLenSq >= 0.04f) {
+                turretRelYaw = std::atan2(projR, projB);
+            } else if (cRightValid) {
+                const XMVECTOR cRightN = XMVector3Normalize(cRight);
+                const float rProjR = XMVectorGetX(XMVector3Dot(cRightN, hRight));
+                const float rProjB = XMVectorGetX(XMVector3Dot(cRightN, hBack));
+                if (rProjR * rProjR + rProjB * rProjB > 1e-6f) {
+                    turretRelYaw = std::atan2(-rProjB, rProjR);
+                }
+            }
+        } else if (cRightValid) {
+            const XMVECTOR cRightN = XMVector3Normalize(cRight);
+            const float rProjR = XMVectorGetX(XMVector3Dot(cRightN, hRight));
+            const float rProjB = XMVectorGetX(XMVector3Dot(cRightN, hBack));
+            if (rProjR * rProjR + rProjB * rProjB > 1e-6f) {
+                turretRelYaw = std::atan2(-rProjB, rProjR);
+            }
+        }
+
+        if (isPutilovGarford && isRearCannonActive && std::cos(turretRelYaw) > 0.707f) {
+            turretRelYaw += XM_PI;
+        }
+
+        const float c = std::cos(turretRelYaw);
+        const float s = std::sin(turretRelYaw);
+        const XMVECTOR outRight = XMVector3Normalize(XMVectorSubtract(XMVectorScale(hRight, c), XMVectorScale(hBack, s)));
+        const XMVECTOR outBack  = XMVector3Normalize(XMVectorAdd(XMVectorScale(hRight, s), XMVectorScale(hBack, c)));
+        const XMVECTOR outUp    = XMVector3Normalize(XMVector3Cross(outBack, outRight));
+
+        const bool useCamPos =
+            std::isfinite(incomingCam._41) && std::isfinite(incomingCam._42) && std::isfinite(incomingCam._43);
+        const XMVECTOR outPos = useCamPos
+            ? XMVectorSet(incomingCam._41, incomingCam._42, incomingCam._43, 1.0f)
+            : XMVectorSet(hullCam._41, hullCam._42, hullCam._43, 1.0f);
+
+        XMFLOAT4X4 out{};
+        XMStoreFloat4x4(&out, XMMATRIX(
+            XMVectorSetW(outRight, 0.0f),
+            XMVectorSetW(outUp,    0.0f),
+            XMVectorSetW(outBack,  0.0f),
+            outPos));
+        return out;
+    }
+
+    // Wave 12 纯函数：从 OpenXR/相机基底矩阵 (row0=+Right, row1=+Up, row2=+Back) 提取车体纵坡俯仰角与横滚侧倾角（弧度）
+    static inline void ExtractPitchRollFromCameraMatrix(
+        const DirectX::XMFLOAT4X4& camMat,
+        float& outPitchRad,
+        float& outRollRad) noexcept
+    {
+        const float fwdY = -camMat._32;
+        outPitchRad = std::isfinite(fwdY) ? std::asin(std::clamp(fwdY, -1.0f, 1.0f)) : 0.0f;
+        if (std::isfinite(camMat._12) && std::isfinite(camMat._22) &&
+            (std::fabs(camMat._12) >= 1e-5f || std::fabs(camMat._22) >= 1e-5f))
+        {
+            outRollRad = std::atan2(camMat._12, camMat._22);
+        } else {
+            outRollRad = 0.0f;
+        }
+    }
+
+    // Wave 12 纯函数：格式化载具 1..4 槽位紧凑大写简标（同时覆盖主副武器与全部战术配备槽：SMOKE/REPAIR/GAS/MINE/FLARE/PIGEON/SPOT/CRATE/BOMB/TORP/FLAME/CALLIN/MORTAR）
+    static inline void FormatVehicleSlotLabel(
+        const char* damageGiverName,
+        bool activeWeaponIsCannon,
+        bool isStationaryMount,
+        char outLabel[12]) noexcept
+    {
+        if (!outLabel) return;
+        const char* chosen = nullptr;
+        if (damageGiverName && damageGiverName[0] != '\0') {
+            if (ContainsAsciiCaseInsensitive(damageGiverName, "emergency") ||
+                ContainsAsciiCaseInsensitive(damageGiverName, "repair"))
+            {
+                chosen = "REPAIR";
+            } else if (ContainsAsciiCaseInsensitive(damageGiverName, "smoke")) {
+                chosen = "SMOKE";
+            } else if (ContainsAsciiCaseInsensitive(damageGiverName, "gas")) {
+                chosen = "GAS";
+            } else if (ContainsAsciiCaseInsensitive(damageGiverName, "pigeon")) {
+                chosen = "PIGEON";
+            } else if (ContainsAsciiCaseInsensitive(damageGiverName, "spotlight")) {
+                chosen = "LIGHT";
+            } else if (ContainsAsciiCaseInsensitive(damageGiverName, "flare")) {
+                chosen = "FLARE";
+            } else if (ContainsAsciiCaseInsensitive(damageGiverName, "mine")) {
+                chosen = "MINE";
+            } else if (ContainsAsciiCaseInsensitive(damageGiverName, "crate") ||
+                       ContainsAsciiCaseInsensitive(damageGiverName, "dispenser") ||
+                       ContainsAsciiCaseInsensitive(damageGiverName, "bag"))
+            {
+                chosen = "SUPPLY";
+            } else if (ContainsAsciiCaseInsensitive(damageGiverName, "callin") ||
+                       ContainsAsciiCaseInsensitive(damageGiverName, "barrage") ||
+                       ContainsAsciiCaseInsensitive(damageGiverName, "binoc"))
+            {
+                chosen = "CALLIN";
+            } else if (ContainsAsciiCaseInsensitive(damageGiverName, "camera") ||
+                       ContainsAsciiCaseInsensitive(damageGiverName, "spot"))
+            {
+                chosen = "SPOT";
+            } else if (ContainsAsciiCaseInsensitive(damageGiverName, "bomb")) {
+                chosen = "BOMB";
+            } else if (ContainsAsciiCaseInsensitive(damageGiverName, "torpedo")) {
+                chosen = "TORP";
+            } else if (ContainsAsciiCaseInsensitive(damageGiverName, "flame")) {
+                chosen = "FLAME";
+            } else if (ContainsAsciiCaseInsensitive(damageGiverName, "grenade")) {
+                chosen = "GREN";
+            } else if (ContainsAsciiCaseInsensitive(damageGiverName, "mortar")) {
+                chosen = "MORTAR";
+            }
+        }
+        if (chosen) {
+            size_t i = 0;
+            for (; i < 11 && chosen[i] != '\0'; ++i) {
+                outLabel[i] = chosen[i];
+            }
+            outLabel[i] = '\0';
+            return;
+        }
+        FormatMountedFireTypeLabel(damageGiverName, activeWeaponIsCannon, isStationaryMount, outLabel);
+    }
+
 private:
     struct SavedWeaponOverrides {
         uintptr_t aimingDataPtr = 0;
@@ -2358,6 +3120,15 @@ private:
         uintptr_t mountedCamCompDataPtr = 0;
         uint8_t origMountedAltViewEnabled = 1;
         bool mountedCamDataPatched = false;
+
+        // Wave 12: 载具光学镜/观察缝 LockMeshToRenderView 抑制锁存还原（防止分划板/观察缝随 HMD 歪头倾转）
+        uintptr_t mountedAltViewDataPtr = 0;
+        uint8_t origAltViewLockMesh = 0;
+        bool mountedAltViewLockPatched = false;
+
+        uintptr_t mountedRegViewCamDataPtr = 0;
+        uint8_t origRegViewLockMesh = 0;
+        bool mountedRegViewLockPatched = false;
     };
 
     void RestoreWeaponOverrides();

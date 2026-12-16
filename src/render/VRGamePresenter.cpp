@@ -83,6 +83,19 @@ float4 PSMain(PS_INPUT input) : SV_TARGET
         float rimMask  = 1.0f;
         float glassVig = 1.0f;
 
+        if (BorderControl.z < 0.5f)
+        {
+            // Wave 12: Vehicle optical sight pass (CircularTelescopic / RectangularVisorSlit / DualTubeBinocular / DownwardBombSight).
+            // Sample horizon-counter-rolled magnified scene cleanly across [-1, +1]^2; VRHudOverlay draws exact vanilla aperture mask & reticle!
+            if (abs(e.x) > 1.0f || abs(e.y) > 1.0f)
+            {
+                return float4(0.0f, 0.0f, 0.0f, 1.0f);
+            }
+            scopeUv = float2(0.5f + 0.5f * e.x, 0.5f - 0.5f * e.y);
+            float3 vehSceneCol = g_texture.Sample(g_sampler, saturate(scopeUv)).rgb;
+            return float4(vehSceneCol, 1.0f);
+        }
+
         if (BorderControl.z < 1.5f)
         {
             r = length(e);
@@ -282,6 +295,10 @@ uint32_t MapGameplayActionToNativeBit(input::GameplayAction action) noexcept {
     case input::GameplayAction::ToggleProne:             return bf1::kNativeActToggleProne;
     case input::GameplayAction::ToggleBigMap:            return bf1::kNativeActToggleBigMap;
     case input::GameplayAction::CycleVehicleSeat:        return bf1::kNativeActCycleVehicleSeat;
+    case input::GameplayAction::SelectVehicleSlot1:      return bf1::kNativeActVehicleSlot1;
+    case input::GameplayAction::SelectVehicleSlot2:      return bf1::kNativeActVehicleSlot2;
+    case input::GameplayAction::SelectVehicleSlot3:      return bf1::kNativeActVehicleSlot3;
+    case input::GameplayAction::SelectVehicleSlot4:      return bf1::kNativeActVehicleSlot4;
     default:                                             return bf1::kNativeActNone;
     }
 }
@@ -310,6 +327,12 @@ const char* GameplayActionShortTag(input::GameplayAction action) noexcept {
     case input::GameplayAction::ToggleDebugHud:               return "DBG";
     case input::GameplayAction::CycleVehicleSeat:             return "SEAT";
     case input::GameplayAction::SwitchVehicleFireType:        return "AMMO";
+    case input::GameplayAction::SelectVehicleSlot1:           return "SLT1";
+    case input::GameplayAction::SelectVehicleSlot2:           return "SLT2";
+    case input::GameplayAction::SelectVehicleSlot3:           return "SLT3";
+    case input::GameplayAction::SelectVehicleSlot4:           return "SLT4";
+    case input::GameplayAction::NextVehicleSeat:              return "SEAT+";
+    case input::GameplayAction::PrevOrDriverVehicleSeat:      return "SEAT-";
     default:                                                  return "---";
     }
 }
@@ -574,27 +597,65 @@ void VRGamePresenter::UpdateDesiredVrResolutionFromOpenXR() {
     }
     if (recW == 0 || recH == 0) return;
 
-    // Wave 6: Strict 1:1 SteamVR authority — recommendedImageRectWidth x Height IS the exact render target,
-    // and Frostbite GameRenderSettings::ResolutionScale (+0x14) is locked to 1.000f (zero double-scaling!).
-    const UINT targetW = ComputeTargetEyeDimension(recW, 1.0f);
-    const UINT targetH = ComputeTargetEyeDimension(recH, 1.0f);
+    // Branch 4: Apply user VRConfig::resolutionScale then enforce GPU VRAM per-eye safety cap
+    // (<= 8.5 GB -> 2496px, <= 12.5 GB -> 3168px, > 12.5 GB -> 4320px), while locking
+    // Frostbite GameRenderSettings::ResolutionScale (+0x14) to 1.000f (zero double-scaling!).
+    const float cfgResScale = std::clamp(m_activeConfig.resolutionScale, 0.50f, 2.00f);
+    const UINT targetW = ComputeTargetEyeDimension(recW, cfgResScale, m_vramSafeMaxEyeDim);
+    const UINT targetH = ComputeTargetEyeDimension(recH, cfgResScale, m_vramSafeMaxEyeDim);
 
     if (m_desiredVrWidth != targetW || m_desiredVrHeight != targetH) {
         m_desiredVrWidth = targetW;
         m_desiredVrHeight = targetH;
         m_resizeTriggerAttempts = 0;
-        bf1vr::Log("[VR Resolution] Target SteamVR 1:1 per-eye resolution updated: " +
-                   std::to_string(targetW) + "x" + std::to_string(targetH) +
-                   " (OpenXR recommended=" + std::to_string(recW) + "x" + std::to_string(recH) +
-                   ", engineResolutionScale=1.000)");
+        const uint64_t vramMb = m_gpuDedicatedVramBytes / (1024ULL * 1024ULL);
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(2)
+            << "[VR Resolution] Effective per-eye resolution updated: "
+            << targetW << "x" << targetH
+            << " (OpenXR recommended=" << recW << "x" << recH
+            << ", configScale=" << cfgResScale
+            << ", vramCap=" << m_vramSafeMaxEyeDim << "px"
+            << ", GPU=\"" << (m_gpuAdapterName.empty() ? "Unknown" : m_gpuAdapterName) << "\""
+            << ", VRAM=" << vramMb << "MB"
+            << ", engineResolutionScale=1.000)";
+        bf1vr::Log(oss.str());
     }
 
     m_computedEngineResScale = 1.0f;
 }
 
+bool VRGamePresenter::IsModeResizeCooldownActive(double minCooldownSec) const noexcept {
+    if (m_lastModeResizeQpc.QuadPart == 0 || m_qpcFreq.QuadPart == 0) {
+        return false;
+    }
+    LARGE_INTEGER nowQpc{};
+    QueryPerformanceCounter(&nowQpc);
+    if (nowQpc.QuadPart <= m_lastModeResizeQpc.QuadPart) {
+        return false;
+    }
+    const double elapsedSec =
+        static_cast<double>(nowQpc.QuadPart - m_lastModeResizeQpc.QuadPart) /
+        static_cast<double>(m_qpcFreq.QuadPart);
+    return !IsModeResizeCooldownElapsed(elapsedSec, minCooldownSec);
+}
+
+void VRGamePresenter::RecordModeResizeTimestamp() noexcept {
+    QueryPerformanceCounter(&m_lastModeResizeQpc);
+}
+
 void VRGamePresenter::SyncWindowToSteamVrResolution(IDXGISwapChain* swapChain) {
     if (!swapChain || !m_hWnd || !IsOpenXRRunning()) return;
     if (IsIconic(m_hWnd)) return;
+
+    // Branch 3: When OpenXR is unfocused (XR_SESSION_STATE_VISIBLE, e.g. SteamVR / VD dashboard open),
+    // freeze the current SwapChain resolution without triggering ResizeBuffers churn.
+    const bool xrFocused = m_asyncXrPipelineActive
+        ? m_xrSessionFocusedAtomic.load(std::memory_order_acquire)
+        : (m_xrContext && m_xrContext->IsSessionFocused());
+    if (!xrFocused) {
+        return;
+    }
 
     m_lastTriggeredCinemaWidth = 0;
     m_lastTriggeredCinemaHeight = 0;
@@ -620,6 +681,24 @@ void VRGamePresenter::SyncWindowToSteamVrResolution(IDXGISwapChain* swapChain) {
     EnsureVrWindowSubclassInstalled();
     g_allowOversizedVrWindow.store(true, std::memory_order_release);
 
+    // Branch 4: Strip borderless WS_POPUP style and normalize to WS_OVERLAPPEDWINDOW + SWP_FRAMECHANGED
+    // so VR backbuffers exceeding the desktop monitor (e.g. 3072x3264 on 2560x1440) are never clamped to 16:9.
+    DWORD curStyle = static_cast<DWORD>(GetWindowLongPtrW(m_hWnd, GWL_STYLE));
+    bool normalizedStyleNow = false;
+    if ((curStyle & WS_POPUP) != 0) {
+        const DWORD normalizedStyle = (curStyle & ~WS_POPUP) | WS_OVERLAPPEDWINDOW;
+        SetWindowLongPtrW(m_hWnd, GWL_STYLE, static_cast<LONG_PTR>(normalizedStyle));
+        SetWindowPos(
+            m_hWnd, nullptr, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        curStyle = normalizedStyle;
+        normalizedStyleNow = true;
+        if (!m_hasNormalizedPopupWindow) {
+            m_hasNormalizedPopupWindow = true;
+            bf1vr::Log("[VR Resolution] Stripped borderless WS_POPUP style -> WS_OVERLAPPEDWINDOW + SWP_FRAMECHANGED (prevents 16:9 monitor clamping).");
+        }
+    }
+
     HMONITOR hMon = MonitorFromWindow(m_hWnd, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
@@ -636,6 +715,11 @@ void VRGamePresenter::SyncWindowToSteamVrResolution(IDXGISwapChain* swapChain) {
         std::abs(static_cast<int>(m_screenHeight) - static_cast<int>(targetH)) <= 4)
     {
         m_resizeTriggerAttempts = 0;
+        return;
+    }
+
+    // Branch 3: >= 800ms mode-resize hysteresis/cooldown so transient UI flicker never thrashes ResizeBuffers
+    if (IsModeResizeCooldownActive(0.80)) {
         return;
     }
 
@@ -658,7 +742,7 @@ void VRGamePresenter::SyncWindowToSteamVrResolution(IDXGISwapChain* swapChain) {
             }
         }
 
-        const DWORD style   = static_cast<DWORD>(GetWindowLongPtrW(m_hWnd, GWL_STYLE));
+        const DWORD style   = curStyle;
         const DWORD exStyle = static_cast<DWORD>(GetWindowLongPtrW(m_hWnd, GWL_EXSTYLE));
         RECT targetRc{ 0, 0, static_cast<LONG>(targetW), static_cast<LONG>(targetH) };
         AdjustWindowRectEx(&targetRc, style, FALSE, exStyle);
@@ -673,12 +757,15 @@ void VRGamePresenter::SyncWindowToSteamVrResolution(IDXGISwapChain* swapChain) {
 
         ++m_resizeTriggerAttempts;
         m_lastResizeTriggerFrame = m_presentCount;
+        RecordModeResizeTimestamp();
 
         // Asynchronous non-blocking SetWindowPos lets Frostbite's WindowWin32 WM_SIZE handler resize
         // SwapChain + G-Buffers + DSV + VP[0] together in 100% lockstep without cross-thread deadlock.
-        SetWindowPos(
-            m_hWnd, nullptr, posX, posY, outerW, outerH,
-            SWP_ASYNCWINDOWPOS | SWP_NOZORDER);
+        UINT swpFlags = SWP_ASYNCWINDOWPOS | SWP_NOZORDER;
+        if (normalizedStyleNow) {
+            swpFlags |= SWP_FRAMECHANGED;
+        }
+        SetWindowPos(m_hWnd, nullptr, posX, posY, outerW, outerH, swpFlags);
 
         bf1vr::Log("[VR Resolution] Resizing windowed HWND to exact 1:1 SteamVR client " +
                    std::to_string(targetW) + "x" + std::to_string(targetH) +
@@ -692,6 +779,16 @@ void VRGamePresenter::SyncWindowToSteamVrResolution(IDXGISwapChain* swapChain) {
 void VRGamePresenter::SyncWindowToCinemaDesktopWorkArea(IDXGISwapChain* swapChain) {
     if (!swapChain || !m_hWnd || !IsWindow(m_hWnd) || !IsOpenXRRunning()) return;
     if (IsIconic(m_hWnd)) return;
+
+    // Branch 3: Freeze current SwapChain resolution when OpenXR is unfocused (XR_SESSION_STATE_VISIBLE)
+    // or BF1 is not foreground — never ResizeBuffers down to 1280x720 while VD/SteamVR dashboard is open!
+    const bool xrFocused = m_asyncXrPipelineActive
+        ? m_xrSessionFocusedAtomic.load(std::memory_order_acquire)
+        : (m_xrContext && m_xrContext->IsSessionFocused());
+    if (!xrFocused || GetForegroundWindow() != m_hWnd) {
+        ReleaseVrCursorClip();
+        return;
+    }
 
     ReleaseVrCursorClip();
     m_lastTriggeredVrWidth = 0;
@@ -789,6 +886,11 @@ void VRGamePresenter::SyncWindowToCinemaDesktopWorkArea(IDXGISwapChain* swapChai
         m_lastCinemaResizeTriggerFrame = 0;
     }
 
+    // Branch 3: >= 800ms mode-resize cooldown prevents rapid back-and-forth ResizeBuffers thrashing
+    if (IsModeResizeCooldownActive(0.80)) {
+        return;
+    }
+
     if (m_cinemaResizeTriggerAttempts < kMaxCinemaResizeAttempts &&
         (m_lastCinemaResizeTriggerFrame == 0 ||
          (m_presentCount - m_lastCinemaResizeTriggerFrame) >= kCinemaResizeRetryIntervalFrames))
@@ -804,6 +906,7 @@ void VRGamePresenter::SyncWindowToCinemaDesktopWorkArea(IDXGISwapChain* swapChai
 
         ++m_cinemaResizeTriggerAttempts;
         m_lastCinemaResizeTriggerFrame = m_presentCount;
+        RecordModeResizeTimestamp();
 
         SetWindowPos(
             m_hWnd, nullptr, posX, posY, outerW, outerH,
@@ -1493,6 +1596,57 @@ bool VRGamePresenter::InitializeD3D11Resources(IDXGISwapChain* swapChain) {
 
     m_device->GetImmediateContext(&m_context);
 
+    // Branch 4 & 6: Query active IDXGIAdapter DedicatedVideoMemory for safe per-eye resolution cap
+    // and enumerate system DXGI adapters for hybrid-GPU (Optimus / MUX) diagnostics.
+    {
+        ComPtr<IDXGIDevice> dxgiDev;
+        ComPtr<IDXGIAdapter> adapter;
+        if (SUCCEEDED(m_device.As(&dxgiDev)) && dxgiDev &&
+            SUCCEEDED(dxgiDev->GetAdapter(&adapter)) && adapter)
+        {
+            DXGI_ADAPTER_DESC desc{};
+            if (SUCCEEDED(adapter->GetDesc(&desc))) {
+                char utf8Name[256]{};
+                WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, utf8Name, sizeof(utf8Name), nullptr, nullptr);
+                m_gpuAdapterName = utf8Name;
+                m_gpuDedicatedVramBytes = static_cast<uint64_t>(desc.DedicatedVideoMemory);
+                m_vramSafeMaxEyeDim = ComputeVramSafeMaxEyeDimension(m_gpuDedicatedVramBytes);
+
+                const uint64_t vramMb = m_gpuDedicatedVramBytes / (1024ULL * 1024ULL);
+                std::ostringstream oss;
+                oss << "[VR GPU] Active D3D11 Adapter: \"" << m_gpuAdapterName
+                    << "\" DedicatedVRAM=" << vramMb << " MB"
+                    << " LUID=0x" << std::hex << std::uppercase
+                    << static_cast<uint32_t>(desc.AdapterLuid.HighPart) << ":"
+                    << std::setw(8) << std::setfill('0') << desc.AdapterLuid.LowPart << std::dec
+                    << " VramSafeMaxEyeDim=" << m_vramSafeMaxEyeDim << "px";
+                bf1vr::Log(oss.str());
+            }
+
+            ComPtr<IDXGIFactory1> factory1;
+            if (SUCCEEDED(adapter->GetParent(IID_PPV_ARGS(&factory1))) && factory1) {
+                for (UINT idx = 0; idx < 8; ++idx) {
+                    ComPtr<IDXGIAdapter1> enumAdapter;
+                    if (FAILED(factory1->EnumAdapters1(idx, &enumAdapter)) || !enumAdapter) {
+                        break;
+                    }
+                    DXGI_ADAPTER_DESC1 d1{};
+                    if (SUCCEEDED(enumAdapter->GetDesc1(&d1))) {
+                        char nBuf[256]{};
+                        WideCharToMultiByte(CP_UTF8, 0, d1.Description, -1, nBuf, sizeof(nBuf), nullptr, nullptr);
+                        std::ostringstream oss;
+                        oss << "[VR GPU] EnumAdapter[" << idx << "]: \"" << nBuf
+                            << "\" VRAM=" << (static_cast<uint64_t>(d1.DedicatedVideoMemory) / (1024ULL * 1024ULL)) << " MB"
+                            << " LUID=0x" << std::hex << std::uppercase
+                            << static_cast<uint32_t>(d1.AdapterLuid.HighPart) << ":"
+                            << std::setw(8) << std::setfill('0') << d1.AdapterLuid.LowPart << std::dec;
+                        bf1vr::Log(oss.str());
+                    }
+                }
+            }
+        }
+    }
+
     // Wave 9.2: Cap Frostbite's DXGI device maximum frame latency to 1 (restored cleanly in Shutdown())
     // so the WDDM 3D/Compute queue never piles >1 4232x4232x2 frame ahead of PICO Connect's AMF encoder.
     {
@@ -1513,6 +1667,9 @@ bool VRGamePresenter::InitializeD3D11Resources(IDXGISwapChain* swapChain) {
     DXGI_SWAP_CHAIN_DESC scd{};
     swapChain->GetDesc(&scd);
     m_hWnd = scd.OutputWindow;
+    bf1::FrostbiteWeaponBridge::SetGameWindowAndXrFocus(
+        m_hWnd,
+        m_xrSessionFocusedAtomic.load(std::memory_order_acquire));
     DisableWin32ImeOnGameWindow();
     EnsureVrWindowSubclassInstalled();
     input::VirtualXInputHook::Instance().Initialize();
@@ -1723,7 +1880,9 @@ bool VRGamePresenter::InitializeOpenXR() {
     m_xrActions->RefreshActiveInteractionProfiles();
 
     m_xrSessionRunningAtomic.store(m_xrContext->IsSessionRunning(), std::memory_order_release);
-    m_xrSessionFocusedAtomic.store(m_xrContext->IsSessionFocused(), std::memory_order_release);
+    const bool initXrFocused = m_xrContext->IsSessionFocused();
+    m_xrSessionFocusedAtomic.store(initXrFocused, std::memory_order_release);
+    bf1::FrostbiteWeaponBridge::SetGameWindowAndXrFocus(m_hWnd, initXrFocused);
     m_asyncExitRequested.store(false, std::memory_order_release);
     m_xrActive = true;
     UpdateDesiredVrResolutionFromOpenXR();
@@ -1901,6 +2060,9 @@ bool VRGamePresenter::LatchStereoTickOnMainThread(
     outSnapshot.cameraKind = activeCameraKind;
     outSnapshot.requiresComfortVignette = bf1::FrostbiteWeaponBridge::RequiresComfortVignette(activeCameraKind);
     outSnapshot.liveLocalEyeHeightMeters = m_sharedLiveLocalEyeHeight;
+    outSnapshot.xrDisplayPeriodSeconds = m_sharedXrDisplayPeriodSec;
+    // Branch 4: Keep GameRenderSettings::ResolutionScale clamped to 1.0f even during in-game Cinema transitions
+    outSnapshot.desiredEngineResolutionScale = m_sharedXrRunning ? m_sharedDesiredEngineResScale : 0.0f;
 
     if (!effectiveDirectHmd) {
         outSnapshot.activeMode = bf1::VRStereoMode::CinemaFlat;
@@ -1964,6 +2126,11 @@ bool VRGamePresenter::LatchStereoTickOnMainThread(
     outSnapshot.opticalScopeIsPeriscope        = m_sharedOpticalScopeIsPeriscope;
     outSnapshot.opticalScopeIsElevatedPeriscope = m_sharedOpticalScopeIsElevatedPeriscope;
     outSnapshot.elevatedPeriscopeLiftMeters    = 0.38f;
+    outSnapshot.vehicleSelfRepairHeld          = m_sharedVehicleSelfRepairHeld;
+    outSnapshot.airshipAltitudeAxis            = m_sharedAirshipAltitudeAxis;
+    outSnapshot.airshipDownwardBombSightActive = m_sharedAirshipDownwardBombSightActive;
+    outSnapshot.requestedVehicleSlot           = m_sharedPendingRequestedVehicleSlot;
+    m_sharedPendingRequestedVehicleSlot        = -1;
     return true;
 }
 
@@ -1988,6 +2155,11 @@ void VRGamePresenter::EnqueueSubmittedEnginePass(
     item.cameraKind = snapshot.cameraKind;
     item.requiresComfortVignette = snapshot.requiresComfortVignette;
     item.pairId = snapshot.pairId;
+    item.enginePassToken = (snapshot.enginePassToken != 0)
+        ? snapshot.enginePassToken
+        : (++m_nextFallbackEnginePassToken);
+    item.hasEnginePassToken = true;
+    m_hasIssuedEnginePassToken = true;
     item.leftView = snapshot.views[0];
     item.rightView = snapshot.views[1];
     item.monoCenterView = snapshot.monoCenterView;
@@ -2001,6 +2173,8 @@ void VRGamePresenter::EnqueueSubmittedEnginePass(
     item.hasOpticalCameraMatrices = snapshot.hasOpticalCameraMatrices;
     item.opticalCameraWorldMat[0] = snapshot.opticalCameraWorldMat[0];
     item.opticalCameraWorldMat[1] = snapshot.opticalCameraWorldMat[1];
+    item.opticalSightShape = snapshot.opticalSightShape;
+    item.vehicleDynamicRollVignetteStrength = snapshot.vehicleDynamicRollVignetteStrength;
     m_passQueue.push_back(item);
 }
 
@@ -2023,21 +2197,57 @@ void VRGamePresenter::CancelEnqueuedEnginePassIfUntouched(
 {
     std::lock_guard<std::mutex> lock(m_syncMutex);
     if (!m_passQueue.empty() &&
-        m_passQueue.back().pairId == pairId)
+        m_passQueue.back().pairId == pairId &&
+        m_passQueue.back().kind == kind)
     {
-        (void)kind;
         m_passQueue.pop_back();
     }
 }
 
-VRGamePresenter::QueuedEnginePass VRGamePresenter::PopNextEnginePassForPresent() {
+VRGamePresenter::QueuedEnginePass VRGamePresenter::PopNextEnginePassForPresent(bool* outMatchedEnginePass) {
     std::lock_guard<std::mutex> lock(m_syncMutex);
     if (m_passQueue.empty()) {
-        return QueuedEnginePass{};
+        if (outMatchedEnginePass) *outMatchedEnginePass = false;
+        QueuedEnginePass fallback{};
+        // Branch 1: Once FrostbiteGameRendererHook has issued engine-pass tokens (or whenever 3D Stereo is active),
+        // an empty queue means this Present is an untagged driver-interpolated frame (Smooth Motion / AFMF).
+        // NEVER fall back to CinemaFlat or wipe m_hasLeftEyeCapture!
+        if (m_hasIssuedEnginePassToken || m_sharedWasRealtime3DActive) {
+            fallback.kind = bf1::EnginePassKind::UntaggedSkip;
+            fallback.hasEnginePassToken = false;
+        }
+        return fallback;
     }
     QueuedEnginePass item = m_passQueue.front();
     m_passQueue.pop_front();
+    if (outMatchedEnginePass) *outMatchedEnginePass = item.hasEnginePassToken;
     return item;
+}
+
+void VRGamePresenter::CheckAndTriggerFrameGenWarning() {
+    if (m_frameGenWarningTriggered.load(std::memory_order_acquire)) {
+        return;
+    }
+    const uint64_t reentered = m_reenteredPresentCount.load(std::memory_order_relaxed);
+    const uint64_t totalUntagged = m_untaggedInterpolatedPresentCount + reentered;
+    if (EvaluateFrameGenDetected(totalUntagged, m_matchedEnginePresentCount)) {
+        if (!m_frameGenWarningTriggered.exchange(true, std::memory_order_acq_rel)) {
+            const double ratio = (m_matchedEnginePresentCount > 0)
+                ? (static_cast<double>(totalUntagged) / static_cast<double>(m_matchedEnginePresentCount))
+                : 0.0;
+            std::ostringstream oss;
+            oss << std::fixed << std::setprecision(2)
+                << "[FrameGenWarning] Driver-level frame interpolation detected (e.g. NVIDIA Smooth Motion / AMD AFMF): "
+                << "untaggedPresents=" << totalUntagged
+                << " (untagged=" << m_untaggedInterpolatedPresentCount
+                << ", reentered=" << reentered
+                << "), matchedEnginePresents=" << m_matchedEnginePresentCount
+                << ", ratio=" << ratio
+                << ". Filtered automatically to protect TrueStereoDualEye; disable Smooth Motion / AFMF for bf1.exe to save ~15-25% GPU overhead.";
+            bf1vr::Log(oss.str());
+            m_frameGenBannerArmPending.store(true, std::memory_order_release);
+        }
+    }
 }
 
 void VRGamePresenter::PublishPoseSnapshotToMainThread(
@@ -2051,21 +2261,24 @@ void VRGamePresenter::PublishPoseSnapshotToMainThread(
     const VRConfig& cfg)
 {
     std::lock_guard<std::mutex> lock(m_syncMutex);
+    const bool xrFocusedNow = (m_xrActive && m_xrContext && m_xrContext->IsSessionFocused());
     m_sharedXrRunning              = (m_xrActive && m_xrContext && m_xrContext->IsSessionRunning());
     m_sharedPreferredStereoMode    = m_preferredStereoMode;
     m_sharedRecenterStagePos       = m_hmdRecenterStagePos;
     m_sharedRecenterHeadYaw        = m_hmdRecenterHeadYaw;
     m_sharedSnapTurnYaw            = m_gameplaySnapTurnYaw;
     m_sharedRecenterEpoch          = m_recenterEpoch;
+    m_sharedXrDisplayPeriodSec     = m_xrDisplayPeriodSecAtomic.load(std::memory_order_acquire);
 
     m_sharedStanceHeightComp       = m_lastInputOutput.stanceHeightCompensationMeters;
-    m_sharedDesiredEngineResScale  = (activeViewMode == VRViewMode::DirectHMD) ? m_computedEngineResScale : 0.0f;
-    m_sharedIsFiring               = m_lastInputOutput.fireHeld || (m_remoteFirePulseFrames > 0);
+    // Branch 4: Keep Frostbite internal ResolutionScale locked to 1.0f throughout active VR presentation
+    // (both DirectHMD and in-game Cinema transitions) so vanilla 200% (2.0f) never re-engages!
+    m_sharedDesiredEngineResScale  = m_sharedXrRunning ? m_computedEngineResScale : 0.0f;
+    m_sharedIsFiring               = xrFocusedNow && (m_lastInputOutput.fireHeld || (m_remoteFirePulseFrames > 0));
     m_sharedIsTwoHandedGripping    = m_lastInputOutput.foregrip.isTwoHandedGripping;
     m_sharedIsRightHandTracked     = rightWeaponTracked;
     m_sharedIsLeftHandTracked      = leftHandTracked;
     m_sharedAllowVanillaHudPeek    = m_lastInputOutput.peekFullHudHeld ||
-                                     m_lastInputOutput.opticalScopeActive ||
                                      (activeViewMode == VRViewMode::Cinema);
     m_sharedIsPhysicalCrouching    = m_lastInputOutput.isPhysicalCrouching;
     m_sharedHide1pTorsoMesh        = cfg.hide1pTorsoMesh;
@@ -2086,6 +2299,9 @@ void VRGamePresenter::PublishPoseSnapshotToMainThread(
     m_sharedOpticalScopeIsPeriscope    = (m_sharedOpticalScopeEyeMask == 3u);
     m_sharedOpticalScopeIsElevatedPeriscope = (m_sharedOpticalScopeEyeMask == 3u);
     m_sharedOpticalMagnification       = m_sharedOpticalMagnification; // updated alongside weaponState in UpdateInteraction
+    m_sharedVehicleSelfRepairHeld          = xrFocusedNow && (activeViewMode == VRViewMode::DirectHMD) && m_lastInputOutput.vehicleSelfRepairHeld;
+    m_sharedAirshipAltitudeAxis            = (xrFocusedNow && (activeViewMode == VRViewMode::DirectHMD)) ? m_lastInputOutput.airshipAltitudeAxis : 0.0f;
+    m_sharedAirshipDownwardBombSightActive = xrFocusedNow && (activeViewMode == VRViewMode::DirectHMD) && m_lastInputOutput.airshipDownwardBombSightActive;
 
     if (m_lastInputOutput.foregrip.isTwoHandedGripping && rightWeaponTracked) {
         m_sharedHasTwoHandedPose = true;
@@ -2126,8 +2342,8 @@ void VRGamePresenter::DispatchWeaponAndWallHaptics(
     }
     m_prevWallBumpHaptic = wallBump;
 
-    // 3. Mounted weapon vs infantry weapon firing recoil & thermal overheat warning haptics
-    if (weaponState.inMountedWeapon) {
+    // 3. Mounted weapon / vehicle driver / indirect artillery firing recoil & thermal overheat warning haptics
+    if (weaponState.inMountedWeapon || weaponState.inVehicleDriver || weaponState.inIndirectArtillery) {
         const bool shouldFireMounted =
             weaponState.firedShotThisTick ||
             (!weaponState.validWeapon && m_lastInputOutput.fireJustPressed && activeViewMode == VRViewMode::DirectHMD);
@@ -2260,34 +2476,72 @@ void VRGamePresenter::DispatchDiscreteAction(
         return;
     }
 
-    // Wave 5.1 / 5.2: Single-Authority Idempotent Direct Slot Switch ('1' / '2' ONLY — zero toggle keys,
-    // with anti-stuck alternation if the reported slot did not change since the previous A press on this exact seat!)
-    if (action == input::GameplayAction::SwitchVehicleFireType) {
-        int32_t nextSlot = 0;
-        if (weaponState.mountedHasMultipleWeapons) {
-            const bool stuckOnSameObservedSlot =
-                (weaponState.mountedEntryPtr != 0) &&
-                (weaponState.mountedEntryPtr == m_lastSwitchVehicleEntryPtr) &&
-                (weaponState.mountedActiveWeaponSlot == m_lastSwitchObservedSlot);
-            if (stuckOnSameObservedSlot) {
-                nextSlot = (m_lastMountedSeatToggleSlot == 0) ? 1 : 0;
-            } else {
-                nextSlot = (weaponState.mountedActiveWeaponSlot == 0) ? 1 : 0;
-            }
-            m_lastSwitchVehicleEntryPtr = weaponState.mountedEntryPtr;
-            m_lastSwitchObservedSlot = weaponState.mountedActiveWeaponSlot;
-        } else {
-            nextSlot = (m_lastMountedSeatToggleSlot == 0) ? 1 : 0;
-            m_lastSwitchVehicleEntryPtr = weaponState.mountedEntryPtr;
-            m_lastSwitchObservedSlot = -1;
+    const bool inControlledVehicleSeat =
+        weaponState.inMountedWeapon ||
+        weaponState.inVehicleDriver ||
+        weaponState.inIndirectArtillery ||
+        weaponState.inHoverAirshipPilot;
+    const bool inAnyVehicleSeat =
+        inControlledVehicleSeat || weaponState.inVehiclePassenger6DoF;
+
+    // Wave 12: Direct 1..4 Vehicle Slot Selection (Right Grip + Right Stick Up/Down/Right/Left)
+    // Single-authority routing: when BorderInputNode or IKeyboard is active, route solely via
+    // m_sharedPendingRequestedVehicleSlot (FrostbiteWeaponBridge issues one clean 4-tick pulse);
+    // keep Win32 ScanCode fallback strictly for !ikbActive && !nativeInputActive (zero double-toggle!).
+    if (action == input::GameplayAction::SelectVehicleSlot1 ||
+        action == input::GameplayAction::SelectVehicleSlot2 ||
+        action == input::GameplayAction::SelectVehicleSlot3 ||
+        action == input::GameplayAction::SelectVehicleSlot4)
+    {
+        int32_t slotIdx = 0;
+        uint16_t slotVk = '1';
+        if (action == input::GameplayAction::SelectVehicleSlot2) {
+            slotIdx = 1; slotVk = '2';
+        } else if (action == input::GameplayAction::SelectVehicleSlot3) {
+            slotIdx = 2; slotVk = '3';
+        } else if (action == input::GameplayAction::SelectVehicleSlot4) {
+            slotIdx = 3; slotVk = '4';
         }
+
+        m_lastMountedSeatToggleSlot = slotIdx;
+        m_lastSwitchVehicleEntryPtr = weaponState.mountedEntryPtr;
+        m_lastSwitchObservedSlot    = weaponState.mountedActiveWeaponSlot;
+
+        if (ikbActive || nativeInputActive) {
+            std::lock_guard<std::mutex> lock(m_syncMutex);
+            m_sharedPendingRequestedVehicleSlot = static_cast<int8_t>(slotIdx);
+        } else if (allowWin32KeyDown(false)) {
+            m_scanCodeQueue.Enqueue(slotVk, 4, 0.075f);
+        }
+        return;
+    }
+
+    // Wave 5.1 / 5.2 / 12: Single-Authority Idempotent Direct Slot Switch (2-weapon seats toggle 1 <-> 2;
+    // 3-shell indirect artillery such as BL 9.2 cycles 1 -> 2 -> 3, with anti-stuck progression!)
+    if (action == input::GameplayAction::SwitchVehicleFireType) {
+        const bool stuckOnSameObservedSlot =
+            (weaponState.mountedEntryPtr != 0) &&
+            (weaponState.mountedEntryPtr == m_lastSwitchVehicleEntryPtr) &&
+            (weaponState.mountedActiveWeaponSlot == m_lastSwitchObservedSlot);
+        const bool hasMulti = weaponState.mountedHasMultipleWeapons || (weaponState.vehicleSlotCount >= 2);
+        const int32_t nextSlot = ComputeNextVehicleFireTypeSlot(
+            weaponState.mountedActiveWeaponSlot,
+            m_lastMountedSeatToggleSlot,
+            stuckOnSameObservedSlot,
+            weaponState.inIndirectArtillery,
+            weaponState.vehicleSlotCount,
+            hasMulti);
+        m_lastSwitchVehicleEntryPtr = weaponState.mountedEntryPtr;
+        m_lastSwitchObservedSlot    = hasMulti ? weaponState.mountedActiveWeaponSlot : -1;
         m_lastMountedSeatToggleSlot = nextSlot;
 
-        if (ikbActive) {
-            bridge.QueueInProcessKeyPulse(nextSlot == 1 ? bf1::IdkKey::Num2 : bf1::IdkKey::Num1, 4, 0.075f);
+        static constexpr uint16_t kSlotVks[4] = { '1', '2', '3', '4' };
+        const int32_t clampedSlot = std::clamp(nextSlot, 0, 3);
+        if (ikbActive || nativeInputActive) {
+            std::lock_guard<std::mutex> lock(m_syncMutex);
+            m_sharedPendingRequestedVehicleSlot = static_cast<int8_t>(clampedSlot);
         } else if (allowWin32KeyDown(false)) {
-            const uint16_t targetVk = (nextSlot == 1) ? static_cast<uint16_t>('2') : static_cast<uint16_t>('1');
-            m_scanCodeQueue.Enqueue(targetVk, 4, 0.075f);
+            m_scanCodeQueue.Enqueue(kSlotVks[clampedSlot], 4, 0.075f);
         }
         return;
     }
@@ -2298,27 +2552,42 @@ void VRGamePresenter::DispatchDiscreteAction(
         ioNativeTriggerMask |= nativeBit;
     }
 
-    // Wave 4 / 4.3 / 4.4: CycleVehicleSeat (Xbox A -> IKeyboard F2..F6,F1 -> ScanCode fallback) + HMD position snap
-    if (action == input::GameplayAction::CycleVehicleSeat) {
+    // Wave 12: Exact Human-Enterable Seat Cycling via F1..F8 (ConceptSelectPosition1..8) —
+    // skips ForbiddenForHuman AI seats (e.g. Zeppelin AA Entry[0]) and empty gaps (e.g. Dreadnought Entry[2]),
+    // NEVER pulses XInput A (blind seat switch / jump collision), and snaps HMD stage position cleanly!
+    if (action == input::GameplayAction::NextVehicleSeat ||
+        action == input::GameplayAction::PrevOrDriverVehicleSeat ||
+        action == input::GameplayAction::CycleVehicleSeat)
+    {
+        const int32_t stepDir = (action == input::GameplayAction::PrevOrDriverVehicleSeat) ? -1 : +1;
+        const uint8_t seatMask = weaponState.humanEnterableSeatMask;
+        const int32_t seatCount = bf1::FrostbiteWeaponBridge::CountHumanEnterableSeats(seatMask);
+        int32_t targetSeat = bf1::FrostbiteWeaponBridge::CycleHumanEnterableSeat(
+            weaponState.currentEntryOrder, seatMask, stepDir);
+
+        // If seat mask reports only 1 seat (e.g. metadata not yet populated on a multi-seat hull),
+        // only fall back when legacy CycleVehicleSeat was invoked; for single-seat vehicles keep quiet.
+        if (seatCount <= 1 && targetSeat == weaponState.currentEntryOrder) {
+            if (action != input::GameplayAction::CycleVehicleSeat) {
+                return;
+            }
+            targetSeat = static_cast<int32_t>((m_nextFallbackSeatIndex + 1u) % 6u);
+            m_nextFallbackSeatIndex = static_cast<uint32_t>(targetSeat);
+        }
+
         m_pendingSeatSwitchSnapPos = true;
         if (!views.empty()) {
-            SnapStagePositionToHmdPreservingYaw(ComputeCenterHmdPose(views), "cycle_vehicle_seat");
+            SnapStagePositionToHmdPreservingYaw(ComputeCenterHmdPose(views), "vehicle_seat_switch");
         }
-        if (xinputPolled) {
-            xinput.QueueButtonPulse(input::kXInputBtnA, 4, 0.075f);
-        } else if (ikbActive) {
-            static constexpr uint8_t kSeatIdks[6] = {
-                bf1::IdkKey::F2, bf1::IdkKey::F3, bf1::IdkKey::F4,
-                bf1::IdkKey::F5, bf1::IdkKey::F6, bf1::IdkKey::F1
-            };
-            const uint8_t seatIdk = kSeatIdks[m_nextFallbackSeatIndex % 6u];
-            m_nextFallbackSeatIndex = (m_nextFallbackSeatIndex + 1u) % 6u;
-            bridge.QueueInProcessKeyPulse(seatIdk, 4, 0.075f);
-        } else if (!nativeInputActive && allowWin32KeyDown(false)) {
-            static constexpr uint16_t kSeatFKeys[6] = { VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F1 };
-            const uint16_t seatVk = kSeatFKeys[m_nextFallbackSeatIndex % 6u];
-            m_nextFallbackSeatIndex = (m_nextFallbackSeatIndex + 1u) % 6u;
-            m_scanCodeQueue.Enqueue(seatVk);
+
+        const uint8_t seatIdk = bf1::FrostbiteWeaponBridge::GetSeatIdkScanCodeForEntryOrder(targetSeat);
+        if (seatIdk != 0u) {
+            if (ikbActive) {
+                bridge.QueueInProcessKeyPulse(seatIdk, 4, 0.075f);
+            } else if (allowWin32KeyDown(false)) {
+                const uint16_t seatVk = static_cast<uint16_t>(VK_F1 + std::clamp(targetSeat, 0, 7));
+                m_scanCodeQueue.Enqueue(seatVk, 4, 0.075f);
+            }
         }
         return;
     }
@@ -2350,9 +2619,24 @@ void VRGamePresenter::DispatchDiscreteAction(
         dispatchXInputOrIdk(input::kXInputBtnLeftShoulder, 4, 0.075f, bf1::IdkKey::G, 4, 0.075f);
         return;
     case input::GameplayAction::MeleeAttack:
+        // NEVER pulse kXInputBtnRightThumb (R3 toggles 3P camera in BF1!) in any vehicle seat!
+        if (inAnyVehicleSeat) {
+            if (weaponState.inVehiclePassenger6DoF) {
+                if (ikbActive) bridge.QueueInProcessKeyPulse(bf1::IdkKey::F, 4, 0.075f);
+                else if (!nativeInputActive && allowWin32KeyDown(false)) m_scanCodeQueue.Enqueue('F', 4, 0.075f);
+            }
+            return;
+        }
         dispatchXInputOrIdk(input::kXInputBtnRightThumb, 4, 0.075f, bf1::IdkKey::F, 4, 0.075f);
         return;
     case input::GameplayAction::EquipMeleeWeapon:
+        if (inAnyVehicleSeat) {
+            if (weaponState.inVehiclePassenger6DoF) {
+                if (ikbActive) bridge.QueueInProcessKeyPulse(bf1::IdkKey::F, 25, 0.50f);
+                else if (!nativeInputActive && allowWin32KeyDown(false)) m_scanCodeQueue.Enqueue('F', 25, 0.50f);
+            }
+            return;
+        }
         dispatchXInputOrIdk(input::kXInputBtnRightThumb, 20, 0.50f, bf1::IdkKey::F, 25, 0.50f);
         return;
     default:
@@ -2470,16 +2754,32 @@ void VRGamePresenter::UpdateInteraction(
         mapperIn.hasForegripAnchor = true;
     }
 
+    const bool isCombatDriverSeat =
+        (weaponState.seatArchetype == bf1::VehicleSeatArchetype::D2_CombatDriver);
+    const bool inControlledVehicleSeat =
+        weaponState.inMountedWeapon ||
+        weaponState.inVehicleDriver ||
+        weaponState.inIndirectArtillery ||
+        weaponState.inHoverAirshipPilot;
+    const bool inAnyVehicleSeat =
+        inControlledVehicleSeat || weaponState.inVehiclePassenger6DoF;
+
     mapperIn.allowTwoHandedForegrip =
         (activeViewMode == VRViewMode::DirectHMD) &&
-        ((m_activeCameraKind == bf1::ActiveCameraKind::InfantryFirstPerson && !weaponState.isOneHandedWeapon) ||
-         (weaponState.inMountedWeapon && !weaponState.isMountedWeaponDamped));
+        ((((m_activeCameraKind == bf1::ActiveCameraKind::InfantryFirstPerson) || weaponState.inVehiclePassenger6DoF) &&
+          !weaponState.isOneHandedWeapon) ||
+         (weaponState.inMountedWeapon && !weaponState.inVehicleDriver && !weaponState.isMountedWeaponDamped && !weaponState.inIndirectArtillery));
     mapperIn.isOneHandedWeapon            = weaponState.isOneHandedWeapon;
     mapperIn.activeWeaponClass            = weaponState.rawWeaponClass;
     mapperIn.isFirearmEquipped            = weaponState.isFirearmWeapon;
     mapperIn.inMountedWeapon              = weaponState.inMountedWeapon;
-    mapperIn.isMountedWeaponDamped        = weaponState.isMountedWeaponDamped;
+    mapperIn.isMountedWeaponDamped        = weaponState.isMountedWeaponDamped || isCombatDriverSeat;
     mapperIn.mountedWeaponHasOpticalScope = weaponState.mountedWeaponHasOpticalScope;
+    mapperIn.inVehicleDriver              = weaponState.inVehicleDriver;
+    mapperIn.inHoverAirshipPilot          = weaponState.inHoverAirshipPilot;
+    mapperIn.inVehiclePassenger6DoF       = weaponState.inVehiclePassenger6DoF;
+    mapperIn.inIndirectArtillery          = weaponState.inIndirectArtillery;
+    mapperIn.airshipBombSlotActive        = weaponState.airshipBombSlotActive;
 
     // Detect physical iron-sight aiming using true palm-to-HMD distance (GripPose preferred, AimPose fallback)
     bool raisedToEye = false;
@@ -2492,7 +2792,7 @@ void VRGamePresenter::UpdateInteraction(
         raisedToEye = (distSq < 0.36f * 0.36f) && (dy > -0.18f);
     }
     mapperIn.isIronSightAiming   = raisedToEye || (leftInput.trigger > 0.45f);
-    mapperIn.inVehicleOrTurret   = (m_activeCameraKind == bf1::ActiveCameraKind::VehicleOrTurret3D) || weaponState.inMountedWeapon;
+    mapperIn.inVehicleOrTurret   = (m_activeCameraKind == bf1::ActiveCameraKind::VehicleOrTurret3D) || inAnyVehicleSeat;
     mapperIn.inPauseMenu         = (activeViewMode == VRViewMode::Cinema);
     mapperIn.hasGameEyeHeight    = true;
     mapperIn.gameEyeHeightMeters = m_lastLiveLocalEyeHeight;
@@ -2522,6 +2822,37 @@ void VRGamePresenter::UpdateInteraction(
     const bool xinputPolled = xinput.IsInstalled() && xinput.IsActivelyPolledByEngine();
     const bool ikbActive = bridge.IsInProcessKeyboardActive();
     const bool nativeInputActive = bridge.IsNativeInputHookActive();
+
+    // Branch 3: When OpenXR is unfocused (XR_SESSION_STATE_VISIBLE — e.g. SteamVR / Virtual Desktop
+    // dashboard is open), strictly suppress all gameplay weapon-fire, action injection, and Cinema clicks
+    // while keeping 3D stereo mode and SwapChain resolution frozen cleanly in the background.
+    if (!xrFocused) {
+        ReleaseHeldGameplayInputs();
+        ResetCinemaInteractionState(true);
+        m_scanCodeQueue.ReleaseAll();
+        xinput.ClearAllInputs(false);
+        bridge.SetXInputTurretAuthorityActive(false);
+        bridge.ReleaseAllInProcessKeys();
+        m_lastShapedTurretStick = { 0.0f, 0.0f };
+        m_prevMenuButton = leftInput.menuButton;
+        m_prevAButton = rightInput.primaryButton;
+        m_prevBButton = rightInput.secondaryButton;
+        m_prevCinemaLeftX = leftInput.primaryButton;
+        {
+            std::lock_guard<std::mutex> lock(m_syncMutex);
+            m_sharedNativeInput = bf1::NativeActionInput{};
+            m_sharedPendingNativeTriggerMask = 0;
+            m_sharedPendingGrenadeQuickThrow = false;
+            m_sharedWorldPickupHoldActive = false;
+            m_sharedWorldPickupPreAlignHand = 0;
+            m_sharedIsFiring = false;
+            m_sharedVehicleSelfRepairHeld = false;
+            m_sharedAirshipAltitudeAxis = 0.0f;
+            m_sharedAirshipDownwardBombSightActive = false;
+            m_sharedPendingRequestedVehicleSlot = -1;
+        }
+        return;
+    }
 
     // Left menu button -> PauseMenu (Single Authority: XInput START -> IKeyboard Escape -> Win32 VK_ESCAPE)
     bool menuBtn = leftInput.menuButton;
@@ -2582,6 +2913,10 @@ void VRGamePresenter::UpdateInteraction(
             m_sharedWorldPickupHoldActive = false;
             m_sharedWorldPickupPreAlignHand = 0;
             m_sharedOpticalScopeEyeMask = 0;
+            m_sharedVehicleSelfRepairHeld = false;
+            m_sharedAirshipAltitudeAxis = 0.0f;
+            m_sharedAirshipDownwardBombSightActive = false;
+            m_sharedPendingRequestedVehicleSlot = -1;
         }
         m_hasSmoothedScopeCenter[0] = false;
         m_hasSmoothedScopeCenter[1] = false;
@@ -2946,6 +3281,7 @@ void VRGamePresenter::UpdateInteraction(
         bridge.SetInProcessKeyHold(bf1::IdkKey::LeftShift, false);
         bridge.SetInProcessKeyHold(bf1::IdkKey::Space, false);
         bridge.SetInProcessKeyHold(bf1::IdkKey::LeftCtrl, false);
+        bridge.SetInProcessKeyHold(bf1::IdkKey::X, false);
         bridge.SetInProcessKeyHold(bf1::IdkKey::E, false);
         bridge.SetInProcessKeyHold(bf1::IdkKey::R, false);
         xinput.UpdateFrameState(cinemaPad, dtSeconds);
@@ -2969,63 +3305,106 @@ void VRGamePresenter::UpdateInteraction(
             DispatchDiscreteAction(action, nativeInputActive, frameNativeTriggerMask, views, weaponState, cfg);
         }
 
-        // Project HMD-facing left stick into live soldier body axes for infantry; keep raw seat-local
-        // axes (with moveInBodySpace = true so BorderInputNode never re-rotates!) when mounted on
-        // a stationary weapon / Field Gun carriage / vehicle gunner seat!
-        float bodyMoveX = std::clamp(m_lastInputOutput.moveHmdLocal.x, -1.0f, 1.0f);
-        float bodyMoveY = std::clamp(m_lastInputOutput.moveHmdLocal.y, -1.0f, 1.0f);
-        bool moveInBodySpace = weaponState.inMountedWeapon;
-        if (!weaponState.inMountedWeapon && weaponState.validSoldier && weaponState.hasBodyBasisXZ) {
-            bf1::FrostbiteWeaponBridge::TransformHmdStickToSoldierBody(
-                m_lastInputOutput.moveHmdLocal.x,
-                m_lastInputOutput.moveHmdLocal.y,
-                weaponState,
-                bodyMoveX,
-                bodyMoveY);
+        // Wave 12 Single-Authority Vehicle / Infantry Locomotion Routing:
+        //   - Controlled vehicle seat (D1/D2/D3/W1/W2/W3): raw seat-local vehicleDriveStick (NEVER rotated by HMD yaw!);
+        //   - W4 open infantry passenger: zero locomotion (stays seated);
+        //   - Infantry: project HMD-facing left stick into live soldier body axes.
+        float bodyMoveX = 0.0f;
+        float bodyMoveY = 0.0f;
+        bool moveInBodySpace = inAnyVehicleSeat;
+        if (inControlledVehicleSeat) {
+            bodyMoveX = std::clamp(m_lastInputOutput.vehicleDriveStick.x, -1.0f, 1.0f);
+            bodyMoveY = std::clamp(m_lastInputOutput.vehicleDriveStick.y, -1.0f, 1.0f);
             moveInBodySpace = true;
+        } else if (weaponState.inVehiclePassenger6DoF) {
+            bodyMoveX = 0.0f;
+            bodyMoveY = 0.0f;
+            moveInBodySpace = true;
+        } else {
+            bodyMoveX = std::clamp(m_lastInputOutput.moveHmdLocal.x, -1.0f, 1.0f);
+            bodyMoveY = std::clamp(m_lastInputOutput.moveHmdLocal.y, -1.0f, 1.0f);
+            if (weaponState.validSoldier && weaponState.hasBodyBasisXZ) {
+                bf1::FrostbiteWeaponBridge::TransformHmdStickToSoldierBody(
+                    m_lastInputOutput.moveHmdLocal.x,
+                    m_lastInputOutput.moveHmdLocal.y,
+                    weaponState,
+                    bodyMoveX,
+                    bodyMoveY);
+                moveInBodySpace = true;
+            }
         }
 
-        // Build Virtual XInput Gamepad 0 continuous frame state
+        // Build Virtual XInput Gamepad 0 continuous frame state (zero XInput vs BorderInputNode/Keyboard vehicle collisions!)
         input::VirtualGamepadFrameState pad{};
         pad.enabled = vrSessionRunning;
 
-        const XrVector2f compMove = input::VRInputMapper::ApplyBf1GamepadAntiDeadzone(
-            { bodyMoveX, bodyMoveY }, 0.225f);
-        pad.thumbLX = compMove.x;
-        pad.thumbLY = compMove.y;
+        // Gate pad.thumbLX/LY vs BorderInputNode & IKeyboard so vehicle driving NEVER double-sums or fights:
+        //   - In controlled vehicle seats, BorderInputNode (analog) or IKeyboard (W/A/S/D) owns driving;
+        //     only fall back to pad.thumbLX/LY if neither BorderInputNode nor IKeyboard is active!
+        //   - In W4 passenger seats, keep pad.thumbLX/LY = 0.
+        const bool vehicleDriveUsesIkbFallback = inControlledVehicleSeat && !nativeInputActive && ikbActive;
+        const bool driveOnXInputPad = inControlledVehicleSeat
+            ? (!nativeInputActive && !ikbActive && xinputPolled)
+            : (!weaponState.inVehiclePassenger6DoF);
+        if (driveOnXInputPad) {
+            const XrVector2f compMove = input::VRInputMapper::ApplyBf1GamepadAntiDeadzone(
+                { bodyMoveX, bodyMoveY }, 0.225f);
+            pad.thumbLX = compMove.x;
+            pad.thumbLY = compMove.y;
+        }
 
-        if (!weaponState.inMountedWeapon && (m_lastInputOutput.autoSprintHeld || m_lastInputOutput.sniperBreathHoldActive)) {
+        if (!inAnyVehicleSeat && (m_lastInputOutput.autoSprintHeld || m_lastInputOutput.sniperBreathHoldActive)) {
             pad.heldButtons |= input::kXInputBtnLeftThumb;
         }
 
+        // Single-authority damped turret aim (already shaped & LT-scaled in VRInputMapper::Update, muted during Right Grip chord)
+        const bool seatUsesDampedTurretAim =
+            inControlledVehicleSeat &&
+            (weaponState.isMountedWeaponDamped ||
+             isCombatDriverSeat ||
+             weaponState.inIndirectArtillery ||
+             (weaponState.inHoverAirshipPilot && m_lastInputOutput.opticalScopeActive));
         m_lastShapedTurretStick = { 0.0f, 0.0f };
-        if (weaponState.inMountedWeapon && weaponState.isMountedWeaponDamped) {
-            const XrVector2f shapedAim = input::VRInputMapper::ShapeDampedTurretStick(
-                m_lastInputOutput.turretAimStick, cfg.turretStickSensitivity);
+        if (seatUsesDampedTurretAim && !m_lastInputOutput.vehicleRightChordHeld) {
+            const XrVector2f shapedAim = m_lastInputOutput.turretAimStick;
             m_lastShapedTurretStick = shapedAim;
-            const XrVector2f compAim = input::VRInputMapper::ApplyBf1GamepadAntiDeadzone(shapedAim, 0.225f);
-            pad.thumbRX = compAim.x;
-            pad.thumbRY = compAim.y;
-            bridge.SetXInputTurretAuthorityActive(xinputPolled);
+            if (xinputPolled) {
+                const XrVector2f compAim = input::VRInputMapper::ApplyBf1GamepadAntiDeadzone(shapedAim, 0.225f);
+                pad.thumbRX = compAim.x;
+                pad.thumbRY = compAim.y;
+                bridge.SetXInputTurretAuthorityActive(true);
+            } else {
+                bridge.SetXInputTurretAuthorityActive(false);
+            }
         } else {
             bridge.SetXInputTurretAuthorityActive(false);
         }
 
-        pad.rightTrigger = fireAllowed ? 1.0f : 0.0f;
-        pad.leftTrigger  = m_lastInputOutput.engineSecondaryUseHeld ? 1.0f : 0.0f;
-        if (!weaponState.inMountedWeapon && m_lastInputOutput.jumpVaultHeld) {
+        // CRITICAL Wave 12 Rule: NEVER send pad.rightTrigger or pad.leftTrigger in any controlled vehicle seat
+        // (eliminates BF1 Xbox car/veteran-tank RT=Accelerate & LT=Brake collision with Fire/Zoom!
+        //  Vehicle Fire & Zoom go strictly through BorderInputNode / IMouse!).
+        if (!inControlledVehicleSeat) {
+            pad.rightTrigger = fireAllowed ? 1.0f : 0.0f;
+            pad.leftTrigger  = m_lastInputOutput.engineSecondaryUseHeld ? 1.0f : 0.0f;
+        } else {
+            pad.rightTrigger = 0.0f;
+            pad.leftTrigger  = 0.0f;
+        }
+        // NEVER pulse kXInputBtnA for jump/blind seat switch in any vehicle seat!
+        if (!inAnyVehicleSeat && m_lastInputOutput.jumpVaultHeld) {
             pad.heldButtons |= input::kXInputBtnA;
         }
 
-        // Crouch (LeftCtrl) via in-process IKeyboard::vt[3] (keeps physical crouch from ever triggering Xbox B prone!)
-        bridge.SetInProcessKeyHold(
-            bf1::IdkKey::LeftCtrl,
-            !weaponState.inMountedWeapon && m_lastInputOutput.crouchHeld);
+        // Crouch (LeftCtrl) via in-process IKeyboard::vt[3]; NEVER clobber D3 Airship vertical descent LeftCtrl!
+        if (!weaponState.inHoverAirshipPilot) {
+            bridge.SetInProcessKeyHold(
+                bf1::IdkKey::LeftCtrl,
+                !inAnyVehicleSeat && m_lastInputOutput.crouchHeld);
+        }
 
-        // Wave 5.1: Dropped ground weapon pickup hold (Free Left Grip or Right Grip >= 0.25s in WorldPointing):
-        // Hold Xbox X (handles BOTH ConceptReload weapon pickup AND ConceptInteract) + in-process E (and R if !xinputPolled)
+        // Wave 5.1: Dropped ground weapon pickup hold (infantry on foot only — suppressed in all vehicle seats)
         const bool pickupHold =
-            !weaponState.inMountedWeapon &&
+            !inAnyVehicleSeat &&
             (m_activeCameraKind == bf1::ActiveCameraKind::InfantryFirstPerson) &&
             m_lastInputOutput.worldPickupHoldActive;
         if (pickupHold) {
@@ -3041,22 +3420,37 @@ void VRGamePresenter::UpdateInteraction(
 
         // Publish continuous + discrete NativeActionInput to TID_Client every frame
         bf1::NativeActionInput nativeIn{};
-        nativeIn.active = true;
-        nativeIn.moveFB = bodyMoveY;
-        nativeIn.moveLR = bodyMoveX;
+        nativeIn.active                 = true;
+        nativeIn.moveFB                 = bodyMoveY;
+        nativeIn.moveLR                 = bodyMoveX;
         nativeIn.moveAlreadyInBodySpace = moveInBodySpace;
-        nativeIn.fire   = fireAllowed;
-        nativeIn.zoom   = m_lastInputOutput.engineSecondaryUseHeld;
-        nativeIn.sprint = m_lastInputOutput.autoSprintHeld;
-        nativeIn.crouch = m_lastInputOutput.crouchHeld;
-        nativeIn.jump   = m_lastInputOutput.jumpVaultHeld;
+        nativeIn.fire                   = fireAllowed;
+        nativeIn.zoom                   = m_lastInputOutput.engineSecondaryUseHeld;
+        nativeIn.sprint                 = !inAnyVehicleSeat && m_lastInputOutput.autoSprintHeld;
+        nativeIn.crouch                 = !inAnyVehicleSeat && m_lastInputOutput.crouchHeld;
+        nativeIn.jump                   = !inAnyVehicleSeat && m_lastInputOutput.jumpVaultHeld;
+        nativeIn.selfRepairHeld         = inControlledVehicleSeat && m_lastInputOutput.vehicleSelfRepairHeld;
+        nativeIn.airshipAltitudeAxis    = weaponState.inHoverAirshipPilot ? m_lastInputOutput.airshipAltitudeAxis : 0.0f;
         {
             std::lock_guard<std::mutex> lock(m_syncMutex);
             m_sharedNativeInput = nativeIn;
             m_sharedPendingNativeTriggerMask |= frameNativeTriggerMask;
         }
 
-        if (nativeInputActive || xinputPolled) {
+        if (vehicleDriveUsesIkbFallback) {
+            // Vehicle single-authority keyboard driving fallback when BorderInputNode is not yet active
+            ReleaseHeldGameplayInputs();
+            m_dampedMouseAccumX = 0.0f;
+            m_dampedMouseAccumY = 0.0f;
+            bridge.SetInProcessKeyHold(bf1::IdkKey::W, bodyMoveY >  0.35f);
+            bridge.SetInProcessKeyHold(bf1::IdkKey::S, bodyMoveY < -0.35f);
+            bridge.SetInProcessKeyHold(bf1::IdkKey::A, bodyMoveX < -0.35f);
+            bridge.SetInProcessKeyHold(bf1::IdkKey::D, bodyMoveX >  0.35f);
+            bridge.SetInProcessKeyHold(bf1::IdkKey::LeftShift, false);
+            if (!weaponState.inHoverAirshipPilot) {
+                bridge.SetInProcessKeyHold(bf1::IdkKey::Space, false);
+            }
+        } else if (nativeInputActive || xinputPolled) {
             // Native BorderInputNode or Virtual XInput handles continuous gameplay inputs;
             // keep legacy Win32 and IKeyboard movement fallback holds cleanly released!
             ReleaseHeldGameplayInputs();
@@ -3066,8 +3460,10 @@ void VRGamePresenter::UpdateInteraction(
             bridge.SetInProcessKeyHold(bf1::IdkKey::S, false);
             bridge.SetInProcessKeyHold(bf1::IdkKey::A, false);
             bridge.SetInProcessKeyHold(bf1::IdkKey::D, false);
-            bridge.SetInProcessKeyHold(bf1::IdkKey::LeftShift, !weaponState.inMountedWeapon && m_lastInputOutput.sniperBreathHoldActive);
-            bridge.SetInProcessKeyHold(bf1::IdkKey::Space, false);
+            bridge.SetInProcessKeyHold(bf1::IdkKey::LeftShift, !inAnyVehicleSeat && m_lastInputOutput.sniperBreathHoldActive);
+            if (!weaponState.inHoverAirshipPilot) {
+                bridge.SetInProcessKeyHold(bf1::IdkKey::Space, false);
+            }
         } else if (ikbActive) {
             // Fallback #1 (zero Win32 SendInput): in-process IKeyboard::vt[3] continuous holds
             ReleaseHeldGameplayInputs();
@@ -3083,8 +3479,10 @@ void VRGamePresenter::UpdateInteraction(
             bridge.SetInProcessKeyHold(bf1::IdkKey::D, effMoveD);
             bridge.SetInProcessKeyHold(
                 bf1::IdkKey::LeftShift,
-                !weaponState.inMountedWeapon && (m_lastInputOutput.autoSprintHeld || m_lastInputOutput.sniperBreathHoldActive));
-            bridge.SetInProcessKeyHold(bf1::IdkKey::Space,     !weaponState.inMountedWeapon && m_lastInputOutput.jumpVaultHeld);
+                !inAnyVehicleSeat && (m_lastInputOutput.autoSprintHeld || m_lastInputOutput.sniperBreathHoldActive));
+            if (!weaponState.inHoverAirshipPilot) {
+                bridge.SetInProcessKeyHold(bf1::IdkKey::Space, !inAnyVehicleSeat && m_lastInputOutput.jumpVaultHeld);
+            }
         } else {
             // Fallback #2 (ONLY if neither BorderInputNode nor XInput nor IKeyboard is active):
             // Strict Win32 Input Firewall: never emit synthetic keyboard/mouse downs unless
@@ -3109,10 +3507,10 @@ void VRGamePresenter::UpdateInteraction(
                 UpdateEdgeKey(m_lastInputOutput.jumpVaultHeld,   m_gpJumpDown,   VK_SPACE);
                 UpdateEdgeKey(m_lastInputOutput.crouchHeld,      m_gpCrouchDown, VK_LCONTROL);
 
-                // Wave 4 / 4.2: Win32 relative mouse-delta fallback for physics-damped heavy turrets (Field Gun FK96 / Cannons)
+                // Wave 4 / 4.2 / 12: Win32 relative mouse-delta fallback for physics-damped heavy turrets
                 // Strictly gated on mountedMouseHookTicks == 0 so IMouse::vt[3] Shadow VTable #6 never gets duplicate deltas.
-                if (weaponState.inMountedWeapon &&
-                    weaponState.isMountedWeaponDamped &&
+                if (seatUsesDampedTurretAim &&
+                    !m_lastInputOutput.vehicleRightChordHeld &&
                     weaponState.mountedMouseHookTicks == 0)
                 {
                     const float sx = m_lastInputOutput.turretAimStick.x;
@@ -3424,6 +3822,7 @@ void VRGamePresenter::OnResizeBuffersPost(IDXGISwapChain* swapChain, UINT width,
         }
     }
     CreateScreenResources(width, height, fmt);
+    RecordModeResizeTimestamp();
 }
 
 void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
@@ -3452,7 +3851,9 @@ void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
     HudOverlayFrameData hudData{};
     hudData.deltaTimeSeconds           = dtSeconds;
     hudData.isDirectHmdMode            = (activeViewMode == VRViewMode::DirectHMD);
-    hudData.isInfantryFirstPerson      = (currentPass.cameraKind == bf1::ActiveCameraKind::InfantryFirstPerson);
+    hudData.isInfantryFirstPerson      =
+        (currentPass.cameraKind == bf1::ActiveCameraKind::InfantryFirstPerson) ||
+        weaponState.inVehiclePassenger6DoF;
     hudData.enableDynamic3DReticle     = cfg.enableDynamic3DReticle;
     hudData.enableComfortVignette      = cfg.enableComfortVignette;
     hudData.comfortVignetteInnerRadius = cfg.comfortVignetteInnerRadius;
@@ -3480,7 +3881,7 @@ void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
 
             // Wave 5: Evaluate iron-sight eye alignment from pre-recoil/pre-jitter controller weapon pose
             // so ADS recoil climb never causes the white circle reticle to pulse wide during sustained ADS fire!
-            if (!weaponState.inMountedWeapon) {
+            if (!weaponState.inMountedWeapon && !weaponState.inVehicleDriver && !weaponState.inIndirectArtillery) {
                 const XMMATRIX weapMat = math::PoseToMatrix(hudData.weaponStagePose);
                 const XrVector3f weapFwd = math::XMToXrVector3(
                     XMVector3Normalize(XMVectorNegate(XMVectorSetW(weapMat.r[2], 0.0f))));
@@ -3567,8 +3968,15 @@ void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
         std::memcpy(hudData.mountedFireTypeLabel, weaponState.mountedFireTypeLabel, lblLen);
         hudData.mountedFireTypeLabel[lblLen] = '\0';
     }
-    hudData.opticalScopeVignetteRequested = weaponState.inMountedWeapon &&
-                                            (weaponState.mountedOpticalScopeActive || m_lastInputOutput.opticalScopeActive);
+    const bool inControlledVehicleHud =
+        weaponState.inMountedWeapon ||
+        weaponState.inVehicleDriver ||
+        weaponState.inIndirectArtillery ||
+        weaponState.inHoverAirshipPilot;
+    hudData.opticalScopeVignetteRequested = inControlledVehicleHud &&
+                                            (weaponState.mountedOpticalScopeActive ||
+                                             m_lastInputOutput.opticalScopeActive ||
+                                             m_lastInputOutput.airshipDownwardBombSightActive);
     hudData.liveDispersionAngleRad        = weaponState.liveDispersionAngleRad;
     hudData.isMultiPelletShotgun          = weaponState.isMultiPelletShotgun;
     hudData.shotgunPelletConeRad          = weaponState.shotgunPelletConeRad;
@@ -3580,13 +3988,63 @@ void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
     hudData.opticalScopeIsPeriscope       = currentPass.opticalScopeIsPeriscope;
     hudData.opticalMagnification          = currentPass.opticalMagnification;
 
+    // Wave 12: Phase 1 Vehicle Hull HP, Seat Badge, 1..4 Slots, 4-Way Grip Chords, Authentic Optical Sights & Roll Vignette
+    hudData.inVehicleDriver              = weaponState.inVehicleDriver;
+    hudData.inIndirectArtillery          = weaponState.inIndirectArtillery;
+    hudData.hasVehicleHealth             = weaponState.hasVehicleHealth;
+    hudData.vehicleHealth                = weaponState.vehicleHealth;
+    hudData.vehicleMaxHealth             = weaponState.vehicleMaxHealth;
+    hudData.currentVehicleSeatIndex      = weaponState.currentEntryOrder;
+    hudData.totalVehicleHumanSeats       = weaponState.humanEnterableSeatCount;
+    hudData.activeVehicleSlot            = weaponState.mountedActiveWeaponSlot;
+    hudData.vehicleSlotCount             = weaponState.vehicleSlotCount;
+    for (int s = 0; s < 4; ++s) {
+        const size_t sLen = (std::min)(std::strlen(weaponState.vehicleSlotLabels[s]), sizeof(hudData.vehicleSlotLabels[s]) - 1);
+        std::memcpy(hudData.vehicleSlotLabels[s], weaponState.vehicleSlotLabels[s], sLen);
+        hudData.vehicleSlotLabels[s][sLen] = '\0';
+    }
+    hudData.vehicleSelfRepairHeld        = inControlledVehicleHud && m_lastInputOutput.vehicleSelfRepairHeld;
+    hudData.vehicleCanSelfRepair         = weaponState.vehicleCanSelfRepair;
+    hudData.vehicleLeftChordHeld         = (inControlledVehicleHud || weaponState.inVehiclePassenger6DoF) && m_lastInputOutput.vehicleLeftChordHeld;
+    hudData.vehicleRightChordHeld        = inControlledVehicleHud && m_lastInputOutput.vehicleRightChordHeld;
+    hudData.vehicleLeftChordDir          = hudData.vehicleLeftChordHeld ? m_lastInputOutput.vehicleLeftChordDir : 0u;
+    hudData.vehicleRightChordDir         = hudData.vehicleRightChordHeld ? m_lastInputOutput.vehicleRightChordDir : 0u;
+    {
+        bf1::VehicleOpticalSightShape activeShape = bf1::VehicleOpticalSightShape::None;
+        if (activeViewMode == VRViewMode::DirectHMD) {
+            if (currentPass.opticalSightShape != bf1::VehicleOpticalSightShape::None) {
+                activeShape = currentPass.opticalSightShape;
+            } else if (inControlledVehicleHud && hudData.opticalScopeVignetteRequested) {
+                activeShape = weaponState.vehicleOpticalSightShape;
+            }
+        }
+        hudData.vehicleOpticalSightShape = static_cast<uint8_t>(activeShape);
+    }
+    hudData.vehicleDynamicRollVignette   = (activeViewMode == VRViewMode::DirectHMD)
+        ? std::clamp(currentPass.vehicleDynamicRollVignetteStrength, 0.0f, 1.0f)
+        : 0.0f;
+
+    // Branch 1: One-time 8-second gentle non-blocking warning banner when driver FrameGen (Smooth Motion / AFMF) is detected
+    if (m_frameGenBannerArmPending.exchange(false, std::memory_order_acq_rel)) {
+        m_frameGenBannerRemainingSec = 8.0f;
+    }
+    if (m_frameGenBannerRemainingSec > 0.0f) {
+        const float elapsed = 8.0f - m_frameGenBannerRemainingSec;
+        const float fadeIn  = std::clamp(elapsed / 0.40f, 0.0f, 1.0f);
+        const float fadeOut = std::clamp(m_frameGenBannerRemainingSec / 1.20f, 0.0f, 1.0f);
+        hudData.showFrameGenWarningBanner = true;
+        hudData.frameGenWarningAlpha = (std::min)(fadeIn, fadeOut);
+        m_frameGenBannerRemainingSec =
+            (std::max)(0.0f, m_frameGenBannerRemainingSec - std::clamp(dtSeconds, 0.001f, 0.10f));
+    }
+
     bool hasMortarFloatingMap = false;
     XMMATRIX mortarMapToStage = XMMatrixIdentity();
     XMFLOAT4 mortarMapUvScaleOffset = ComputeMortarMapUvScaleOffset(1920u, 1080u);
+    const bool isIndirectArtilleryMapSeat = weaponState.inDeployedMortar || weaponState.inIndirectArtillery;
     if (activeViewMode == VRViewMode::DirectHMD &&
-        weaponState.inDeployedMortar &&
+        isIndirectArtilleryMapSeat &&
         !weaponState.inMortarShellCamera &&
-        weaponState.hasMortar1pAnchor &&
         currentPass.hasStageToWorldMatrix &&
         m_mortarMapVB)
     {
@@ -3594,54 +4052,80 @@ void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
         const XMMATRIX stageToWorldM = XMLoadFloat4x4(&currentPass.stageToWorldMatrix);
         const XMMATRIX worldToStageM = XMMatrixInverse(&detMap, stageToWorldM);
         if (std::fabs(XMVectorGetX(detMap)) > 1e-6f) {
-            const XMFLOAT2 targetFwdXZ(
-                -std::sin(weaponState.mortar1pBaseYawRad),
-                -std::cos(weaponState.mortar1pBaseYawRad));
-            if (!m_hasSmoothedMortarMapFwd) {
-                m_smoothedMortarMapFwdXZ = targetFwdXZ;
-                m_hasSmoothedMortarMapFwd = true;
-            } else {
-                const float alphaMap = 1.0f - std::exp(-12.0f * std::clamp(dtSeconds, 0.001f, 0.1f));
-                m_smoothedMortarMapFwdXZ.x += (targetFwdXZ.x - m_smoothedMortarMapFwdXZ.x) * alphaMap;
-                m_smoothedMortarMapFwdXZ.y += (targetFwdXZ.y - m_smoothedMortarMapFwdXZ.y) * alphaMap;
-                const float sLen = std::sqrt(
-                    m_smoothedMortarMapFwdXZ.x * m_smoothedMortarMapFwdXZ.x +
-                    m_smoothedMortarMapFwdXZ.y * m_smoothedMortarMapFwdXZ.y);
-                if (sLen > 1e-4f) {
-                    m_smoothedMortarMapFwdXZ.x /= sLen;
-                    m_smoothedMortarMapFwdXZ.y /= sLen;
-                }
+            bool hasMapAnchor = false;
+            XMFLOAT3 eyeW{};
+            float baseYawRad = 0.0f;
+            if (weaponState.inDeployedMortar && weaponState.hasMortar1pAnchor) {
+                eyeW = weaponState.mortar1pEyeWorldPos;
+                baseYawRad = weaponState.mortar1pBaseYawRad;
+                hasMapAnchor = true;
+            } else if (weaponState.hasMountHullTransform &&
+                       std::isfinite(weaponState.mountAnchorWorldPos.x) &&
+                       std::isfinite(weaponState.mountAnchorWorldPos.y) &&
+                       std::isfinite(weaponState.mountAnchorWorldPos.z))
+            {
+                eyeW = weaponState.mountAnchorWorldPos;
+                baseYawRad = weaponState.mountHullYawRad;
+                hasMapAnchor = true;
+            } else if (viewsLocated && !views.empty()) {
+                const XrPosef hmdStage = ComputeCenterHmdPose(views);
+                const XMMATRIX hmdWorldM = math::PoseToMatrix(hmdStage) * stageToWorldM;
+                XMFLOAT4X4 hmdWorldF{};
+                XMStoreFloat4x4(&hmdWorldF, hmdWorldM);
+                eyeW = XMFLOAT3(hmdWorldF._41, hmdWorldF._42, hmdWorldF._43);
+                baseYawRad = bf1::FrostbiteRenderView::ExtractHorizontalYaw(hmdWorldM);
+                hasMapAnchor = true;
             }
 
-            const XMFLOAT2 fwdXZ = m_smoothedMortarMapFwdXZ;
-            const XMFLOAT3& eyeW = weaponState.mortar1pEyeWorldPos;
+            if (hasMapAnchor) {
+                const XMFLOAT2 targetFwdXZ(
+                    -std::sin(baseYawRad),
+                    -std::cos(baseYawRad));
+                if (!m_hasSmoothedMortarMapFwd) {
+                    m_smoothedMortarMapFwdXZ = targetFwdXZ;
+                    m_hasSmoothedMortarMapFwd = true;
+                } else {
+                    const float alphaMap = 1.0f - std::exp(-12.0f * std::clamp(dtSeconds, 0.001f, 0.1f));
+                    m_smoothedMortarMapFwdXZ.x += (targetFwdXZ.x - m_smoothedMortarMapFwdXZ.x) * alphaMap;
+                    m_smoothedMortarMapFwdXZ.y += (targetFwdXZ.y - m_smoothedMortarMapFwdXZ.y) * alphaMap;
+                    const float sLen = std::sqrt(
+                        m_smoothedMortarMapFwdXZ.x * m_smoothedMortarMapFwdXZ.x +
+                        m_smoothedMortarMapFwdXZ.y * m_smoothedMortarMapFwdXZ.y);
+                    if (sLen > 1e-4f) {
+                        m_smoothedMortarMapFwdXZ.x /= sLen;
+                        m_smoothedMortarMapFwdXZ.y /= sLen;
+                    }
+                }
 
-            // Wave 11.2: Low-left slanted side tactical map (+0.485m fwd, -0.285m left, -0.420m down -> ~36.8 deg downward pitch,
-            // tilted upward 55 deg around local X toward the player's downward gaze, matching shell-impact viewing pitch)
-            const XMMATRIX boardToWorld = ComputeMortarMapBoardToWorld(eyeW, fwdXZ);
-            mortarMapToStage = boardToWorld * worldToStageM;
+                const XMFLOAT2 fwdXZ = m_smoothedMortarMapFwdXZ;
 
-            // Anchor Mortar HE/SMOKE ammo & reload plaque cleanly outside & above the outer top brass edge of the map disc
-            const XMVECTOR mortarHudLocal = XMVectorSet(0.0f, kMortarHudCardLocalOffsetY, kMortarHudCardLocalOffsetZ, 1.0f);
-            XMStoreFloat3(&hudData.mortarHudAnchorStagePos, XMVector4Transform(mortarHudLocal, mortarMapToStage));
-            hudData.hasMortarHudAnchor = true;
+                // Wave 11.2 / 12: Low-left slanted side tactical map (+0.485m fwd, -0.285m left, -0.420m down -> ~36.8 deg downward pitch,
+                // tilted upward 55 deg around local X toward the player's downward gaze) for Support Mortar & ALL indirect artillery seats!
+                const XMMATRIX boardToWorld = ComputeMortarMapBoardToWorld(eyeW, fwdXZ);
+                mortarMapToStage = boardToWorld * worldToStageM;
 
-            // Pixel-exact aspect-independent circular BFUI (1920x1080 virtual canvas) minimap inner cutout
-            mortarMapUvScaleOffset = ComputeMortarMapUvScaleOffset(m_screenWidth, m_screenHeight);
-            hasMortarFloatingMap = true;
+                // Anchor artillery ammo & reload plaque cleanly outside & above the outer top brass edge of the map disc
+                const XMVECTOR mortarHudLocal = XMVectorSet(0.0f, kMortarHudCardLocalOffsetY, kMortarHudCardLocalOffsetZ, 1.0f);
+                XMStoreFloat3(&hudData.mortarHudAnchorStagePos, XMVector4Transform(mortarHudLocal, mortarMapToStage));
+                hudData.hasMortarHudAnchor = true;
+
+                // Pixel-exact aspect-independent circular BFUI (1920x1080 virtual canvas) minimap inner cutout
+                mortarMapUvScaleOffset = ComputeMortarMapUvScaleOffset(m_screenWidth, m_screenHeight);
+                hasMortarFloatingMap = true;
+            }
         }
     } else {
         m_hasSmoothedMortarMapFwd = false;
     }
 
     if (currentPass.hasStageToWorldMatrix &&
-        (weaponState.inMountedWeapon || weaponState.validWeapon))
+        (inControlledVehicleHud || weaponState.validWeapon))
     {
         XMVECTOR det{};
         const XMMATRIX stageToWorld = XMLoadFloat4x4(&currentPass.stageToWorldMatrix);
         const XMMATRIX worldToStage = XMMatrixInverse(&det, stageToWorld);
         if (std::fabs(XMVectorGetX(det)) > 1e-6f) {
-            if (weaponState.inMountedWeapon) {
+            if (inControlledVehicleHud) {
                 if (weaponState.hasMountedSightAnchor &&
                     std::isfinite(weaponState.mountedSightWorldPos.x) &&
                     std::isfinite(weaponState.mountedSightWorldPos.y) &&
@@ -3655,7 +4139,8 @@ void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
                     XMStoreFloat3(&hudData.mountedSightStagePos, XMVector4Transform(sightW, worldToStage));
                     hudData.hasMountedSightAnchor = true;
                 }
-                if (std::isfinite(weaponState.reticleWorldPoint.x) &&
+                if ((weaponState.validWeapon || weaponState.inMountedWeapon) &&
+                    std::isfinite(weaponState.reticleWorldPoint.x) &&
                     std::isfinite(weaponState.reticleWorldPoint.y) &&
                     std::isfinite(weaponState.reticleWorldPoint.z))
                 {
@@ -3743,23 +4228,19 @@ void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
             const float sinRoll = (uLen > 1e-4f) ? (uX / uLen) : 0.0f;
             const float rollRad = std::atan2(sinRoll, cosRoll);
 
-            // Weapon/Gadget-Anchored Large-Range Smooth Floating Eyepiece Center:
-            // Holding trigger while the rifle or periscope is lowered shifts the scope window down toward the bottom edge;
-            // raising the weapon/periscope to eye height smoothly centers the scope window in front of the eyes.
-            const XMVECTOR relPos    = XMVectorSubtract(optLensPos, eyePos);
-            const XMVECTOR latOffset = XMVectorSubtract(
-                relPos,
-                XMVectorScale(optFwd, XMVectorGetX(XMVector3Dot(relPos, optFwd))));
-            const float latScale     = currentPass.opticalScopeIsPeriscope ? 1.25f : 1.65f;
-            XMVECTOR targetRay       = XMVectorAdd(optFwd, XMVectorScale(latOffset, latScale));
-            targetRay = (XMVectorGetX(XMVector3LengthSq(targetRay)) > 1e-6f)
-                ? XMVector3Normalize(targetRay)
-                : eyeFwd;
+            const bool isVehicleOpticalSight =
+                (currentPass.opticalSightShape != bf1::VehicleOpticalSightShape::None);
+            const bool isDownwardBombSight =
+                (currentPass.opticalSightShape == bf1::VehicleOpticalSightShape::DownwardBombSight);
 
-            const float zFwd = (std::max)(XMVectorGetX(XMVector3Dot(targetRay, eyeFwd)), 0.22f);
-            float rawTanX = XMVectorGetX(XMVector3Dot(targetRay, eyeRight)) / zFwd;
-            float rawTanY = XMVectorGetX(XMVector3Dot(targetRay, eyeUp))    / zFwd;
-
+            // Weapon/Gadget-Anchored Floating Eyepiece Center vs Vehicle Optical Sight / Downward Bomb Sight:
+            //   - Vehicle sights (CircularTelescopic, RectangularVisorSlit, DualTubeBinocular, DownwardBombSight):
+            //     project along optical axis with zero handheld hip-drop amplification, symmetrically clamped so the full
+            //     aperture stays comfortably framed inside both eyes (and for DownwardBombSight, centered cleanly along the
+            //     downward bomb-sight axis as the pilot looks down into the floor sight!).
+            //   - Infantry rifle/periscope: preserves Wave 11.1 large-range weapon-anchored floating eyepiece!
+            float rawTanX = 0.0f;
+            float rawTanY = 0.0f;
             const float tL = std::tan(views[i].fov.angleLeft);
             const float tR = std::tan(views[i].fov.angleRight);
             const float tU = std::tan(views[i].fov.angleUp);
@@ -3768,23 +4249,57 @@ void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
                 currentPass.opticalEyepieceHalfAngleRad,
                 kOpticalEyepieceMinHalfAngleRad,
                 kOpticalEyepieceMaxHalfAngleRad));
-            if (currentPass.opticalScopeIsPeriscope) {
-                // Symmetric stereo-vergence-safe floating clamp for dual-tube periscope:
-                // keeps both eyes strictly parallel while letting the binocular window drop toward the lower FOV edge
-                // when trigger is held with hands lowered, and center cleanly when raised to eye height!
-                const float symHalfX  = (std::min)(-tL, tR);
-                const float symHalfY  = (std::min)(-tD, tU);
-                const float maxFloatX = std::clamp(symHalfX - 0.22f * tanEyeR, 0.32f, 0.62f);
-                const float maxFloatY = std::clamp(symHalfY - 0.14f * tanEyeR, 0.48f, 0.80f);
-                rawTanX = std::clamp(rawTanX, -maxFloatX, maxFloatX);
-                rawTanY = std::clamp(rawTanY, -maxFloatY, maxFloatY);
+
+            if (isVehicleOpticalSight) {
+                const float symHalfX = (std::min)(-tL, tR);
+                const float symHalfY = (std::min)(-tD, tU);
+                if (isDownwardBombSight) {
+                    const float zFwdBomb = (std::max)(XMVectorGetX(XMVector3Dot(optFwd, eyeFwd)), 0.35f);
+                    rawTanX = (XMVectorGetX(XMVector3Dot(optFwd, eyeRight)) / zFwdBomb) * 0.35f;
+                    rawTanY = (XMVectorGetX(XMVector3Dot(optFwd, eyeUp))    / zFwdBomb) * 0.35f;
+                    const float maxShiftX = (std::max)(0.0f, symHalfX - tanEyeR);
+                    const float maxShiftY = (std::max)(0.0f, symHalfY - tanEyeR);
+                    rawTanX = std::clamp(rawTanX, -maxShiftX, maxShiftX);
+                    rawTanY = std::clamp(rawTanY, -maxShiftY, maxShiftY);
+                } else {
+                    const float zFwdVeh = (std::max)(XMVectorGetX(XMVector3Dot(optFwd, eyeFwd)), 0.45f);
+                    rawTanX = (XMVectorGetX(XMVector3Dot(optFwd, eyeRight)) / zFwdVeh) * 0.25f;
+                    rawTanY = (XMVectorGetX(XMVector3Dot(optFwd, eyeUp))    / zFwdVeh) * 0.25f;
+                    const float maxShiftX = (std::max)(0.0f, symHalfX - tanEyeR);
+                    const float maxShiftY = (std::max)(0.0f, symHalfY - tanEyeR);
+                    rawTanX = std::clamp(rawTanX, -maxShiftX, maxShiftX);
+                    rawTanY = std::clamp(rawTanY, -maxShiftY, maxShiftY);
+                }
             } else {
-                const float minX = tL + 0.14f * tanEyeR;
-                const float maxX = tR - 0.14f * tanEyeR;
-                const float minY = tD + 0.14f * tanEyeR;
-                const float maxY = tU - 0.14f * tanEyeR;
-                if (minX < maxX) rawTanX = std::clamp(rawTanX, minX, maxX);
-                if (minY < maxY) rawTanY = std::clamp(rawTanY, minY, maxY);
+                const XMVECTOR relPos    = XMVectorSubtract(optLensPos, eyePos);
+                const XMVECTOR latOffset = XMVectorSubtract(
+                    relPos,
+                    XMVectorScale(optFwd, XMVectorGetX(XMVector3Dot(relPos, optFwd))));
+                const float latScale     = currentPass.opticalScopeIsPeriscope ? 1.25f : 1.65f;
+                XMVECTOR targetRay       = XMVectorAdd(optFwd, XMVectorScale(latOffset, latScale));
+                targetRay = (XMVectorGetX(XMVector3LengthSq(targetRay)) > 1e-6f)
+                    ? XMVector3Normalize(targetRay)
+                    : eyeFwd;
+
+                const float zFwd = (std::max)(XMVectorGetX(XMVector3Dot(targetRay, eyeFwd)), 0.22f);
+                rawTanX = XMVectorGetX(XMVector3Dot(targetRay, eyeRight)) / zFwd;
+                rawTanY = XMVectorGetX(XMVector3Dot(targetRay, eyeUp))    / zFwd;
+
+                if (currentPass.opticalScopeIsPeriscope) {
+                    const float symHalfX  = (std::min)(-tL, tR);
+                    const float symHalfY  = (std::min)(-tD, tU);
+                    const float maxFloatX = std::clamp(symHalfX - 0.22f * tanEyeR, 0.32f, 0.62f);
+                    const float maxFloatY = std::clamp(symHalfY - 0.14f * tanEyeR, 0.48f, 0.80f);
+                    rawTanX = std::clamp(rawTanX, -maxFloatX, maxFloatX);
+                    rawTanY = std::clamp(rawTanY, -maxFloatY, maxFloatY);
+                } else {
+                    const float minX = tL + 0.14f * tanEyeR;
+                    const float maxX = tR - 0.14f * tanEyeR;
+                    const float minY = tD + 0.14f * tanEyeR;
+                    const float maxY = tU - 0.14f * tanEyeR;
+                    if (minX < maxX) rawTanX = std::clamp(rawTanX, minX, maxX);
+                    if (minY < maxY) rawTanY = std::clamp(rawTanY, minY, maxY);
+                }
             }
             if (!std::isfinite(rawTanX)) rawTanX = 0.0f;
             if (!std::isfinite(rawTanY)) rawTanY = 0.0f;
@@ -3898,11 +4413,15 @@ void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
                         currentPass.opticalEyepieceHalfAngleRad,
                         kOpticalEyepieceMinHalfAngleRad,
                         kOpticalEyepieceMaxHalfAngleRad));
+                    const float reticleStyleMode =
+                        (currentPass.opticalSightShape != bf1::VehicleOpticalSightShape::None)
+                            ? 0.0f
+                            : (currentPass.opticalScopeIsPeriscope ? 2.0f : 1.0f);
                     cbData.uvScaleOffset = XMFLOAT4(1.0f, 1.0f, 0.0f, 0.0f);
                     cbData.borderControl = XMFLOAT4(
                         1.0f,
                         tanEyepiece,
-                        currentPass.opticalScopeIsPeriscope ? 2.0f : 1.0f,
+                        reticleStyleMode,
                         currentPass.opticalMagnification);
                     cbData.scopeTransform = eyeScopeTransforms[i];
                 } else {
@@ -4014,7 +4533,7 @@ void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
                     vrCtx->Draw(count, 0);
                 }
 
-                if (hudData.showInHmdDebugPanel) {
+                if (hudData.showInHmdDebugPanel || hudData.showFrameGenWarningBanner) {
                     ID3D11ShaderResourceView* nullSrvCin = nullptr;
                     vrCtx->PSSetShaderResources(0, 1, &nullSrvCin);
                     m_hudOverlay.RenderForEye(vrCtx, i, views[i], hudData);
@@ -4153,8 +4672,11 @@ void VRGamePresenter::ProcessOpenXrFrame(const AsyncXrFramePacket& pkt, bool onA
 
     bool exitRequested = false;
     m_xrContext->PollEvents(exitRequested);
-    m_xrSessionRunningAtomic.store(m_xrContext->IsSessionRunning(), std::memory_order_release);
-    m_xrSessionFocusedAtomic.store(m_xrContext->IsSessionFocused(), std::memory_order_release);
+    const bool xrRunningNow = m_xrContext->IsSessionRunning();
+    const bool xrFocusedNow = m_xrContext->IsSessionFocused();
+    m_xrSessionRunningAtomic.store(xrRunningNow, std::memory_order_release);
+    m_xrSessionFocusedAtomic.store(xrFocusedNow, std::memory_order_release);
+    bf1::FrostbiteWeaponBridge::SetGameWindowAndXrFocus(m_hWnd, xrFocusedNow);
 
     if (exitRequested) {
         bf1vr::Log("[VR Presenter] Exit requested by OpenXR runtime. Reverting to 2D.");
@@ -4198,6 +4720,16 @@ void VRGamePresenter::ProcessOpenXrFrame(const AsyncXrFramePacket& pkt, bool onA
     }
     if (!beginFrameOk) return;
 
+    if (frameState.predictedDisplayPeriod > 0) {
+        const float periodSec = static_cast<float>(static_cast<double>(frameState.predictedDisplayPeriod) * 1e-9);
+        if (std::isfinite(periodSec) &&
+            periodSec >= bf1::FrostbiteGameRendererHook::kMinFrameDtSeconds &&
+            periodSec <= bf1::FrostbiteGameRendererHook::kMaxFrameDtSeconds)
+        {
+            m_xrDisplayPeriodSecAtomic.store(periodSec, std::memory_order_release);
+        }
+    }
+
     m_xrActions->Sync(m_xrContext->GetSession(), m_xrContext->GetAppSpace(), frameState.predictedDisplayTime);
 
     std::vector<XrView> liveViews;
@@ -4209,36 +4741,55 @@ void VRGamePresenter::ProcessOpenXrFrame(const AsyncXrFramePacket& pkt, bool onA
             PerformHmdRecenter(liveViews, m_hasHmdRecenter ? "requested_recenter" : "initial_auto_recenter");
         }
 
-        // Wave 4.3: Position-only auto pull-back on vehicle gunner entry / seat switch & continuous 0.18m physical leash
+        // Wave 4.3 / 12: Generalized entry snapback & continuous spherical room-scale seat tether across ALL Phase 1
+        // mobile vehicle seats (0.20m drivers/damped turrets/mobile artillery, 0.25m open pintles/W4 passengers, 0.65m Support Mortar)
         const XrPosef centerHmdPose = ComputeCenterHmdPose(liveViews);
-        const bool inLeashedVehicleSeat =
-            (pkt.activeViewMode == VRViewMode::DirectHMD) &&
-            pkt.weaponState.inMountedWeapon &&
-            (!pkt.weaponState.isStationaryMount || pkt.weaponState.isMountedWeaponDamped);
+        const bool inAnyVehicleSeatNow =
+            pkt.weaponState.inMountedWeapon ||
+            pkt.weaponState.inVehicleDriver ||
+            pkt.weaponState.inIndirectArtillery ||
+            pkt.weaponState.inHoverAirshipPilot ||
+            pkt.weaponState.inVehiclePassenger6DoF;
+        const float leashMeters = (pkt.activeViewMode == VRViewMode::DirectHMD)
+            ? ComputeVehicleSeatLeashRadiusMeters(
+                  pkt.weaponState.inVehicleDriver || pkt.weaponState.inHoverAirshipPilot,
+                  pkt.weaponState.inMountedWeapon,
+                  pkt.weaponState.isMountedWeaponDamped,
+                  pkt.weaponState.inIndirectArtillery,
+                  pkt.weaponState.inVehiclePassenger6DoF,
+                  pkt.weaponState.isStationaryMount,
+                  pkt.weaponState.inDeployedMortar,
+                  pkt.weaponState.inMortarShellCamera)
+            : 0.0f;
+        const bool inLeashedVehicleSeat = (leashMeters > 0.01f);
 
-        if (!pkt.weaponState.inMountedWeapon) {
+        if (!inAnyVehicleSeatNow) {
             m_pendingSeatSwitchSnapPos = false;
+            m_lastLeashedEntryPtr = 0;
             m_lastMountedSeatToggleSlot = 0;
             m_lastSwitchVehicleEntryPtr = 0;
             m_lastSwitchObservedSlot = -1;
         } else {
-            if ((inLeashedVehicleSeat && !m_prevInLeashedVehicleSeat) || m_pendingSeatSwitchSnapPos) {
+            const bool seatEntryChanged =
+                (pkt.weaponState.mountedEntryPtr != 0) &&
+                (m_lastLeashedEntryPtr != 0) &&
+                (pkt.weaponState.mountedEntryPtr != m_lastLeashedEntryPtr);
+            if ((inLeashedVehicleSeat && !m_prevInLeashedVehicleSeat) || m_pendingSeatSwitchSnapPos || seatEntryChanged) {
                 SnapStagePositionToHmdPreservingYaw(
                     centerHmdPose,
-                    m_pendingSeatSwitchSnapPos ? "seat_switch_snap" : "vehicle_gunner_entry");
+                    (m_pendingSeatSwitchSnapPos || seatEntryChanged) ? "seat_switch_snap" : "vehicle_seat_entry");
                 m_pendingSeatSwitchSnapPos = false;
             }
-            if (pkt.activeViewMode == VRViewMode::DirectHMD && pkt.weaponState.isMountedWeaponDamped) {
+            if (pkt.weaponState.mountedEntryPtr != 0) {
+                m_lastLeashedEntryPtr = pkt.weaponState.mountedEntryPtr;
+            }
+            if (inLeashedVehicleSeat) {
                 const float dx = centerHmdPose.position.x - m_hmdRecenterStagePos.x;
                 const float dy = centerHmdPose.position.y - m_hmdRecenterStagePos.y;
                 const float dz = centerHmdPose.position.z - m_hmdRecenterStagePos.z;
                 const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-                const float leashMeters =
-                    (pkt.weaponState.inDeployedMortar && !pkt.weaponState.inMortarShellCamera)
-                        ? 0.65f
-                        : 0.18f;
                 if (dist > leashMeters) {
-                    SnapStagePositionToHmdPreservingYaw(centerHmdPose, "gunner_leash");
+                    SnapStagePositionToHmdPreservingYaw(centerHmdPose, "vehicle_seat_leash");
                 }
             }
         }
@@ -4270,7 +4821,7 @@ void VRGamePresenter::ProcessOpenXrFrame(const AsyncXrFramePacket& pkt, bool onA
         const auto& rg = m_xrActions->GetGripPose(xr::HandIndex::Right);
         const auto& lg = m_xrActions->GetGripPose(xr::HandIndex::Left);
         const auto& la = m_xrActions->GetAimPose(xr::HandIndex::Left);
-        if (pkt.weaponState.inMountedWeapon) {
+        if (pkt.weaponState.inMountedWeapon && !pkt.weaponState.inVehicleDriver && !pkt.weaponState.inVehiclePassenger6DoF) {
             const bool lgValid = lg.isActive && lg.isPoseValid;
             const bool laValid = la.isActive && la.isPoseValid;
             leftHandTracked = lgValid || laValid;
@@ -4422,9 +4973,44 @@ void VRGamePresenter::ProcessOpenXrFrame(const AsyncXrFramePacket& pkt, bool onA
 }
 
 bool VRGamePresenter::OnPresent(IDXGISwapChain* swapChain) {
-    ++m_presentCount;
+    bool matchedEnginePass = false;
+    const QueuedEnginePass currentPass = PopNextEnginePassForPresent(&matchedEnginePass);
 
-    const QueuedEnginePass currentPass = PopNextEnginePassForPresent();
+    // Branch 1: Explicit Engine-Pass Token verification — filter untagged driver-interpolated Presents
+    // (NVIDIA Smooth Motion / AMD AFMF / Lossless Scaling) with ZERO state mutation!
+    if (currentPass.kind == bf1::EnginePassKind::UntaggedSkip) {
+        const bool in3DStereoGuard =
+            (m_viewMode == VRViewMode::DirectHMD) ||
+            m_hasLeftEyeCapture ||
+            m_hasStereoEyeFrames;
+
+        ++m_untaggedInterpolatedPresentCount;
+        if (in3DStereoGuard) {
+            m_consecutiveUntaggedCinemaPresents = 0;
+        } else {
+            ++m_consecutiveUntaggedCinemaPresents;
+        }
+
+        CheckAndTriggerFrameGenWarning();
+
+        // In 3D Stereo (or whenever a left-eye capture is pending), NEVER fall back to CinemaFlat,
+        // NEVER wipe m_hasLeftEyeCapture / slot.gameLeftTex / activeViewMode / ResolutionScale.
+        // In Cinema mode, also skip untagged interpolated Presents cleanly; only if the game
+        // completely stops calling GameRenderer::render for >20 consecutive frames in non-3D Cinema
+        // (e.g., an external splash) do we allow a safe Cinema refresh.
+        if (in3DStereoGuard || m_consecutiveUntaggedCinemaPresents <= 20u) {
+            return true;
+        }
+        m_consecutiveUntaggedCinemaPresents = 0;
+    } else {
+        m_consecutiveUntaggedCinemaPresents = 0;
+        if (matchedEnginePass) {
+            ++m_matchedEnginePresentCount;
+            CheckAndTriggerFrameGenWarning();
+        }
+    }
+
+    ++m_presentCount;
 
     // ==== 分支 A：同 Tick 双遍真立体渲染的左眼首遍 (StereoLeft, Pass 0 / 2) ====
     if (currentPass.kind == bf1::EnginePassKind::StereoLeft && IsOpenXRRunning()) {
@@ -4585,16 +5171,16 @@ bool VRGamePresenter::OnPresent(IDXGISwapChain* swapChain) {
         bf1vr::Log("[VR Mode] Menu / Bink movie active -> Auto-switching to Cinema floating screen.");
     }
 
-    // 计算本帧交互 dt
-    float dtSeconds = 1.0f / 90.0f;
+    // 计算本帧交互 dt（Branch 5: 真实 QPC 帧间隔，钳制 [1/240s .. 1/20s]，首帧/跳变回退 OpenXR 显示周期）
     LARGE_INTEGER nowQpc{};
     QueryPerformanceCounter(&nowQpc);
-    if (m_lastInteractionQpc.QuadPart != 0 && m_qpcFreq.QuadPart != 0) {
-        dtSeconds = static_cast<float>(
-            static_cast<double>(nowQpc.QuadPart - m_lastInteractionQpc.QuadPart) /
-            static_cast<double>(m_qpcFreq.QuadPart));
-        dtSeconds = std::clamp(dtSeconds, 0.001f, 0.05f);
-    }
+    const double measuredDtSec = (m_lastInteractionQpc.QuadPart != 0 && m_qpcFreq.QuadPart != 0)
+        ? (static_cast<double>(nowQpc.QuadPart - m_lastInteractionQpc.QuadPart) / static_cast<double>(m_qpcFreq.QuadPart))
+        : 0.0;
+    const float dtSeconds = bf1::FrostbiteGameRendererHook::ComputeClampedFrameDtSeconds(
+        measuredDtSec,
+        m_lastInteractionQpc.QuadPart != 0,
+        m_xrDisplayPeriodSecAtomic.load(std::memory_order_acquire));
     m_lastInteractionQpc = nowQpc;
 
     const bf1::WeaponBridgeState weaponState = bf1::FrostbiteWeaponBridge::Instance().GetLastState();
@@ -4800,7 +5386,14 @@ bool VRGamePresenter::OnPresent(IDXGISwapChain* swapChain) {
             ++m_continuousCinemaFrames;
         }
         constexpr uint32_t kCinemaRestoreWindowFrames = 90;
-        if (m_hasSavedDesktopWindowRect && m_continuousCinemaFrames >= kCinemaRestoreWindowFrames) {
+        const bool xrFocusedSync = (m_xrContext && m_xrContext->IsSessionFocused());
+        if (m_hasSavedDesktopWindowRect &&
+            m_continuousCinemaFrames >= kCinemaRestoreWindowFrames &&
+            xrFocusedSync &&
+            m_hWnd && GetForegroundWindow() == m_hWnd &&
+            !IsModeResizeCooldownActive(0.80))
+        {
+            RecordModeResizeTimestamp();
             RestoreDesktopWindowRect("continuous_cinema_90_frames");
         }
     }
@@ -4853,12 +5446,15 @@ void VRGamePresenter::Shutdown() {
     {
         std::lock_guard<std::mutex> lock(m_syncMutex);
         m_passQueue.clear();
+        m_hasIssuedEnginePassToken = false;
+        m_nextFallbackEnginePassToken = 0;
         m_sharedXrRunning = false;
         m_sharedPosesValid = false;
         m_sharedWasRealtime3DActive = false;
         m_pendingEnter3DTransition = false;
         m_pendingLeave3DTransition = false;
         m_sharedDesiredEngineResScale = 0.0f;
+        m_sharedXrDisplayPeriodSec = 1.0f / 90.0f;
         m_sharedTurretAimStick = { 0.0f, 0.0f };
         m_sharedStabilizeAimHeld = false;
         m_sharedOpticalScopeActive = false;
@@ -4874,6 +5470,10 @@ void VRGamePresenter::Shutdown() {
         m_sharedOpticalScopeIsPeriscope = false;
         m_sharedOpticalScopeIsElevatedPeriscope = false;
         m_sharedOpticalMagnification = 1.0f;
+        m_sharedVehicleSelfRepairHeld = false;
+        m_sharedAirshipAltitudeAxis = 0.0f;
+        m_sharedAirshipDownwardBombSightActive = false;
+        m_sharedPendingRequestedVehicleSlot = -1;
     }
 
     m_hasSmoothedMortarMapFwd = false;
@@ -4888,6 +5488,7 @@ void VRGamePresenter::Shutdown() {
     m_dampedMouseAccumY = 0.0f;
     m_nextFallbackSeatIndex = 0;
     m_prevInLeashedVehicleSeat = false;
+    m_lastLeashedEntryPtr = 0;
     m_pendingSeatSwitchSnapPos = false;
     m_lastMountedSeatToggleSlot = 0;
     m_lastSwitchVehicleEntryPtr = 0;
@@ -4925,7 +5526,19 @@ void VRGamePresenter::Shutdown() {
     m_xrEyeRecommendedH.store(0, std::memory_order_release);
     m_xrSessionRunningAtomic.store(false, std::memory_order_release);
     m_xrSessionFocusedAtomic.store(false, std::memory_order_release);
+    m_xrDisplayPeriodSecAtomic.store(1.0f / 90.0f, std::memory_order_release);
     m_asyncExitRequested.store(false, std::memory_order_release);
+    bf1::FrostbiteWeaponBridge::SetGameWindowAndXrFocus(nullptr, false);
+
+    m_matchedEnginePresentCount = 0;
+    m_untaggedInterpolatedPresentCount = 0;
+    m_consecutiveUntaggedCinemaPresents = 0;
+    m_reenteredPresentCount.store(0, std::memory_order_release);
+    m_frameGenWarningTriggered.store(false, std::memory_order_release);
+    m_frameGenBannerArmPending.store(false, std::memory_order_release);
+    m_frameGenBannerRemainingSec = 0.0f;
+    m_lastModeResizeQpc = {};
+    m_hasNormalizedPopupWindow = false;
 
     m_copySRV_sRGB.Reset();
     m_copySRV.Reset();

@@ -216,10 +216,84 @@ PFN_Present                g_origPresent                = nullptr;
 PFN_ResizeBuffers          g_origResizeBuffers          = nullptr;
 
 std::atomic<uint64_t> g_presentFrameCount{ 0 };
+std::atomic<IDXGISwapChain*> g_primarySwapChain{ nullptr };
+std::atomic<HWND> g_primaryGameHwnd{ nullptr };
+std::atomic<uint64_t> g_ignoredSecondaryPresentCount{ 0 };
+std::atomic<uint64_t> g_ignoredSecondaryResizeCount{ 0 };
 FARPROC g_procTable[20] = { nullptr };
+
+// Branch 1: Per-thread re-entrancy guards so recursive driver calls (e.g. RTX 5080 Smooth Motion
+// triggering 3x ResizeBuffers and 2x Present inside a single pass) never re-enter VRGamePresenter.
+thread_local bool tl_inPresentHook = false;
+thread_local bool tl_inResizeBuffersHook = false;
+
+struct ScopedReentrancyGuard {
+    bool& flag;
+    explicit ScopedReentrancyGuard(bool& f) noexcept : flag(f) { flag = true; }
+    ~ScopedReentrancyGuard() noexcept { flag = false; }
+};
 
 void Log(const std::string& msg) {
     bf1vr::Log(msg);
+}
+
+bool TryRegisterPrimarySwapChain(IDXGISwapChain* sc, HWND hWnd, UINT w, UINT h) {
+    if (!sc) return false;
+    if (!hWnd) {
+        DXGI_SWAP_CHAIN_DESC scd{};
+        if (SUCCEEDED(sc->GetDesc(&scd))) {
+            hWnd = scd.OutputWindow;
+            if (w == 0) w = scd.BufferDesc.Width;
+            if (h == 0) h = scd.BufferDesc.Height;
+        }
+    }
+
+    if (hWnd && IsWindow(hWnd)) {
+        DWORD ownerPid = 0;
+        GetWindowThreadProcessId(hWnd, &ownerPid);
+        if (ownerPid != GetCurrentProcessId()) {
+            return false;
+        }
+    }
+
+    IDXGISwapChain* curPrimary = g_primarySwapChain.load(std::memory_order_acquire);
+    HWND curHwnd = g_primaryGameHwnd.load(std::memory_order_acquire);
+    if (curPrimary == sc) {
+        return true;
+    }
+
+    if (curPrimary == nullptr) {
+        if (hWnd != nullptr && (w == 0 || w >= 320u) && (h == 0 || h >= 240u)) {
+            g_primaryGameHwnd.store(hWnd, std::memory_order_release);
+            g_primarySwapChain.store(sc, std::memory_order_release);
+            Log("[DXGI Hook] Locked Primary Game SwapChain=" +
+                std::to_string(reinterpret_cast<uintptr_t>(sc)) +
+                " HWND=" + std::to_string(reinterpret_cast<uintptr_t>(hWnd)) +
+                " (" + std::to_string(w) + "x" + std::to_string(h) + ")");
+            return true;
+        }
+        return false;
+    }
+
+    // Allow re-locking ONLY if BF1 itself recreates its SwapChain for the same primary game HWND,
+    // or if the previously locked HWND was destroyed.
+    if (hWnd != nullptr && curHwnd != nullptr && hWnd == curHwnd) {
+        g_primarySwapChain.store(sc, std::memory_order_release);
+        Log("[DXGI Hook] Re-locked Primary Game SwapChain=" +
+            std::to_string(reinterpret_cast<uintptr_t>(sc)) +
+            " on existing primary HWND=" + std::to_string(reinterpret_cast<uintptr_t>(hWnd)));
+        return true;
+    }
+
+    if (curHwnd != nullptr && !IsWindow(curHwnd) && hWnd != nullptr && IsWindow(hWnd)) {
+        g_primaryGameHwnd.store(hWnd, std::memory_order_release);
+        g_primarySwapChain.store(sc, std::memory_order_release);
+        Log("[DXGI Hook] Replaced closed primary HWND; locked new Primary Game SwapChain=" +
+            std::to_string(reinterpret_cast<uintptr_t>(sc)));
+        return true;
+    }
+
+    return false;
 }
 
 FARPROC LoadRealProc(int idx, const char* name) {
@@ -230,6 +304,40 @@ FARPROC LoadRealProc(int idx, const char* name) {
 }
 
 HRESULT STDMETHODCALLTYPE Hooked_Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags) {
+    // Branch 1: Recursive driver Present re-entrancy guard (e.g. NVIDIA Smooth Motion / AMD AFMF)
+    if (tl_inPresentHook) {
+        if ((Flags & DXGI_PRESENT_TEST) == 0 &&
+            pSwapChain != nullptr &&
+            pSwapChain == g_primarySwapChain.load(std::memory_order_acquire) &&
+            g_vrPresenter)
+        {
+            g_vrPresenter->RecordReenteredPresent();
+        }
+        return g_origPresent(pSwapChain, SyncInterval, Flags);
+    }
+    ScopedReentrancyGuard reenterGuard(tl_inPresentHook);
+
+    if ((Flags & DXGI_PRESENT_TEST) != 0) {
+        return g_origPresent(pSwapChain, SyncInterval, Flags);
+    }
+
+    // Branch 1: Primary Game SwapChain Lock — pass secondary / overlay SwapChains straight through untouched
+    IDXGISwapChain* primarySc = g_primarySwapChain.load(std::memory_order_acquire);
+    if (primarySc == nullptr) {
+        TryRegisterPrimarySwapChain(pSwapChain, nullptr, 0, 0);
+        primarySc = g_primarySwapChain.load(std::memory_order_acquire);
+    }
+    if (primarySc != nullptr && pSwapChain != primarySc) {
+        const uint64_t ignored = ++g_ignoredSecondaryPresentCount;
+        if (ignored <= 3) {
+            Log("[DXGI Hook] Passing through secondary/overlay SwapChain Present untouched (SwapChain=" +
+                std::to_string(reinterpret_cast<uintptr_t>(pSwapChain)) +
+                ", primary=" + std::to_string(reinterpret_cast<uintptr_t>(primarySc)) +
+                ", count=" + std::to_string(ignored) + ")");
+        }
+        return g_origPresent(pSwapChain, SyncInterval, Flags);
+    }
+
     uint64_t frame = ++g_presentFrameCount;
     if (frame == 1 || frame == 120) {
         NeutralizeEaIgoContagion(frame == 1 ? "PresentFrame1" : "PresentFrame120");
@@ -251,7 +359,7 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(IDXGISwapChain* pSwapChain, UINT SyncIn
         return S_OK;
     }
 
-    // 当 OpenXR 会话激活时，由 xrWaitFrame 唯一主导 90Hz 帧率同步，强制桌面镜像 SyncInterval = 0 防止桌面 VSync 拖慢头显
+    // 当 OpenXR 会话激活时，由 xrWaitFrame 唯一主导头显刷新率同步，强制桌面镜像 SyncInterval = 0 防止桌面 VSync 拖慢头显
     UINT effectiveSync = g_vrPresenter->IsOpenXRRunning() ? 0 : SyncInterval;
     return g_origPresent(pSwapChain, effectiveSync, Flags);
 }
@@ -259,6 +367,25 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(IDXGISwapChain* pSwapChain, UINT SyncIn
 HRESULT STDMETHODCALLTYPE Hooked_ResizeBuffers(
     IDXGISwapChain* pSwapChain, UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags)
 {
+    // Branch 1: Recursive driver ResizeBuffers re-entrancy guard (Smooth Motion triggers 3x nested ResizeBuffers)
+    if (tl_inResizeBuffersHook) {
+        return g_origResizeBuffers(pSwapChain, BufferCount, Width, Height, NewFormat, SwapChainFlags);
+    }
+    ScopedReentrancyGuard reenterGuard(tl_inResizeBuffersHook);
+
+    // Branch 1: Primary Game SwapChain Lock — pass secondary / overlay SwapChain ResizeBuffers straight through
+    IDXGISwapChain* primarySc = g_primarySwapChain.load(std::memory_order_acquire);
+    if (primarySc != nullptr && pSwapChain != primarySc) {
+        const uint64_t ignored = ++g_ignoredSecondaryResizeCount;
+        if (ignored <= 3) {
+            Log("[DXGI Hook] Passing through secondary/overlay SwapChain ResizeBuffers untouched (" +
+                std::to_string(Width) + "x" + std::to_string(Height) +
+                ", SwapChain=" + std::to_string(reinterpret_cast<uintptr_t>(pSwapChain)) +
+                ", count=" + std::to_string(ignored) + ")");
+        }
+        return g_origResizeBuffers(pSwapChain, BufferCount, Width, Height, NewFormat, SwapChainFlags);
+    }
+
     // Strictly pass through Frostbite's exact requested (Width, Height) so DXGI backbuffer,
     // G-Buffers, DSVs, and viewports stay 100% dimension-locked in D3D11.
     Log("[DXGI Hook] ResizeBuffers intercepted: " + std::to_string(Width) + "x" + std::to_string(Height) +
@@ -325,6 +452,11 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
     HRESULT hr = g_origCreateSwapChain(pFactory, pDevice, pDesc, ppSwapChain);
     if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain) {
         Log("[DXGI Hook] CreateSwapChain succeeded. SwapChain: " + std::to_string(reinterpret_cast<uintptr_t>(*ppSwapChain)));
+        TryRegisterPrimarySwapChain(
+            *ppSwapChain,
+            pDesc ? pDesc->OutputWindow : nullptr,
+            pDesc ? pDesc->BufferDesc.Width : 0,
+            pDesc ? pDesc->BufferDesc.Height : 0);
         HookSwapChainMethods(*ppSwapChain);
     }
     return hr;
@@ -343,6 +475,11 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChainForHwnd(
     HRESULT hr = g_origCreateSwapChainForHwnd(pFactory, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
     if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain) {
         Log("[DXGI Hook] CreateSwapChainForHwnd succeeded. SwapChain: " + std::to_string(reinterpret_cast<uintptr_t>(*ppSwapChain)));
+        TryRegisterPrimarySwapChain(
+            *ppSwapChain,
+            hWnd,
+            pDesc ? pDesc->Width : 0,
+            pDesc ? pDesc->Height : 0);
         HookSwapChainMethods(*ppSwapChain);
     }
     return hr;
@@ -381,7 +518,7 @@ void InitializeProxy() {
     GetModuleFileNameW(nullptr, modulePath, MAX_PATH);
 
     Log("=================================================");
-    Log("[DXGI Proxy] Clean sideload proxy DLL attached (Zero-Engine-Patch Baseline)!");
+    Log("[DXGI Proxy] [v0.0.4-beta1] Clean sideload proxy DLL attached (Zero-Engine-Patch Baseline)!");
     char hostExe[MAX_PATH]{};
     WideCharToMultiByte(CP_UTF8, 0, modulePath, -1, hostExe, MAX_PATH, nullptr, nullptr);
     Log(std::string("[DXGI Proxy] Host process: ") + hostExe + " (PID: " + std::to_string(GetCurrentProcessId()) + ")");
@@ -435,6 +572,8 @@ void EnsureProxyInitialized() {
 
 void ShutdownProxy() {
     Log("[DXGI Proxy] Detaching proxy DLL...");
+    g_primarySwapChain.store(nullptr, std::memory_order_release);
+    g_primaryGameHwnd.store(nullptr, std::memory_order_release);
     if (g_vrPresenter) {
         g_vrPresenter->Shutdown();
         g_vrPresenter.reset();

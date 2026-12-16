@@ -200,14 +200,54 @@ public:
     // 返回 false 表示当前为同 Tick 双遍渲染的左眼中间遍，跳过桌面翻转直接返回 S_OK。
     bool OnPresent(IDXGISwapChain* swapChain);
 
+    // Branch 1: 供 dxgi_proxy 重入护栏 (tl_inPresentHook) 在零锁零状态污染下累计驱动层递归插帧 Present
+    void RecordReenteredPresent() noexcept {
+        m_reenteredPresentCount.fetch_add(1, std::memory_order_relaxed);
+    }
+
     bool IsOpenXRRunning() const;
 
-    // 计算对齐至偶像素并限幅到安全 D3D11 区间 [512..8192] 的目标单眼分辨率维度（Wave 6: 支持任意 SteamVR 1:1 推荐尺寸）
-    static inline UINT ComputeTargetEyeDimension(uint32_t recommendedDim, float resolutionScale = 1.0f) noexcept {
+    // Branch 4 纯函数：按 GPU 独立显存容量 (DedicatedVideoMemory) 计算安全单眼最大边长上限
+    //   <= 8.5 GB -> 2496px | <= 12.5 GB -> 3168px | > 12.5 GB -> 4320px
+    static constexpr UINT ComputeVramSafeMaxEyeDimension(uint64_t dedicatedVramBytes) noexcept {
+        constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+        constexpr uint64_t kTier8_5GB  = 8704ULL * kMiB;
+        constexpr uint64_t kTier12_5GB = 12800ULL * kMiB;
+        if (dedicatedVramBytes == 0) {
+            return 3168u;
+        }
+        if (dedicatedVramBytes <= kTier8_5GB) {
+            return 2496u;
+        }
+        if (dedicatedVramBytes <= kTier12_5GB) {
+            return 3168u;
+        }
+        return 4320u;
+    }
+
+    // Branch 1 纯函数：判定未标记驱动插帧 Present 是否达到 Smooth Motion / AFMF 告警阈值
+    static constexpr bool EvaluateFrameGenDetected(uint64_t untaggedCount, uint64_t matchedCount) noexcept {
+        return (untaggedCount >= 30u) &&
+               (matchedCount > 0u) &&
+               (static_cast<double>(untaggedCount) / static_cast<double>(matchedCount) >= 0.40);
+    }
+
+    // Branch 3 纯函数：模式切换 SwapChain Resize 最小冷却护栏 (>= 800ms)
+    static constexpr bool IsModeResizeCooldownElapsed(double elapsedSeconds, double minCooldownSeconds = 0.80) noexcept {
+        return elapsedSeconds >= minCooldownSeconds;
+    }
+
+    // 计算对齐至偶像素并限幅到安全 D3D11 区间 [512..maxDimCap] 的目标单眼分辨率维度（Wave 6 + Branch 4 显存安全上限）
+    static inline UINT ComputeTargetEyeDimension(
+        uint32_t recommendedDim,
+        float resolutionScale = 1.0f,
+        UINT maxDimCap = 8192u) noexcept
+    {
         if (recommendedDim == 0) return 0;
         const float clampedScale = std::clamp(resolutionScale, 0.50f, 2.00f);
         const float scaled = static_cast<float>(recommendedDim) * clampedScale;
-        uint32_t clamped = static_cast<uint32_t>(std::clamp(scaled, 512.0f, 8192.0f));
+        const float upperBound = static_cast<float>(std::clamp(maxDimCap, 512u, 8192u));
+        uint32_t clamped = static_cast<uint32_t>(std::clamp(scaled, 512.0f, upperBound));
         clamped &= ~1u; // align to even pixels for half-res / HiZ buffers
         if (clamped < 512u) clamped = 512u;
         return static_cast<UINT>(clamped);
@@ -242,6 +282,69 @@ public:
     static constexpr float kMortarHudCardLocalOffsetZ     = 0.020f;
     static constexpr float kOpticalEyepieceMinHalfAngleRad = 0.20f;
     static constexpr float kOpticalEyepieceMaxHalfAngleRad = 0.85f;
+    static constexpr float kVehicleDriverLeashMeters       = 0.20f;
+    static constexpr float kVehicleOpenSeatLeashMeters     = 0.25f;
+    static constexpr float kSupportMortarLeashMeters       = 0.65f;
+
+    // Wave 12 纯函数：计算任意 Phase 1 载具/武器席位的连续防走脱球形限位半径（米）；返回 0.0f 表示无牵引（地面固定开放三脚架机枪允许真人绕步）
+    static constexpr float ComputeVehicleSeatLeashRadiusMeters(
+        bool inVehicleDriver,
+        bool inMountedWeapon,
+        bool isMountedWeaponDamped,
+        bool inIndirectArtillery,
+        bool inVehiclePassenger6DoF,
+        bool isStationaryMount,
+        bool inDeployedMortar,
+        bool inMortarShellCamera) noexcept
+    {
+        if (inDeployedMortar) {
+            return inMortarShellCamera ? kVehicleDriverLeashMeters : kSupportMortarLeashMeters;
+        }
+        const bool inAnyVehicleSeat =
+            inVehicleDriver || inMountedWeapon || inIndirectArtillery || inVehiclePassenger6DoF;
+        if (!inAnyVehicleSeat) {
+            return 0.0f;
+        }
+        if (inVehiclePassenger6DoF) {
+            return kVehicleOpenSeatLeashMeters;
+        }
+        if (inVehicleDriver || isMountedWeaponDamped || inIndirectArtillery) {
+            return kVehicleDriverLeashMeters;
+        }
+        // Moving open pintle (W1 on Scout Car / Boat / Airship / Bomber): 0.25m continuous leash;
+        // Stationary ground open pintle (Vickers/Maxim/QF1 AA): 0.0m (free room-scale movement around tripod).
+        if (inMountedWeapon && !isStationaryMount) {
+            return kVehicleOpenSeatLeashMeters;
+        }
+        return 0.0f;
+    }
+
+    // Wave 12 纯函数：计算短按 A (SwitchVehicleFireType) 时的目标载具武器槽索引 (0..2)：
+    //   - 常规双武器席位（坦克主/副武器、迫击炮 HE/SMOKE）：在 0 <-> 1 间切换；
+    //   - 三弹种曲射火炮（如 BL 9.2 攻城巨炮 高爆/毒气/烟雾）：在 0 -> 1 -> 2 -> 0 间循环！
+    static constexpr int32_t ComputeNextVehicleFireTypeSlot(
+        int32_t observedSlot,
+        int32_t lastToggleSlot,
+        bool stuckOnSameObservedSlot,
+        bool inIndirectArtillery,
+        int32_t vehicleSlotCount,
+        bool hasMultipleWeapons) noexcept
+    {
+        const int32_t cycleCount =
+            (inIndirectArtillery && vehicleSlotCount >= 3)
+                ? ((vehicleSlotCount < 3) ? vehicleSlotCount : 3)
+                : 2;
+        int32_t baseSlot = lastToggleSlot;
+        if (hasMultipleWeapons && !stuckOnSameObservedSlot &&
+            observedSlot >= 0 && observedSlot < cycleCount)
+        {
+            baseSlot = observedSlot;
+        }
+        if (baseSlot < 0 || baseSlot >= cycleCount) {
+            baseSlot = 0;
+        }
+        return (baseSlot + 1) % cycleCount;
+    }
 
     // Wave 11.3 纯函数：按 DICE 原生 MPSoldierHudWidget EBX 解包的迫击炮专属放大版大地图完整尺寸重新采样：
     //   - 步兵常态小地图为 Vec2(256, 256)，而架设迫击炮/火炮时 DynamicDataContainer 自动将 MinimapWidget.Size 切换为 Vec2(512, 512)，
@@ -315,6 +418,8 @@ private:
         bf1::ActiveCameraKind cameraKind = bf1::ActiveCameraKind::NoneOrMenu;
         bool requiresComfortVignette = false;
         uint64_t pairId = 0;
+        uint64_t enginePassToken = 0;
+        bool hasEnginePassToken = false;
         XrView leftView{ XR_TYPE_VIEW };
         XrView rightView{ XR_TYPE_VIEW };
         XrView monoCenterView{ XR_TYPE_VIEW };
@@ -327,6 +432,8 @@ private:
         bool opticalScopeIsPeriscope = false;
         bool hasOpticalCameraMatrices = false;
         DirectX::XMFLOAT4X4 opticalCameraWorldMat[2]{ bf1::MakeIdentityFloat4x4(), bf1::MakeIdentityFloat4x4() };
+        bf1::VehicleOpticalSightShape opticalSightShape = bf1::VehicleOpticalSightShape::None;
+        float vehicleDynamicRollVignetteStrength = 0.0f;
     };
 
     static constexpr uint32_t kAsyncSlots = 2;
@@ -390,7 +497,10 @@ private:
     void AsyncXrWorkerLoop();
     void ProcessOpenXrFrame(const AsyncXrFramePacket& pkt, bool onAsyncWorker);
 
-    QueuedEnginePass PopNextEnginePassForPresent();
+    QueuedEnginePass PopNextEnginePassForPresent(bool* outMatchedEnginePass = nullptr);
+    void CheckAndTriggerFrameGenWarning();
+    bool IsModeResizeCooldownActive(double minCooldownSec = 0.80) const noexcept;
+    void RecordModeResizeTimestamp() noexcept;
     void PublishPoseSnapshotToMainThread(
         const std::vector<XrView>& nextTickViews,
         bool posesValid,
@@ -507,6 +617,27 @@ private:
     std::atomic<uint32_t> m_xrEyeRecommendedH{ 0 };
     std::atomic<bool> m_xrSessionRunningAtomic{ false };
     std::atomic<bool> m_xrSessionFocusedAtomic{ false };
+    std::atomic<float> m_xrDisplayPeriodSecAtomic{ 1.0f / 90.0f };
+
+    // Branch 4: GPU 适配器信息与按显存容量限定的单眼安全分辨率上限
+    std::string m_gpuAdapterName;
+    uint64_t m_gpuDedicatedVramBytes = 0;
+    UINT m_vramSafeMaxEyeDim = 4320u;
+
+    // Branch 1: 驱动层插帧 (Smooth Motion / AFMF) 检测与一次性 8s HUD 告警状态
+    uint64_t m_nextFallbackEnginePassToken = 0;
+    bool m_hasIssuedEnginePassToken = false;
+    uint64_t m_matchedEnginePresentCount = 0;
+    uint64_t m_untaggedInterpolatedPresentCount = 0;
+    uint32_t m_consecutiveUntaggedCinemaPresents = 0;
+    std::atomic<uint64_t> m_reenteredPresentCount{ 0 };
+    std::atomic<bool> m_frameGenWarningTriggered{ false };
+    std::atomic<bool> m_frameGenBannerArmPending{ false };
+    float m_frameGenBannerRemainingSec = 0.0f;
+
+    // Branch 3 & 4: 模式切换 Resize 防抖冷却锁 (>=800ms) 与无边框窗口归一化记录
+    LARGE_INTEGER m_lastModeResizeQpc{};
+    bool m_hasNormalizedPopupWindow = false;
 
     HWND m_hWnd = nullptr;
     UINT m_screenWidth = 0;
@@ -600,6 +731,7 @@ private:
     float m_sharedRecenterHeadYaw = 0.0f;
     float m_sharedSnapTurnYaw = 0.0f;
     uint64_t m_sharedRecenterEpoch = 0;
+    float m_sharedXrDisplayPeriodSec = 1.0f / 90.0f;
 
     // TID_Dx -> TID_Client 武器桥接、物理蹲伏补偿与寒霜原生输入共享快照
     float m_sharedStanceHeightComp = 0.0f;
@@ -637,6 +769,11 @@ private:
     bool m_sharedOpticalScopeIsPeriscope = false;
     bool m_sharedOpticalScopeIsElevatedPeriscope = false;
     float m_sharedOpticalMagnification = 1.0f;
+    // Wave 12: Phase 1 载具自修、飞艇升降、向下投弹镜与 1..4 槽位直选跨线程快照
+    bool m_sharedVehicleSelfRepairHeld = false;
+    float m_sharedAirshipAltitudeAxis = 0.0f;
+    bool m_sharedAirshipDownwardBombSightActive = false;
+    int8_t m_sharedPendingRequestedVehicleSlot = -1;
     bool m_hasSmoothedMortarMapFwd = false;
     DirectX::XMFLOAT2 m_smoothedMortarMapFwdXZ{ 0.0f, -1.0f };
     bool m_hasSmoothedScopeCenter[2]{ false, false };
@@ -714,6 +851,7 @@ private:
     float m_dampedMouseAccumX = 0.0f;
     float m_dampedMouseAccumY = 0.0f;
     bool m_prevInLeashedVehicleSeat = false;
+    uintptr_t m_lastLeashedEntryPtr = 0;
     bool m_pendingSeatSwitchSnapPos = false;
     int32_t m_lastMountedSeatToggleSlot = 0;
     uintptr_t m_lastSwitchVehicleEntryPtr = 0;

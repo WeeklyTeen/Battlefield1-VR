@@ -122,6 +122,30 @@ struct HudOverlayFrameData {
     float opticalMagnification = 1.0f;
     DirectX::XMFLOAT2 eyepieceCenterTan[2]{ { 0.0f, 0.0f }, { 0.0f, 0.0f } };
     float eyepieceRollRad[2]{ 0.0f, 0.0f };
+
+    // ---- Wave 12: Phase 1 Vehicle Hull HP, Seat Badge, 1..4 Slots, 4-Way Grip Chords, Authentic Optical Sights & Roll Vignette ----
+    bool inVehicleDriver = false;
+    bool inIndirectArtillery = false;
+    bool hasVehicleHealth = false;
+    float vehicleHealth = 100.0f;
+    float vehicleMaxHealth = 100.0f;
+    int32_t currentVehicleSeatIndex = 0;
+    int32_t totalVehicleHumanSeats = 1;
+    int32_t activeVehicleSlot = 0;
+    int32_t vehicleSlotCount = 0;
+    char vehicleSlotLabels[4][12]{ {""}, {""}, {""}, {""} };
+    bool vehicleSelfRepairHeld = false;
+    bool vehicleCanSelfRepair = false;
+    bool vehicleLeftChordHeld = false;
+    bool vehicleRightChordHeld = false;
+    uint8_t vehicleLeftChordDir = 0;
+    uint8_t vehicleRightChordDir = 0;
+    uint8_t vehicleOpticalSightShape = 0;
+    float vehicleDynamicRollVignette = 0.0f;
+
+    // ---- Branch 1: One-time 8s non-blocking driver FrameGen warning banner (top of HMD FOV) ----
+    bool showFrameGenWarningBanner = false;
+    float frameGenWarningAlpha = 0.0f; // [0.0 .. 1.0] smooth fade-in/out
 };
 
 /**
@@ -177,8 +201,11 @@ private:
     };
 
     struct alignas(16) VignetteConstantBuffer {
-        DirectX::XMFLOAT4 params; // x = vignetteStrength, y = innerRadius, z = outerRadius, w = headWallFadeAlpha
-        DirectX::XMFLOAT4 center; // xy = (0.5, 0.5), zw = unused
+        DirectX::XMFLOAT4 params;        // x = vignetteStrength, y = innerRadius, z = outerRadius, w = headWallFadeAlpha
+        DirectX::XMFLOAT4 center;        // xy = (0.5, 0.5), z = opticalShapeMode (0..4), w = opticalShapeAlpha
+        DirectX::XMFLOAT4 eyeFovTan;     // (tanLeft, tanRight, tanUp, tanDown)
+        DirectX::XMFLOAT4 scopeXform;    // (centerTanX, centerTanY, cosRoll, sinRoll)
+        DirectX::XMFLOAT4 opticalParams; // x = tanEyepieceHalf, y = magnification, z = unused, w = pulsePhase
     };
 
     void AppendPanelQuad(
@@ -221,9 +248,14 @@ private:
     void BuildInHmdDebugPanel(const HudOverlayFrameData& data, const DirectX::XMMATRIX& wristPanelToStage);
     void BuildFloatingDebugPanel(const HudOverlayFrameData& data);
     void BuildMountedWeaponHud(const HudOverlayFrameData& data);
+    void BuildVehicleChordCrossOverlay(
+        const HudOverlayFrameData& data,
+        const DirectX::XMMATRIX& panelToStage,
+        bool placeOnRightSide);
     void BuildGunSideHud(const HudOverlayFrameData& data);
     void BuildForegripProximityRing(const HudOverlayFrameData& data);
     void BuildDynamic3DReticle(const HudOverlayFrameData& data);
+    void BuildFrameGenWarningBanner(const HudOverlayFrameData& data);
     void BuildCollimatedPeriscopeRangefinderHud(const HudOverlayFrameData& data);
 
     bool m_initialized = false;
@@ -234,6 +266,7 @@ private:
     UINT m_eyepieceVertexCount = 0;
 
     float m_vignetteCurrentAlpha = 0.0f;
+    float m_rollVignetteCurrentAlpha = 0.0f;
     float m_opticalScopeVignetteAlpha = 0.0f;
     float m_wristVisibilityAlpha = 0.28f;
     float m_pulseClockSeconds = 0.0f;

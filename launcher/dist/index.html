@@ -11,7 +11,7 @@
     <header class="topbar">
       <div class="brand">
         <h1 class="brand-title">战地风云 1 VR</h1>
-        <span class="brand-version" id="launcher-version">0.0.3</span>
+        <span class="brand-version" id="launcher-version">0.0.4-beta1</span>
       </div>
       <nav class="tabs" role="tablist" aria-label="功能切换">
         <button
@@ -98,6 +98,52 @@
           </dl>
         </section>
 
+        <section class="card card-doctor" aria-labelledby="heading-doctor">
+          <div class="card-header">
+            <div class="card-title-group">
+              <h2 class="card-title" id="heading-doctor">环境体检与排障诊断</h2>
+              <span class="tag tag-neutral" id="doctor-overall-tag">检测中</span>
+            </div>
+            <div class="header-actions">
+              <button type="button" class="text-btn" id="btn-doctor-refresh">重新体检</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-export-diag">一键导出脱敏诊断包</button>
+            </div>
+          </div>
+
+          <dl class="env-list doctor-summary">
+            <div class="env-row">
+              <dt class="env-label">显卡与显存</dt>
+              <dd class="env-value doctor-value-wrap">
+                <span class="env-text" id="doctor-gpu-text">正在枚举 DXGI 显卡…</span>
+                <span class="tag tag-neutral is-hidden" id="doctor-gpu-tag"></span>
+              </dd>
+            </div>
+            <div class="env-row">
+              <dt class="env-label">CPU 拓扑与线程</dt>
+              <dd class="env-value doctor-value-wrap">
+                <span class="env-text" id="doctor-cpu-text">检测中</span>
+                <span class="tag tag-neutral is-hidden" id="doctor-cpu-tag"></span>
+              </dd>
+            </div>
+            <div class="env-row">
+              <dt class="env-label">OpenXR 路由</dt>
+              <dd class="env-value doctor-value-wrap">
+                <span class="env-text" id="doctor-openxr-text">检测中</span>
+                <span class="tag tag-neutral is-hidden" id="doctor-openxr-tag"></span>
+              </dd>
+            </div>
+            <div class="env-row">
+              <dt class="env-label">画质与窗口规范</dt>
+              <dd class="env-value doctor-value-wrap">
+                <span class="tag tag-neutral" id="doctor-profsave-tag">检测中</span>
+                <span class="tag tag-neutral is-hidden" id="doctor-profsave-bak-tag">已备份原版</span>
+              </dd>
+            </div>
+          </dl>
+
+          <ul class="doctor-hints is-hidden" id="doctor-hints-list" aria-label="环境体检建议"></ul>
+        </section>
+
         <div class="notice-bar is-hidden" id="launch-notice" role="status" aria-live="polite"></div>
       </section>
 
@@ -137,6 +183,7 @@
             <button type="button" class="btn btn-secondary" id="btn-offline-download">在线下载扩展包</button>
             <button type="button" class="btn btn-secondary" id="btn-offline-download-mirror">镜像源下载</button>
             <button type="button" class="btn btn-secondary" id="btn-offline-import">导入本地压缩包</button>
+            <button type="button" class="btn btn-secondary is-hidden" id="btn-offline-deploy-cached">部署已缓存扩展</button>
           </div>
 
           <div class="monitor-row is-hidden" id="offline-monitor-row">
@@ -617,6 +664,55 @@
         hidden
       >
         <section class="card card-settings" aria-label="VR 参数配置">
+          <div class="settings-hardware-block">
+            <div class="field">
+              <div class="field-head">
+                <label class="field-label" for="ctrl-openxr-runtime">OpenXR 运行时选择</label>
+                <span class="field-value" id="val-openxr-runtime">auto</span>
+              </div>
+              <select class="select-input" id="ctrl-openxr-runtime">
+                <option value="auto">自动识别（推荐）</option>
+                <option value="vdxr">Virtual Desktop (VDXR)</option>
+                <option value="steamvr">SteamVR</option>
+                <option value="oculus">Meta Quest Link</option>
+                <option value="pico">PICO Connect</option>
+              </select>
+              <span class="field-desc">默认原生尊重 VDXR / Meta Link / SteamVR，仅在 PICO Connect + SteamVR 并存时自动纠偏。</span>
+            </div>
+
+            <div class="field">
+              <div class="field-head">
+                <div class="field-label-group">
+                  <label class="field-label" for="ctrl-res-scale">VR 渲染分辨率倍率</label>
+                  <span class="tag tag-ok is-hidden" id="tag-res-recommend">推荐 1.00x</span>
+                </div>
+                <span class="field-value" id="val-res-scale">1.00x</span>
+              </div>
+              <div class="segmented segmented-res" role="radiogroup" aria-label="VR 渲染分辨率预设" id="ctrl-res-scale-presets">
+                <button type="button" class="seg-btn" data-value="0.75" role="radio" aria-checked="false">0.75x 流畅</button>
+                <button type="button" class="seg-btn" data-value="0.90" role="radio" aria-checked="false">0.90x 均衡</button>
+                <button type="button" class="seg-btn is-selected" data-value="1.00" role="radio" aria-checked="true">1.00x 原生</button>
+                <button type="button" class="seg-btn" data-value="1.15" role="radio" aria-checked="false">1.15x 超采</button>
+              </div>
+              <input
+                type="range"
+                class="range-input"
+                id="ctrl-res-scale"
+                min="0.50"
+                max="2.00"
+                step="0.05"
+                value="1.00"
+              >
+              <div class="range-scale">
+                <span>0.50x</span>
+                <span>1.00x</span>
+                <span>2.00x</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="settings-divider"></div>
+
           <div class="settings-grid">
             <div class="field">
               <div class="field-head">
@@ -673,21 +769,22 @@
 
             <div class="field">
               <div class="field-head">
-                <label class="field-label" for="ctrl-pitch-offset">枪口俯仰角微调（度）</label>
+                <label class="field-label" for="ctrl-pitch-offset">枪口自然俯仰角微调（度）</label>
                 <span class="field-value" id="val-pitch-offset">0.0°</span>
               </div>
               <input
                 type="range"
                 class="range-input"
                 id="ctrl-pitch-offset"
-                min="-15.0"
-                max="15.0"
+                min="-30.0"
+                max="30.0"
                 step="0.5"
                 value="0.0"
               >
               <div class="range-scale">
-                <span>-15.0°</span>
-                <span>+15.0°</span>
+                <span>-30.0°</span>
+                <span>0.0°</span>
+                <span>+30.0°</span>
               </div>
             </div>
           </div>

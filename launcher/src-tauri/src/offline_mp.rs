@@ -1,21 +1,24 @@
 use crate::config::launcher_data_dir;
 use crate::detector::{
-    detect_install_mode, discover_payload_paths, find_bf1_offline_pids, find_running_pids_by_names,
-    is_reparse_point, profsave_profile_path, resolve_active_vr_sandbox_dir,
+    detect_install_mode, discover_payload_paths, find_bf1_offline_pids,
+    find_running_blocking_processes, find_running_pids_by_names, is_reparse_point,
+    profsave_profile_path, redact_for_current_user, resolve_active_vr_sandbox_dir,
     resolve_effective_game_dir,
 };
 use crate::installer::{
-    compute_file_sha256_upper, disarm_ea_igo_shared_memory_best_effort, enforce_profsave_dx11,
-    install_vr_mode_for_dir, remount_existing_vr_sandbox, upsert_managed_user_cfg_for_host,
+    compute_file_fingerprint, compute_file_sha256_upper, disarm_ea_igo_shared_memory_best_effort,
+    enforce_profsave_dx11, install_vr_mode_for_dir, register_vr_sandbox_dgpu_preference,
+    remount_existing_vr_sandbox, upsert_managed_user_cfg_for_host,
 };
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -42,6 +45,12 @@ pub const OFFLINE_MP_MIRROR_URLS: &[&str] = &[
 ];
 
 pub const LSX_PORT: u16 = 30721;
+pub const EA_BACKGROUND_PROCESS_NAMES: &[&str] = &[
+    "eadesktop.exe",
+    "eabackgroundservice.exe",
+    "origin.exe",
+    "originwebhelperservice.exe",
+];
 pub const RESIDUAL_409_WHITELIST: &[&str] = &[
     "eadesktop.exe",
     "eabackgroundservice.exe",
@@ -49,6 +58,21 @@ pub const RESIDUAL_409_WHITELIST: &[&str] = &[
     "originwebhelperservice.exe",
     "bf1offline.exe",
 ];
+
+pub const REQUIRED_EXTRACTED_FILES: &[&str] = &[
+    "BF1BotLauncher.exe",
+    "release_assets/offline_base/BF1OFFLINE.exe",
+    "release_assets/offline_base/bf1bot.dll",
+    "release_assets/offline_base/2042LSX.dll",
+    "release_assets/offline_base/dbdata.dll",
+    "release_assets/offline_base/navigation.bf1pack",
+    "release_assets/third_party_3.6.14/dinput8.dll",
+    "release_assets/third_party_3.6.14/bf1bot_patches.txt",
+    "release_assets/third_party_3.6.14/bf1bot_spot.ini",
+];
+
+const DEPLOY_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+const EARLY_CRASH_GRACE_SECS: u64 = 25;
 
 const LIGHT_BASE_MODULES: &[&str] = &[
     "base_patches",
@@ -371,23 +395,64 @@ pub fn offline_settings_json_path() -> PathBuf {
     launcher_data_dir().join("offline_mp_settings.json")
 }
 
+pub fn offline_config_backup_path() -> PathBuf {
+    launcher_data_dir().join("offline_mp_config_backup.txt")
+}
+
+pub fn offline_deploy_log_path() -> PathBuf {
+    launcher_data_dir().join("offline_mp_deploy.log")
+}
+
+fn deploy_log_mutex() -> &'static Mutex<()> {
+    static CELL: OnceLock<Mutex<()>> = OnceLock::new();
+    CELL.get_or_init(|| Mutex::new(()))
+}
+
+pub fn append_deploy_log_to_path(log_path: &Path, level: &str, category: &str, message: &str) {
+    let _guard = deploy_log_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = fs::metadata(log_path) {
+        if meta.len() >= DEPLOY_LOG_MAX_BYTES {
+            let mut old_os = log_path.as_os_str().to_os_string();
+            old_os.push(".old");
+            let old_path = PathBuf::from(old_os);
+            let _ = fs::remove_file(&old_path);
+            let _ = fs::rename(log_path, &old_path);
+        }
+    }
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let safe_msg = redact_for_current_user(message).replace(['\r', '\n'], " | ");
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
+        let _ = writeln!(f, "[{ts}][{level}][{category}] {safe_msg}");
+    }
+}
+
+pub fn append_deploy_log(level: &str, category: &str, message: &str) {
+    let path = offline_deploy_log_path();
+    append_deploy_log_to_path(&path, level, category, message);
+}
+
+pub fn missing_extracted_extension_files(ext_dir: &Path) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    for rel in REQUIRED_EXTRACTED_FILES {
+        let mut p = ext_dir.to_path_buf();
+        for seg in rel.split('/') {
+            p.push(seg);
+        }
+        if !p.is_file() {
+            missing.push(*rel);
+        }
+    }
+    missing
+}
+
 pub fn is_extension_extracted(ext_dir: &Path) -> bool {
-    ext_dir.join("BF1BotLauncher.exe").is_file()
-        && ext_dir
-            .join("release_assets")
-            .join("offline_base")
-            .join("BF1OFFLINE.exe")
-            .is_file()
-        && ext_dir
-            .join("release_assets")
-            .join("offline_base")
-            .join("bf1bot.dll")
-            .is_file()
-        && ext_dir
-            .join("release_assets")
-            .join("third_party_3.6.14")
-            .join("dinput8.dll")
-            .is_file()
+    missing_extracted_extension_files(ext_dir).is_empty()
 }
 
 pub fn detect_sandbox_offline_mode(sandbox_dir: &Path) -> String {
@@ -487,14 +552,13 @@ pub fn compose_vehicle_flags(s: &OfflineMpSettings) -> u32 {
 // config.txt & bf1bot_tweaks.ini Lossless Parsing & Writing
 // =========================================================================
 
-pub fn read_offline_account_in_dir(dir: &Path) -> OfflineMpAccount {
-    let cfg_path = dir.join("config.txt");
+pub fn read_offline_account_from_file(cfg_path: &Path) -> OfflineMpAccount {
     let mut ea_email = String::new();
     let mut raw_password = String::new();
     let mut player_name = String::new();
     let config_exists = cfg_path.is_file();
 
-    if let Ok(raw) = fs::read_to_string(&cfg_path) {
+    if let Ok(raw) = fs::read_to_string(cfg_path) {
         let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
         let mut cur_sec = String::new();
         for line in text.lines() {
@@ -534,6 +598,10 @@ pub fn read_offline_account_in_dir(dir: &Path) -> OfflineMpAccount {
         },
         player_name,
     }
+}
+
+pub fn read_offline_account_in_dir(dir: &Path) -> OfflineMpAccount {
+    read_offline_account_from_file(&dir.join("config.txt"))
 }
 
 fn upsert_ini_entries(existing: Option<&str>, updates: &[(&str, &str, String)]) -> String {
@@ -627,13 +695,15 @@ fn upsert_ini_entries(existing: Option<&str>, updates: &[(&str, &str, String)]) 
     out
 }
 
-pub fn save_offline_account_in_dir(
-    dir: &Path,
+pub fn save_offline_account_to_file(
+    cfg_path: &Path,
     input: &OfflineMpAccountInput,
+    mirror_to_backup: bool,
 ) -> Result<OfflineMpAccount, String> {
-    fs::create_dir_all(dir).map_err(|e| format!("无法访问离线配置目录: {e}"))?;
-    let cfg_path = dir.join("config.txt");
-    let existing = fs::read_to_string(&cfg_path).ok();
+    if let Some(parent) = cfg_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("无法访问离线配置目录: {e}"))?;
+    }
+    let existing = fs::read_to_string(cfg_path).ok();
 
     let mut updates: Vec<(&str, &str, String)> = vec![
         ("EA", "EA_email", input.ea_email.trim().to_string()),
@@ -653,15 +723,72 @@ pub fn save_offline_account_in_dir(
         let defaults = build_config_txt_gameplay_updates(&def);
         content = upsert_ini_entries(Some(&content), &defaults);
     }
-    fs::write(&cfg_path, content).map_err(|e| format!("写入 config.txt 失败: {e}"))?;
+    fs::write(cfg_path, content).map_err(|e| format!("写入 config.txt 失败: {e}"))?;
 
-    // Maintain a private backup copy in launcher data dir
-    let _ = fs::copy(
-        &cfg_path,
-        launcher_data_dir().join("offline_mp_config_backup.txt"),
+    if mirror_to_backup {
+        let bak_path = offline_config_backup_path();
+        if bak_path != cfg_path {
+            if let Some(parent) = bak_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::copy(cfg_path, &bak_path);
+        }
+    }
+
+    let saved = read_offline_account_from_file(cfg_path);
+    append_deploy_log(
+        "INFO",
+        "Account",
+        &format!(
+            "Saved offline account to {} (email={}, has_password={}, player={})",
+            cfg_path.display(),
+            saved.ea_email,
+            saved.has_password,
+            saved.player_name
+        ),
     );
+    Ok(saved)
+}
 
-    Ok(read_offline_account_in_dir(dir))
+pub fn save_offline_account_in_dir(
+    dir: &Path,
+    input: &OfflineMpAccountInput,
+) -> Result<OfflineMpAccount, String> {
+    save_offline_account_to_file(&dir.join("config.txt"), input, true)
+}
+
+pub fn read_effective_offline_account() -> OfflineMpAccount {
+    if let Some(gdir) = resolve_effective_game_dir() {
+        if let Some(sandbox) = resolve_active_vr_sandbox_dir(&gdir) {
+            let sandbox_cfg = sandbox.join("config.txt");
+            if sandbox_cfg.is_file() {
+                return read_offline_account_from_file(&sandbox_cfg);
+            }
+        }
+    }
+    let backup = offline_config_backup_path();
+    if backup.is_file() {
+        return read_offline_account_from_file(&backup);
+    }
+    let legacy = launcher_data_dir().join("config.txt");
+    if legacy.is_file() {
+        return read_offline_account_from_file(&legacy);
+    }
+    read_offline_account_from_file(&backup)
+}
+
+pub fn save_effective_offline_account(
+    input: &OfflineMpAccountInput,
+) -> Result<OfflineMpAccount, String> {
+    if let Some(gdir) = resolve_effective_game_dir() {
+        if let Some(sandbox) = resolve_active_vr_sandbox_dir(&gdir) {
+            return save_offline_account_in_dir(&sandbox, input);
+        }
+    }
+    // VR sandbox is not created yet: store cleanly in launcher_data_dir()/offline_mp_config_backup.txt
+    // NEVER write config.txt into a live EAAC Vanilla directory!
+    let backup_path = offline_config_backup_path();
+    save_offline_account_to_file(&backup_path, input, false)
 }
 
 fn build_config_txt_gameplay_updates(s: &OfflineMpSettings) -> Vec<(&'static str, &'static str, String)> {
@@ -1087,6 +1214,91 @@ pub fn has_bf1_game_window(pid: u32) -> bool {
     ctx.found
 }
 
+pub fn purge_stale_pid_state_files(ext_dir: &Path, live_pids: &[u32]) -> usize {
+    let backups_dir = ext_dir.join("backups");
+    let Ok(entries) = fs::read_dir(&backups_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry_res in entries.flatten() {
+        let path = entry_res.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry_res.file_name().to_string_lossy().to_string();
+        let lower = name.to_ascii_lowercase();
+        let stem = lower
+            .strip_suffix(".json.tmp")
+            .or_else(|| lower.strip_suffix(".json"));
+        let Some(stem) = stem else {
+            continue;
+        };
+        let pid_str = stem
+            .strip_prefix("brain_state_")
+            .or_else(|| stem.strip_prefix("vehicle_state_"))
+            .or_else(|| stem.strip_prefix("loader_state_"));
+        let Some(pid_str) = pid_str else {
+            continue;
+        };
+        if let Ok(pid) = pid_str.parse::<u32>() {
+            if !live_pids.contains(&pid) && fs::remove_file(&path).is_ok() {
+                removed += 1;
+                append_deploy_log(
+                    "INFO",
+                    "PidCleanup",
+                    &format!("Removed stale dead-PID state file: {name}"),
+                );
+            }
+        }
+    }
+    removed
+}
+
+pub fn check_offline_launch_credentials(sandbox_dir: &Path) -> Result<(), String> {
+    let license_ok = fs::metadata(sandbox_dir.join("license_cache.txt"))
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false);
+    if license_ok {
+        return Ok(());
+    }
+    let acct = read_offline_account_in_dir(sandbox_dir);
+    if !acct.ea_email.trim().is_empty() && acct.has_password {
+        return Ok(());
+    }
+    Err(
+        "尚未配置离线登录凭证（无有效 license_cache.txt，且 config.txt 未填写完整的 EA 账号邮箱与密码）。请先在「本地离线账号与 409 排障」填写并保存账号后再启动。"
+            .to_string(),
+    )
+}
+
+pub fn cleanup_residual_ea_processes_before_launch() -> Vec<(String, u32)> {
+    let procs = find_running_pids_by_names(EA_BACKGROUND_PROCESS_NAMES);
+    let mut terminated = Vec::new();
+    for (name, pid) in procs {
+        if pid != 0 && pid != std::process::id() {
+            terminate_pid_safely(pid);
+            terminated.push((name, pid));
+        }
+    }
+    if !terminated.is_empty() {
+        let summary: Vec<String> = terminated
+            .iter()
+            .map(|(n, p)| format!("{n}(PID={p})"))
+            .collect();
+        append_deploy_log(
+            "INFO",
+            "PreLaunch409",
+            &format!(
+                "Terminated {} residual EA background process(es) while preserving license_cache.txt: {}",
+                terminated.len(),
+                summary.join(", ")
+            ),
+        );
+        std::thread::sleep(Duration::from_millis(350));
+    }
+    terminated
+}
+
 fn run_bundled_worker_module(
     ext_dir: &Path,
     module_name: &str,
@@ -1107,7 +1319,11 @@ fn run_bundled_worker_module(
 
     let output = cmd
         .output()
-        .map_err(|e| format!("调用内置模块 {module_name} 失败: {e}"))?;
+        .map_err(|e| {
+            let msg = format!("调用内置模块 {module_name} 失败: {e}");
+            append_deploy_log("ERROR", "Worker", &msg);
+            msg
+        })?;
     let code = output.status.code().unwrap_or(-1);
     let mut combined = String::from_utf8_lossy(&output.stdout).to_string();
     let err = String::from_utf8_lossy(&output.stderr);
@@ -1117,6 +1333,22 @@ fn run_bundled_worker_module(
         }
         combined.push_str(&err);
     }
+    let condensed = combined.trim();
+    let preview = if condensed.chars().count() > 260 {
+        let head: String = condensed.chars().take(260).collect();
+        format!("{head}...")
+    } else {
+        condensed.to_string()
+    };
+    append_deploy_log(
+        if code == 0 { "INFO" } else { "WARN" },
+        "Worker",
+        &format!(
+            "module={module_name} args=[{}] rc={code} out={}",
+            args.join(" "),
+            if preview.is_empty() { "<empty>" } else { &preview }
+        ),
+    );
     Ok((code, combined))
 }
 
@@ -1125,29 +1357,42 @@ pub fn inject_and_sync_pid(
     pid: u32,
     settings: &OfflineMpSettings,
 ) -> Result<String, String> {
+    // Purge stale dead-PID state files first so recycled Windows PIDs never skip fresh injection
+    let live_pids = find_bf1_offline_pids();
+    let _ = purge_stale_pid_state_files(ext_dir, &live_pids);
+
     let s = settings.sanitized();
     let pid_str = pid.to_string();
     let p1_mask = format!("0x{:02X}", compose_phase1_mask(&s));
     let p2_mask = format!("0x{:04X}", compose_phase2_mask(&s));
     let veh_flags = format!("0x{:X}", compose_vehicle_flags(&s));
     let perf_arg = if s.perf_silent_log { "on" } else { "off" };
+    let mut warnings: Vec<String> = Vec::new();
 
     // 1. Base chassis modules (5, idempotent)
     for m in LIGHT_BASE_MODULES {
-        let _ = run_bundled_worker_module(
+        match run_bundled_worker_module(
             ext_dir,
             "bf1_loader",
             &["--pid".into(), pid_str.clone(), "apply".into(), (*m).into()],
-        );
+        ) {
+            Ok((0, _)) => {}
+            Ok((rc, out)) => warnings.push(format!("bf1_loader:{m}(rc={rc}: {})", out.trim())),
+            Err(e) => warnings.push(e),
+        }
     }
 
     // 2. Micro-patches (5, idempotent)
     for p in MICRO_PATCHES {
-        let _ = run_bundled_worker_module(
+        match run_bundled_worker_module(
             ext_dir,
             "patch_tool",
             &["apply".into(), (*p).into(), "--pid".into(), pid_str.clone()],
-        );
+        ) {
+            Ok((0, _)) => {}
+            Ok((rc, out)) => warnings.push(format!("patch_tool:{p}(rc={rc}: {})", out.trim())),
+            Err(e) => warnings.push(e),
+        }
     }
 
     // 3. Infantry brain (bf1_ai_brain)
@@ -1159,7 +1404,7 @@ pub fn inject_and_sync_pid(
             &["--pid".into(), pid_str.clone(), "inject".into()],
         )?;
         if rc != 0 {
-            return Err(format!("挂载步兵大脑失败: {}", out.trim()));
+            return Err(format!("挂载步兵大脑失败 (rc={rc}): {}", out.trim()));
         }
     }
 
@@ -1171,14 +1416,18 @@ pub fn inject_and_sync_pid(
         vec!["--pid".into(), pid_str.clone(), "phase2-flags".into(), p2_mask],
         vec!["--pid".into(), pid_str.clone(), "perf-mode".into(), perf_arg.into()],
     ] {
-        let _ = run_bundled_worker_module(ext_dir, "brain_loader", &args);
+        if let Ok((rc, out)) = run_bundled_worker_module(ext_dir, "brain_loader", &args) {
+            if rc != 0 {
+                warnings.push(format!("brain_loader(rc={rc}: {})", out.trim()));
+            }
+        }
     }
 
     // 4. Vehicle brain (bf1_vehicle_brain)
     let veh_state = ext_dir.join("backups").join(format!("vehicle_state_{pid}.json"));
     if s.vehicle_brain_enabled {
         if !veh_state.is_file() {
-            let _ = run_bundled_worker_module(
+            let (rc, out) = run_bundled_worker_module(
                 ext_dir,
                 "vehicle_loader",
                 &[
@@ -1189,60 +1438,74 @@ pub fn inject_and_sync_pid(
                     "--flags".into(),
                     veh_flags.clone(),
                 ],
-            );
+            )?;
+            if rc != 0 {
+                return Err(format!("挂载载具大脑失败 (rc={rc}): {}", out.trim()));
+            }
         } else {
-            let _ = run_bundled_worker_module(
-                ext_dir,
-                "vehicle_loader",
-                &["enable".into(), "--pid".into(), pid_str.clone(), "1".into()],
-            );
-            let _ = run_bundled_worker_module(
-                ext_dir,
-                "vehicle_loader",
-                &["flags".into(), "--pid".into(), pid_str.clone(), veh_flags.clone()],
-            );
+            for args in [
+                vec!["enable".into(), "--pid".into(), pid_str.clone(), "1".into()],
+                vec!["flags".into(), "--pid".into(), pid_str.clone(), veh_flags.clone()],
+            ] {
+                if let Ok((rc, out)) = run_bundled_worker_module(ext_dir, "vehicle_loader", &args) {
+                    if rc != 0 {
+                        warnings.push(format!("vehicle_loader(rc={rc}: {})", out.trim()));
+                    }
+                }
+            }
         }
-        let _ = run_bundled_worker_module(
-            ext_dir,
-            "vehicle_loader",
-            &["tank-mode".into(), "--pid".into(), pid_str.clone(), s.tank_mode.to_string()],
-        );
-        let _ = run_bundled_worker_module(
-            ext_dir,
-            "vehicle_loader",
-            &[
+        for args in [
+            vec!["tank-mode".into(), "--pid".into(), pid_str.clone(), s.tank_mode.to_string()],
+            vec![
                 "human-grace".into(),
                 "--pid".into(),
                 pid_str.clone(),
                 s.human_veh_grace_sec.to_string(),
             ],
-        );
-        let _ = run_bundled_worker_module(
-            ext_dir,
-            "vehicle_loader",
-            &[
+            vec![
                 "behemoth".into(),
                 "--pid".into(),
                 pid_str.clone(),
                 s.behemoth_ai_mode.clone(),
             ],
-        );
+        ] {
+            if let Ok((rc, out)) = run_bundled_worker_module(ext_dir, "vehicle_loader", &args) {
+                if rc != 0 {
+                    warnings.push(format!("vehicle_loader(rc={rc}: {})", out.trim()));
+                }
+            }
+        }
     } else if veh_state.is_file() {
-        let _ = run_bundled_worker_module(
+        if let Ok((rc, out)) = run_bundled_worker_module(
             ext_dir,
             "vehicle_loader",
             &["enable".into(), "--pid".into(), pid_str.clone(), "0".into()],
-        );
+        ) {
+            if rc != 0 {
+                warnings.push(format!("vehicle_loader disable(rc={rc}: {})", out.trim()));
+            }
+        }
     }
 
     // 5. Optional bot identity sync
-    let _ = run_bundled_worker_module(
+    if let Ok((rc, out)) = run_bundled_worker_module(
         ext_dir,
         "bot_identity",
         &["--pid".into(), pid_str, "apply-if-needed".into()],
-    );
+    ) {
+        if rc != 0 {
+            warnings.push(format!("bot_identity(rc={rc}: {})", out.trim()));
+        }
+    }
 
-    Ok("双大脑 30 钩已自动挂载并同步全部战术参数。".to_string())
+    if warnings.is_empty() {
+        Ok("双大脑 30 钩已自动挂载并同步全部战术参数。".to_string())
+    } else {
+        Ok(format!(
+            "双大脑核心已挂载（{} 个辅助同步项有警告，详情见脱敏诊断包）。",
+            warnings.len()
+        ))
+    }
 }
 
 pub fn hot_sync_running_pid(ext_dir: &Path, pid: u32, settings: &OfflineMpSettings) -> bool {
@@ -1343,23 +1606,45 @@ fn read_windows_system_http_proxy() -> Option<String> {
     }
 }
 
-fn copy_if_needed(src: &Path, dst: &Path) -> Result<(), String> {
-    let src_len = fs::metadata(src)
-        .map_err(|e| format!("读取源文件失败 {}: {e}", src.display()))?
-        .len();
-    if let Ok(dst_meta) = fs::metadata(dst) {
-        if dst_meta.is_file() && dst_meta.len() == src_len {
-            return Ok(());
+pub fn copy_if_needed(src: &Path, dst: &Path) -> Result<bool, String> {
+    let src_fp = compute_file_fingerprint(src)?;
+    if dst.is_file() {
+        if let Ok(dst_fp) = compute_file_fingerprint(dst) {
+            if dst_fp == src_fp {
+                return Ok(false);
+            }
         }
     }
     fs::copy(src, dst).map_err(|e| {
-        format!(
-            "复制文件失败 ({} -> {}): {e}",
+        let os_code = e
+            .raw_os_error()
+            .map(|c| format!("os_error={c}"))
+            .unwrap_or_else(|| "os_error=none".to_string());
+        let blocking = find_running_blocking_processes();
+        let lock_hint = if blocking.is_empty() {
+            String::new()
+        } else {
+            format!("（检测到可能占用文件的运行进程：{}）", blocking.join(", "))
+        };
+        let msg = format!(
+            "复制文件失败 ({} -> {}, {os_code}): {e}{lock_hint}",
             src.display(),
             dst.display()
-        )
+        );
+        append_deploy_log("ERROR", "DeployCopy", &msg);
+        msg
     })?;
-    Ok(())
+    append_deploy_log(
+        "INFO",
+        "DeployCopy",
+        &format!(
+            "Copied {} -> {} ({} bytes)",
+            src.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
+            dst.display(),
+            src_fp.0
+        ),
+    );
+    Ok(true)
 }
 
 pub fn deploy_extension_to_sandbox(
@@ -1367,8 +1652,14 @@ pub fn deploy_extension_to_sandbox(
     sandbox_dir: &Path,
     ai_mode: &str,
 ) -> Result<(), String> {
-    if !is_extension_extracted(ext_dir) {
-        return Err("离线扩展包尚未解压完整，请先下载或导入 BF1BotAI-Full-v1.0.0.zip。".to_string());
+    let missing = missing_extracted_extension_files(ext_dir);
+    if !missing.is_empty() {
+        let msg = format!(
+            "离线扩展包核心文件缺失（{}），可能被 Windows Defender / 杀毒软件误删隔离，请添加白名单后重新解压或下载。",
+            missing.join(", ")
+        );
+        append_deploy_log("ERROR", "Deploy", &msg);
+        return Err(msg);
     }
     fs::create_dir_all(sandbox_dir)
         .map_err(|e| format!("无法访问 VR 沙盒目录 {}: {e}", sandbox_dir.display()))?;
@@ -1376,7 +1667,37 @@ pub fn deploy_extension_to_sandbox(
     let base_src = ext_dir.join("release_assets").join("offline_base");
     let tp_src = ext_dir.join("release_assets").join("third_party_3.6.14");
 
-    // 1. Copy core offline base files (skip unchanged large navigation.bf1pack / BF1OFFLINE.exe)
+    // 1. Protect any existing original dbdata.dll before overwriting with offline dbdata.dll
+    let src_dbdata = base_src.join("dbdata.dll");
+    let dst_dbdata = sandbox_dir.join("dbdata.dll");
+    let online_bak_dbdata = sandbox_dir.join("_bf1_ai_online_backup").join("dbdata.dll");
+    if src_dbdata.is_file() && dst_dbdata.is_file() && !online_bak_dbdata.is_file() {
+        let different = match (
+            compute_file_fingerprint(&src_dbdata),
+            compute_file_fingerprint(&dst_dbdata),
+        ) {
+            (Ok(a), Ok(b)) => a != b,
+            _ => true,
+        };
+        if different {
+            if let Some(parent) = online_bak_dbdata.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("创建原版 dbdata.dll 备份目录失败: {e}"))?;
+            }
+            fs::copy(&dst_dbdata, &online_bak_dbdata)
+                .map_err(|e| format!("备份原有 dbdata.dll 失败: {e}"))?;
+            append_deploy_log(
+                "INFO",
+                "Deploy",
+                &format!(
+                    "Backed up pre-existing dbdata.dll to {}",
+                    online_bak_dbdata.display()
+                ),
+            );
+        }
+    }
+
+    // 2. Copy core offline base files (hash/fingerprint-verified so same-size mismatched files are always repaired)
     for name in OFFLINE_BASE_FILES {
         let src = base_src.join(name);
         if src.is_file() {
@@ -1384,16 +1705,30 @@ pub fn deploy_extension_to_sandbox(
         }
     }
 
-    // 2. Restore backed-up config.txt if absent in sandbox
+    // 3. Sync backed-up config.txt if absent in sandbox OR sandbox config.txt lacks credentials that backup has
     let dst_cfg = sandbox_dir.join("config.txt");
-    if !dst_cfg.is_file() {
-        let bak_cfg = launcher_data_dir().join("offline_mp_config_backup.txt");
-        if bak_cfg.is_file() {
+    let bak_cfg = offline_config_backup_path();
+    if bak_cfg.is_file() {
+        let should_restore = if !dst_cfg.is_file() {
+            true
+        } else {
+            let dst_acct = read_offline_account_from_file(&dst_cfg);
+            let bak_acct = read_offline_account_from_file(&bak_cfg);
+            dst_acct.ea_email.trim().is_empty()
+                && !dst_acct.has_password
+                && (!bak_acct.ea_email.trim().is_empty() || bak_acct.has_password)
+        };
+        if should_restore {
             let _ = fs::copy(&bak_cfg, &dst_cfg);
+            append_deploy_log(
+                "INFO",
+                "Deploy",
+                &format!("Synced backed-up offline config.txt into {}", dst_cfg.display()),
+            );
         }
     }
 
-    // 3. Apply Enhanced AI vs Pure Vanilla bf1bot file set
+    // 4. Apply Enhanced AI vs Pure Vanilla bf1bot file set
     if ai_mode == "VANILLA_BF1BOT" {
         for name in ENHANCED_TUNING_FILES {
             let p = sandbox_dir.join(name);
@@ -1423,15 +1758,37 @@ pub fn deploy_extension_to_sandbox(
     }
 
     let _ = upsert_managed_user_cfg_for_host(sandbox_dir);
+    let _ = register_vr_sandbox_dgpu_preference(sandbox_dir);
+    append_deploy_log(
+        "INFO",
+        "Deploy",
+        &format!(
+            "Deployed offline MP extension to {} (ai_mode={ai_mode})",
+            sandbox_dir.display()
+        ),
+    );
     Ok(())
 }
 
 fn ensure_vr_sandbox_ready_for_offline(game_dir: &Path) -> Result<PathBuf, String> {
     let mode = detect_install_mode(game_dir);
     let profsave = profsave_profile_path();
+    append_deploy_log(
+        "INFO",
+        "Sandbox",
+        &format!(
+            "Ensuring VR sandbox ready for {} (current mode={mode})",
+            game_dir.display()
+        ),
+    );
     if mode == "Uninstalled" {
         if let Some(payload) = discover_payload_paths() {
             let _ = install_vr_mode_for_dir(game_dir, &payload, profsave.as_deref())?;
+        } else {
+            return Err(
+                "尚未安装 VR 沙盒，且启动器同目录下缺少 mod/dxgi.dll 或 runtime/bf1.exe；请先完整解压发布包并在「启动」页安装 VR 模式。"
+                    .to_string(),
+            );
         }
     } else if mode == "VanillaOnline" {
         if let Some(payload) = discover_payload_paths() {
@@ -1444,32 +1801,137 @@ fn ensure_vr_sandbox_ready_for_offline(game_dir: &Path) -> Result<PathBuf, Strin
     }
 
     resolve_active_vr_sandbox_dir(game_dir)
-        .ok_or_else(|| "无法定位 VR 沙盒目录，请先在「启动」页安装 VR 模式。".to_string())
+        .ok_or_else(|| "无法定位隔离的 VR 沙盒目录（已阻止向原版联机目录写入），请先在「启动」页安装 VR 模式。".to_string())
 }
 
-fn extract_zip_archive(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
+pub fn extract_zip_archive(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dest_dir)
         .map_err(|e| format!("无法创建扩展包解压目录 {}: {e}", dest_dir.display()))?;
 
-    let output = Command::new("tar.exe")
-        .args([
-            "-xf",
-            &zip_path.to_string_lossy(),
-            "-C",
-            &dest_dir.to_string_lossy(),
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("调用 tar.exe 解压扩展包失败: {e}"))?;
+    let file = File::open(zip_path)
+        .map_err(|e| format!("无法打开压缩包 {}: {e}", zip_path.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| format!("解析 ZIP 压缩包失败（文件可能已损坏）: {e}"))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("解压扩展包失败: {}", stderr.trim()));
+    // Detect if a user re-zipped with a single root wrapper folder (e.g. BF1BotAI-Full-v1.0.0/...)
+    let mut root_has_launcher = false;
+    let mut single_top_dir: Option<String> = None;
+    let mut multiple_top_entries = false;
+    let mut wrapper_has_launcher = false;
+
+    for idx in 0..archive.len() {
+        let Ok(entry) = archive.by_index(idx) else {
+            continue;
+        };
+        let Some(enclosed) = entry.enclosed_name() else {
+            continue;
+        };
+        let mut comps = enclosed.components().filter_map(|c| match c {
+            Component::Normal(s) => s.to_str().map(|v| v.to_string()),
+            _ => None,
+        });
+        let Some(first) = comps.next() else {
+            continue;
+        };
+        let second = comps.next();
+        if first.eq_ignore_ascii_case("BF1BotLauncher.exe") && second.is_none() {
+            root_has_launcher = true;
+        }
+        if let Some(sec) = second.as_deref() {
+            if sec.eq_ignore_ascii_case("BF1BotLauncher.exe") && comps.next().is_none() {
+                wrapper_has_launcher = true;
+            }
+        }
+        match &single_top_dir {
+            None => single_top_dir = Some(first),
+            Some(prev) if !prev.eq_ignore_ascii_case(&first) => {
+                multiple_top_entries = true;
+            }
+            _ => {}
+        }
     }
+
+    let strip_prefix: Option<String> =
+        if !root_has_launcher && !multiple_top_entries && wrapper_has_launcher {
+            single_top_dir
+        } else {
+            None
+        };
+
+    if let Some(ref prefix) = strip_prefix {
+        append_deploy_log(
+            "INFO",
+            "Extract",
+            &format!("Detected nested wrapper folder '{prefix}/'; auto-flattening during extraction"),
+        );
+    }
+
+    let mut extracted_files = 0usize;
+    for idx in 0..archive.len() {
+        let mut entry = archive
+            .by_index(idx)
+            .map_err(|e| format!("读取 ZIP 条目 #{idx} 失败: {e}"))?;
+        let Some(enclosed) = entry.enclosed_name() else {
+            append_deploy_log(
+                "WARN",
+                "Extract",
+                &format!("Skipped unsafe zip-slip path entry: {}", entry.name()),
+            );
+            continue;
+        };
+
+        let rel_path: PathBuf = if let Some(ref prefix) = strip_prefix {
+            let mut it = enclosed.components();
+            let first = it.next();
+            let matches_prefix = first
+                .and_then(|c| match c {
+                    Component::Normal(s) => s.to_str(),
+                    _ => None,
+                })
+                .is_some_and(|s| s.eq_ignore_ascii_case(prefix));
+            if matches_prefix {
+                it.as_path().to_path_buf()
+            } else {
+                enclosed.to_path_buf()
+            }
+        } else {
+            enclosed.to_path_buf()
+        };
+
+        if rel_path.as_os_str().is_empty() {
+            continue;
+        }
+
+        let out_path = dest_dir.join(&rel_path);
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path)
+                .map_err(|e| format!("创建解压子目录失败 {}: {e}", out_path.display()))?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("创建解压父目录失败 {}: {e}", parent.display()))?;
+            }
+            let mut out_file = File::create(&out_path)
+                .map_err(|e| format!("创建解压文件失败 {}: {e}", out_path.display()))?;
+            io::copy(&mut entry, &mut out_file)
+                .map_err(|e| format!("写入解压文件失败 {}: {e}", out_path.display()))?;
+            extracted_files += 1;
+        }
+    }
+
+    append_deploy_log(
+        "INFO",
+        "Extract",
+        &format!(
+            "Extracted {extracted_files} file(s) from {} into {}",
+            zip_path.display(),
+            dest_dir.display()
+        ),
+    );
     Ok(())
 }
 
-fn verify_extract_and_deploy_zip(zip_path: &Path) -> Result<(), String> {
+fn verify_extract_and_deploy_zip(zip_path: &Path, purge_on_corrupt: bool) -> Result<(), String> {
     {
         let mut st = runtime_state_cell().lock().unwrap();
         st.download_state = "verifying".to_string();
@@ -1480,16 +1942,29 @@ fn verify_extract_and_deploy_zip(zip_path: &Path) -> Result<(), String> {
     let meta = fs::metadata(zip_path)
         .map_err(|e| format!("无法读取压缩包 {}: {e}", zip_path.display()))?;
     if meta.len() != OFFLINE_MP_ZIP_SIZE {
-        return Err(format!(
+        let msg = format!(
             "压缩包大小不匹配（当前 {} 字节，预期 {} 字节）。",
             meta.len(),
             OFFLINE_MP_ZIP_SIZE
-        ));
+        );
+        append_deploy_log("ERROR", "Verify", &msg);
+        if purge_on_corrupt {
+            let _ = fs::remove_file(zip_path);
+            append_deploy_log("WARN", "Verify", "Purged corrupted cached zip after size mismatch");
+        }
+        return Err(msg);
     }
     let sha = compute_file_sha256_upper(zip_path)?;
     if sha != OFFLINE_MP_ZIP_SHA256 {
-        return Err(format!("压缩包 SHA-256 校验失败（实际 {sha}）。"));
+        let msg = format!("压缩包 SHA-256 校验失败（实际 {sha}）。");
+        append_deploy_log("ERROR", "Verify", &msg);
+        if purge_on_corrupt {
+            let _ = fs::remove_file(zip_path);
+            append_deploy_log("WARN", "Verify", "Purged corrupted cached zip after SHA-256 mismatch");
+        }
+        return Err(msg);
     }
+    append_deploy_log("INFO", "Verify", "SHA-256 verification passed");
 
     {
         let mut st = runtime_state_cell().lock().unwrap();
@@ -1499,17 +1974,31 @@ fn verify_extract_and_deploy_zip(zip_path: &Path) -> Result<(), String> {
 
     let ext_dir = offline_ext_dir();
     extract_zip_archive(zip_path, &ext_dir)?;
-    if !is_extension_extracted(&ext_dir) {
-        return Err("压缩包解压完成但缺少核心组件，请确认导入的是 BF1BotAI-Full-v1.0.0.zip。".to_string());
+    let missing = missing_extracted_extension_files(&ext_dir);
+    if !missing.is_empty() {
+        let msg = format!(
+            "压缩包 SHA-256 已通过，但解压后缺少关键组件（{}）——大概率被 Windows Defender / 杀毒软件静默隔离！请将启动器数据目录加入白名单后重试。",
+            missing.join(", ")
+        );
+        append_deploy_log("ERROR", "Extract", &msg);
+        return Err(msg);
     }
 
     let settings = load_persisted_offline_settings();
-    if let Some(gdir) = resolve_effective_game_dir() {
-        if let Ok(sandbox) = ensure_vr_sandbox_ready_for_offline(&gdir) {
-            deploy_extension_to_sandbox(&ext_dir, &sandbox, &settings.ai_mode)?;
-            let _ = write_disk_gameplay_files(&sandbox, &settings);
-        }
-    }
+    let final_msg = if let Some(gdir) = resolve_effective_game_dir() {
+        let sandbox = ensure_vr_sandbox_ready_for_offline(&gdir)?;
+        deploy_extension_to_sandbox(&ext_dir, &sandbox, &settings.ai_mode)?;
+        write_disk_gameplay_files(&sandbox, &settings)?;
+        "离线多人扩展包已校验并部署就绪。".to_string()
+    } else {
+        append_deploy_log(
+            "WARN",
+            "Deploy",
+            "Extension extracted to cache, but no BF1 game directory is selected yet",
+        );
+        "扩展包已校验并解压至本地缓存，但尚未指定《战地风云 1》游戏目录；请先在「启动」页选择目录后点击「部署已缓存扩展」。"
+            .to_string()
+    };
 
     {
         let mut st = runtime_state_cell().lock().unwrap();
@@ -1517,9 +2006,67 @@ fn verify_extract_and_deploy_zip(zip_path: &Path) -> Result<(), String> {
         st.download_progress_pct = 100.0;
         st.downloaded_bytes = OFFLINE_MP_ZIP_SIZE;
         st.total_bytes = OFFLINE_MP_ZIP_SIZE;
-        st.download_message = "离线多人扩展包已校验并部署就绪。".to_string();
+        st.download_message = final_msg;
     }
     Ok(())
+}
+
+pub fn deploy_cached_offline_mp_now() -> Result<OfflineMpStatus, String> {
+    if !find_bf1_offline_pids().is_empty() {
+        return Err("BF1OFFLINE.exe 正在运行，请先退出游戏后再部署或修复组件。".to_string());
+    }
+    let ext_dir = offline_ext_dir();
+    if !is_extension_extracted(&ext_dir) {
+        let zip_path = offline_zip_cache_path();
+        if zip_path.is_file() {
+            append_deploy_log(
+                "INFO",
+                "DeployCached",
+                "Extracted dir incomplete; verifying and re-extracting cached zip",
+            );
+            verify_extract_and_deploy_zip(&zip_path, true)?;
+            return Ok(get_offline_mp_status_now(
+                "已从本地缓存压缩包重新解压并部署至 VR 沙盒。",
+            ));
+        }
+        let missing = missing_extracted_extension_files(&ext_dir);
+        return Err(format!(
+            "本地缓存尚未就绪（缺少：{}），请先下载或导入 BF1BotAI-Full-v1.0.0.zip。",
+            missing.join(", ")
+        ));
+    }
+
+    let gdir = resolve_effective_game_dir()
+        .ok_or_else(|| "尚未检测到《战地风云 1》游戏目录，请先在「启动」页选择游戏目录。".to_string())?;
+    let settings = load_persisted_offline_settings();
+    let sandbox = ensure_vr_sandbox_ready_for_offline(&gdir)?;
+    deploy_extension_to_sandbox(&ext_dir, &sandbox, &settings.ai_mode)?;
+    write_disk_gameplay_files(&sandbox, &settings)?;
+
+    {
+        let mut st = runtime_state_cell().lock().unwrap();
+        st.download_state = "ready".to_string();
+        st.download_progress_pct = 100.0;
+        st.downloaded_bytes = OFFLINE_MP_ZIP_SIZE;
+        st.total_bytes = OFFLINE_MP_ZIP_SIZE;
+        st.download_message = "已将本地缓存的离线多人组件部署至 VR 沙盒。".to_string();
+    }
+    Ok(get_offline_mp_status_now(
+        "已将本地缓存的离线多人组件部署至 VR 沙盒。",
+    ))
+}
+
+fn cleanup_candidate_part_files(data_dir: &Path) {
+    if let Ok(entries) = fs::read_dir(data_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if (name.starts_with("BF1BotAI-Full-v1.0.0.cand") && name.ends_with(".part"))
+                || (name.starts_with("curl_stderr_cand") && name.ends_with(".tmp"))
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 pub fn start_download_offline_mp_extension(use_mirror: bool) -> Result<OfflineMpStatus, String> {
@@ -1538,25 +2085,51 @@ pub fn start_download_offline_mp_extension(use_mirror: bool) -> Result<OfflineMp
         st.download_message = "正在连接下载服务器…".to_string();
     }
 
+    append_deploy_log(
+        "INFO",
+        "Download",
+        &format!("Starting offline MP extension download (use_mirror={use_mirror})"),
+    );
+
     std::thread::spawn(move || {
+        let data_dir = launcher_data_dir();
         let zip_path = offline_zip_cache_path();
         if let Some(parent) = zip_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
 
-        // Reuse already-verified cached archive if present
+        // Reuse already-verified cached archive if present; immediately purge corrupted cache to avoid HTTP 416 deadlocks!
         let mut already_valid = false;
         if let Ok(meta) = fs::metadata(&zip_path) {
             if meta.len() == OFFLINE_MP_ZIP_SIZE {
                 if let Ok(sha) = compute_file_sha256_upper(&zip_path) {
                     if sha == OFFLINE_MP_ZIP_SHA256 {
                         already_valid = true;
+                        append_deploy_log("INFO", "Download", "Reusing verified cached zip archive");
+                    } else {
+                        append_deploy_log(
+                            "WARN",
+                            "Download",
+                            &format!("Purging cached zip with bad SHA-256 ({sha})"),
+                        );
+                        let _ = fs::remove_file(&zip_path);
                     }
                 }
+            } else {
+                append_deploy_log(
+                    "WARN",
+                    "Download",
+                    &format!(
+                        "Purging incomplete/corrupt cached zip (size={}, expected={OFFLINE_MP_ZIP_SIZE})",
+                        meta.len()
+                    ),
+                );
+                let _ = fs::remove_file(&zip_path);
             }
         }
 
         if !already_valid {
+            cleanup_candidate_part_files(&data_dir);
             let proxy = read_windows_system_http_proxy();
             let mut candidates: Vec<(&str, Option<&str>)> = Vec::new();
             if use_mirror {
@@ -1580,9 +2153,27 @@ pub fn start_download_offline_mp_extension(use_mirror: bool) -> Result<OfflineMp
             let mut downloaded_ok = false;
             let mut last_err = String::new();
             for (idx, (url, px)) in candidates.iter().enumerate() {
+                let part_path = data_dir.join(format!("BF1BotAI-Full-v1.0.0.cand{idx}.part"));
+                let stderr_path = data_dir.join(format!("curl_stderr_cand{idx}.tmp"));
+                let _ = fs::remove_file(&part_path);
+                let _ = fs::remove_file(&stderr_path);
+
+                let proxy_mode = if px.is_some() { "system-proxy" } else { "direct" };
+                append_deploy_log(
+                    "INFO",
+                    "Download",
+                    &format!(
+                        "Attempt {}/{}: url={url} proxy={proxy_mode}",
+                        idx + 1,
+                        candidates.len()
+                    ),
+                );
+
                 {
                     let mut st = runtime_state_cell().lock().unwrap();
                     st.download_state = "downloading".to_string();
+                    st.downloaded_bytes = 0;
+                    st.download_progress_pct = 0.0;
                     st.download_message = if idx == 0 {
                         "正在下载 BF1BotAI-Full-v1.0.0.zip (约 868 MB)…".to_string()
                     } else {
@@ -1593,24 +2184,34 @@ pub fn start_download_offline_mp_extension(use_mirror: bool) -> Result<OfflineMp
                 let mut cmd = Command::new("curl.exe");
                 cmd.args([
                     "-fL",
+                    "-sS",
                     "--retry",
                     "2",
                     "--connect-timeout",
                     "20",
-                    "-C",
-                    "-",
+                    "--speed-limit",
+                    "10240",
+                    "--speed-time",
+                    "25",
                     "-o",
-                    &zip_path.to_string_lossy(),
+                    &part_path.to_string_lossy(),
                 ]);
                 if let Some(proxy_url) = px {
                     cmd.args(["-x", proxy_url]);
                 }
                 cmd.arg(url);
+                cmd.stdout(Stdio::null());
+                if let Ok(stderr_file) = File::create(&stderr_path) {
+                    cmd.stderr(Stdio::from(stderr_file));
+                } else {
+                    cmd.stderr(Stdio::null());
+                }
                 cmd.creation_flags(CREATE_NO_WINDOW);
 
+                let mut curl_ok = false;
                 match cmd.spawn() {
                     Ok(mut child) => loop {
-                        if let Ok(meta) = fs::metadata(&zip_path) {
+                        if let Ok(meta) = fs::metadata(&part_path) {
                             let cur = meta.len().min(OFFLINE_MP_ZIP_SIZE);
                             let pct = (cur as f64 / OFFLINE_MP_ZIP_SIZE as f64) * 100.0;
                             let mut st = runtime_state_cell().lock().unwrap();
@@ -1620,39 +2221,114 @@ pub fn start_download_offline_mp_extension(use_mirror: bool) -> Result<OfflineMp
                         }
                         match child.try_wait() {
                             Ok(Some(status)) => {
+                                let stderr_txt = fs::read_to_string(&stderr_path)
+                                    .unwrap_or_default()
+                                    .trim()
+                                    .to_string();
                                 if status.success() {
-                                    downloaded_ok = true;
+                                    curl_ok = true;
                                 } else {
-                                    last_err = format!("curl 退出码 {:?}", status.code());
+                                    let code_str = format!("{:?}", status.code());
+                                    last_err = if stderr_txt.is_empty() {
+                                        format!("curl 退出码 {code_str}")
+                                    } else {
+                                        format!("curl 退出码 {code_str}: {stderr_txt}")
+                                    };
+                                    append_deploy_log(
+                                        "WARN",
+                                        "Download",
+                                        &format!(
+                                            "Attempt {} failed (url={url}, proxy={proxy_mode}, {last_err})",
+                                            idx + 1
+                                        ),
+                                    );
                                 }
                                 break;
                             }
                             Ok(None) => std::thread::sleep(Duration::from_millis(250)),
                             Err(e) => {
                                 last_err = format!("监控下载进程失败: {e}");
+                                append_deploy_log("ERROR", "Download", &last_err);
                                 break;
                             }
                         }
                     },
                     Err(e) => {
                         last_err = format!("启动 curl.exe 失败: {e}");
+                        append_deploy_log("ERROR", "Download", &last_err);
                     }
                 }
+                let _ = fs::remove_file(&stderr_path);
 
-                if downloaded_ok {
-                    break;
+                if curl_ok {
+                    // Verify candidate .part BEFORE promoting to canonical zip_path
+                    let part_size_ok = fs::metadata(&part_path)
+                        .map(|m| m.len() == OFFLINE_MP_ZIP_SIZE)
+                        .unwrap_or(false);
+                    if !part_size_ok {
+                        let actual_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+                        last_err = format!(
+                            "候选源返回大小异常（{actual_len} / {OFFLINE_MP_ZIP_SIZE} 字节）"
+                        );
+                        append_deploy_log("WARN", "Download", &last_err);
+                        let _ = fs::remove_file(&part_path);
+                        continue;
+                    }
+                    {
+                        let mut st = runtime_state_cell().lock().unwrap();
+                        st.download_state = "verifying".to_string();
+                        st.download_progress_pct = 100.0;
+                        st.download_message = "下载完成，正在校验 SHA-256 指纹…".to_string();
+                    }
+                    match compute_file_sha256_upper(&part_path) {
+                        Ok(sha) if sha == OFFLINE_MP_ZIP_SHA256 => {
+                            let _ = fs::remove_file(&zip_path);
+                            if let Err(e) = fs::rename(&part_path, &zip_path) {
+                                last_err = format!("重命名下载缓存失败: {e}");
+                                append_deploy_log("ERROR", "Download", &last_err);
+                                let _ = fs::remove_file(&part_path);
+                                continue;
+                            }
+                            downloaded_ok = true;
+                            append_deploy_log(
+                                "INFO",
+                                "Download",
+                                &format!("Candidate {} verified and promoted to cache zip", idx + 1),
+                            );
+                            break;
+                        }
+                        Ok(sha) => {
+                            last_err = format!("候选源 SHA-256 不匹配（实际 {sha}）");
+                            append_deploy_log("WARN", "Download", &last_err);
+                            let _ = fs::remove_file(&part_path);
+                        }
+                        Err(e) => {
+                            last_err = e;
+                            append_deploy_log("WARN", "Download", &last_err);
+                            let _ = fs::remove_file(&part_path);
+                        }
+                    }
+                } else {
+                    let _ = fs::remove_file(&part_path);
                 }
             }
 
+            cleanup_candidate_part_files(&data_dir);
+
             if !downloaded_ok {
+                let msg = format!(
+                    "下载失败：{last_err}（也可手动下载后使用「导入本地压缩包」）。"
+                );
+                append_deploy_log("ERROR", "Download", &msg);
                 let mut st = runtime_state_cell().lock().unwrap();
                 st.download_state = "error".to_string();
-                st.download_message = format!("下载失败：{last_err}（也可手动下载后使用「导入本地压缩包」）。");
+                st.download_message = msg;
                 return;
             }
         }
 
-        if let Err(err) = verify_extract_and_deploy_zip(&zip_path) {
+        if let Err(err) = verify_extract_and_deploy_zip(&zip_path, true) {
+            append_deploy_log("ERROR", "Deploy", &err);
             let mut st = runtime_state_cell().lock().unwrap();
             st.download_state = "error".to_string();
             st.download_message = err;
@@ -1666,6 +2342,11 @@ pub fn start_import_offline_mp_zip(zip_path: PathBuf) -> Result<OfflineMpStatus,
     if !zip_path.is_file() {
         return Err(format!("所选压缩包不存在: {}", zip_path.display()));
     }
+    append_deploy_log(
+        "INFO",
+        "Import",
+        &format!("Starting local zip import from {}", zip_path.display()),
+    );
     {
         let mut st = runtime_state_cell().lock().unwrap();
         if matches!(
@@ -1682,7 +2363,9 @@ pub fn start_import_offline_mp_zip(zip_path: PathBuf) -> Result<OfflineMpStatus,
     }
 
     std::thread::spawn(move || {
-        if let Err(err) = verify_extract_and_deploy_zip(&zip_path) {
+        // Never delete a user's external local zip on verification mismatch (purge_on_corrupt=false)
+        if let Err(err) = verify_extract_and_deploy_zip(&zip_path, false) {
+            append_deploy_log("ERROR", "Import", &err);
             let mut st = runtime_state_cell().lock().unwrap();
             st.download_state = "error".to_string();
             st.download_message = err;
@@ -1783,12 +2466,25 @@ pub fn launch_offline_mp_vr_now() -> Result<OfflineMpStatus, String> {
         deploy_extension_to_sandbox(&ext_dir, &sandbox, &settings.ai_mode)?;
     }
 
-    // Ensure DX11, managed multicore user.cfg & gameplay disk files are up-to-date before launch
+    // Ensure DX11/Windowed, managed multicore user.cfg, dGPU preference & gameplay disk files are up-to-date
     if let Some(p) = profsave_profile_path() {
         let _ = enforce_profsave_dx11(&p)?;
     }
     let _ = upsert_managed_user_cfg_for_host(&sandbox);
+    let _ = register_vr_sandbox_dgpu_preference(&sandbox);
     let _ = write_disk_gameplay_files(&sandbox, &settings);
+
+    // Pre-Launch Guard (a): Verify valid license_cache.txt OR non-empty EA_email + EA_password in config.txt
+    if let Err(cred_err) = check_offline_launch_credentials(&sandbox) {
+        append_deploy_log("WARN", "PreLaunchGuard", &cred_err);
+        return Err(cred_err);
+    }
+
+    // Pre-Launch Guard (b): Silently terminate residual EA background processes while keeping license_cache.txt intact
+    let _ = cleanup_residual_ea_processes_before_launch();
+
+    // Purge stale dead-PID state files before launching BF1OFFLINE.exe
+    let _ = purge_stale_pid_state_files(&ext_dir, &[]);
 
     let launch_dir = if is_reparse_point(&game_dir) {
         game_dir.clone()
@@ -1804,10 +2500,23 @@ pub fn launch_offline_mp_vr_now() -> Result<OfflineMpStatus, String> {
 
     let _ = disarm_ea_igo_shared_memory_best_effort();
 
+    append_deploy_log(
+        "INFO",
+        "Launch",
+        &format!(
+            "Spawning {} (ai_mode={})",
+            offline_exe.display(),
+            settings.ai_mode
+        ),
+    );
     Command::new(&offline_exe)
         .current_dir(&launch_dir)
         .spawn()
-        .map_err(|e| format!("启动 BF1OFFLINE.exe 失败: {e}"))?;
+        .map_err(|e| {
+            let msg = format!("启动 BF1OFFLINE.exe 失败: {e}");
+            append_deploy_log("ERROR", "Launch", &msg);
+            msg
+        })?;
 
     if settings.ai_mode == "OFFLINE_AI_READY" && is_extension_extracted(&ext_dir) {
         let my_gen = {
@@ -1822,7 +2531,9 @@ pub fn launch_offline_mp_vr_now() -> Result<OfflineMpStatus, String> {
         std::thread::spawn(move || {
             let started = Instant::now();
             let max_wait = Duration::from_secs(180);
+            let early_crash_grace = Duration::from_secs(EARLY_CRASH_GRACE_SECS);
             let mut last_pid: Option<u32> = None;
+            let mut absent_since: Option<Instant> = None;
 
             loop {
                 {
@@ -1832,10 +2543,12 @@ pub fn launch_offline_mp_vr_now() -> Result<OfflineMpStatus, String> {
                     }
                 }
                 if started.elapsed() >= max_wait {
+                    let msg = "等待游戏窗口与 bf1bot.dll 超时（180s），请检查 409 排障。".to_string();
+                    append_deploy_log("ERROR", "Monitor", &msg);
                     let mut st = runtime_state_cell().lock().unwrap();
                     if st.monitor_gen == my_gen {
                         st.ai_monitor_state = "error".to_string();
-                        st.ai_monitor_message = "等待游戏窗口与 bf1bot.dll 超时（180s），请检查 409 排障。".to_string();
+                        st.ai_monitor_message = msg;
                     }
                     return;
                 }
@@ -1843,8 +2556,14 @@ pub fn launch_offline_mp_vr_now() -> Result<OfflineMpStatus, String> {
                 // Always query the latest running BF1OFFLINE.exe PID so EA/LSX respawn ("换壳重启") is tolerated seamlessly!
                 let pids = find_bf1_offline_pids();
                 if let Some(&pid) = pids.last() {
+                    absent_since = None;
                     if last_pid != Some(pid) {
                         last_pid = Some(pid);
+                        append_deploy_log(
+                            "INFO",
+                            "Monitor",
+                            &format!("Observed BF1OFFLINE.exe PID={pid}"),
+                        );
                         let mut st = runtime_state_cell().lock().unwrap();
                         if st.monitor_gen == my_gen {
                             st.ai_monitor_state = "waiting_module".to_string();
@@ -1864,6 +2583,7 @@ pub fn launch_offline_mp_vr_now() -> Result<OfflineMpStatus, String> {
                         let latest_settings = load_persisted_offline_settings();
                         match inject_and_sync_pid(&ext_dir, pid, &latest_settings) {
                             Ok(ok_msg) => {
+                                append_deploy_log("INFO", "Monitor", &ok_msg);
                                 let mut st = runtime_state_cell().lock().unwrap();
                                 if st.monitor_gen == my_gen {
                                     st.ai_monitor_state = "active".to_string();
@@ -1872,12 +2592,25 @@ pub fn launch_offline_mp_vr_now() -> Result<OfflineMpStatus, String> {
                                 }
                             }
                             Err(err_msg) => {
+                                append_deploy_log("ERROR", "Monitor", &err_msg);
                                 let mut st = runtime_state_cell().lock().unwrap();
                                 if st.monitor_gen == my_gen {
                                     st.ai_monitor_state = "error".to_string();
                                     st.ai_monitor_message = err_msg;
                                 }
                             }
+                        }
+                        return;
+                    }
+                } else {
+                    let missing_start = *absent_since.get_or_insert_with(Instant::now);
+                    if missing_start.elapsed() >= early_crash_grace {
+                        let msg = "检测到 BF1OFFLINE.exe 启动后提前退出或未能拉起（已持续 25 秒无进程），请检查本地离线账号密码、409 冲突或杀软拦截。".to_string();
+                        append_deploy_log("ERROR", "Monitor", &msg);
+                        let mut st = runtime_state_cell().lock().unwrap();
+                        if st.monitor_gen == my_gen {
+                            st.ai_monitor_state = "error".to_string();
+                            st.ai_monitor_message = msg;
                         }
                         return;
                     }
@@ -2162,6 +2895,170 @@ mod tests {
         assert!(backup_cfg.is_file());
         assert!(fs::read_to_string(&backup_cfg).unwrap().contains("EA_email=a@b.c"));
         assert!(audit_vanilla_purity(&game).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pure_rust_zip_extract_auto_flattens_wrapper_and_blocks_zip_slip() {
+        use zip::write::SimpleFileOptions;
+        let dir = make_temp_dir("zip_extract");
+        let zip_path = dir.join("wrapped.zip");
+        let out_dir = dir.join("out");
+
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            for rel in REQUIRED_EXTRACTED_FILES {
+                writer
+                    .start_file(format!("BF1BotAI-Full-v1.0.0/{rel}"), opts)
+                    .unwrap();
+                writer.write_all(format!("CONTENT:{rel}").as_bytes()).unwrap();
+            }
+            // Malicious zip-slip entry must be skipped safely
+            writer
+                .start_file("BF1BotAI-Full-v1.0.0/../../evil_escape.txt", opts)
+                .unwrap();
+            writer.write_all(b"ESCAPE").unwrap();
+            writer.finish().unwrap();
+        }
+
+        extract_zip_archive(&zip_path, &out_dir).unwrap();
+        assert!(missing_extracted_extension_files(&out_dir).is_empty());
+        assert!(is_extension_extracted(&out_dir));
+        assert!(!dir.join("evil_escape.txt").exists());
+        assert_eq!(
+            fs::read_to_string(out_dir.join("BF1BotLauncher.exe")).unwrap(),
+            "CONTENT:BF1BotLauncher.exe"
+        );
+
+        // Simulate Windows Defender quarantining dinput8.dll -> exact missing filename reported!
+        fs::remove_file(
+            out_dir
+                .join("release_assets")
+                .join("third_party_3.6.14")
+                .join("dinput8.dll"),
+        )
+        .unwrap();
+        let missing = missing_extracted_extension_files(&out_dir);
+        assert_eq!(missing, vec!["release_assets/third_party_3.6.14/dinput8.dll"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_if_needed_repairs_same_size_mismatched_file_and_backs_up_dbdata() {
+        let dir = make_temp_dir("hash_copy");
+        let ext_dir = dir.join("ext");
+        let sandbox = dir.join("sandbox");
+        fs::create_dir_all(&sandbox).unwrap();
+
+        for rel in REQUIRED_EXTRACTED_FILES {
+            let p = ext_dir.join(rel.replace('/', "\\"));
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            let payload = if rel.ends_with("dbdata.dll") {
+                b"OFFLINE_DBDATA_BYTES".to_vec()
+            } else if rel.ends_with("BF1OFFLINE.exe") {
+                b"OFFLINE_EXE_BYTES_01".to_vec()
+            } else {
+                b"ASSET_OK".to_vec()
+            };
+            fs::write(&p, payload).unwrap();
+        }
+
+        // Pre-populate sandbox with SAME-SIZE mismatched BF1OFFLINE.exe and original dbdata.dll
+        fs::write(sandbox.join("BF1OFFLINE.exe"), b"VANILLA_EXE_BYTES_99").unwrap();
+        fs::write(sandbox.join("dbdata.dll"), b"ORIG_ONLINE_DBDATA!!").unwrap();
+
+        deploy_extension_to_sandbox(&ext_dir, &sandbox, "OFFLINE_AI_READY").unwrap();
+
+        // Same-size BF1OFFLINE.exe must have been overwritten with the genuine offline bytes!
+        assert_eq!(
+            fs::read(sandbox.join("BF1OFFLINE.exe")).unwrap(),
+            b"OFFLINE_EXE_BYTES_01"
+        );
+        // Original dbdata.dll must be backed up before overwrite!
+        assert_eq!(
+            fs::read(sandbox.join("_bf1_ai_online_backup").join("dbdata.dll")).unwrap(),
+            b"ORIG_ONLINE_DBDATA!!"
+        );
+        assert_eq!(
+            fs::read(sandbox.join("dbdata.dll")).unwrap(),
+            b"OFFLINE_DBDATA_BYTES"
+        );
+
+        // Second copy_if_needed on identical file is a fast no-op returning Ok(false)
+        assert!(!copy_if_needed(
+            &ext_dir.join("release_assets").join("offline_base").join("BF1OFFLINE.exe"),
+            &sandbox.join("BF1OFFLINE.exe")
+        )
+        .unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn purges_stale_dead_pid_state_files_and_preserves_live_pid() {
+        let dir = make_temp_dir("stale_pids");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&backups).unwrap();
+
+        fs::write(backups.join("brain_state_1111.json"), b"{}").unwrap();
+        fs::write(backups.join("vehicle_state_1111.json"), b"{}").unwrap();
+        fs::write(backups.join("loader_state_2222.json.tmp"), b"{}").unwrap();
+        fs::write(backups.join("brain_state_9999.json"), b"{}").unwrap();
+        fs::write(backups.join("unrelated.txt"), b"keep").unwrap();
+
+        let removed = purge_stale_pid_state_files(&dir, &[9999]);
+        assert_eq!(removed, 3);
+        assert!(!backups.join("brain_state_1111.json").exists());
+        assert!(!backups.join("vehicle_state_1111.json").exists());
+        assert!(!backups.join("loader_state_2222.json.tmp").exists());
+        assert!(backups.join("brain_state_9999.json").is_file());
+        assert!(backups.join("unrelated.txt").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prelaunch_credentials_guard_and_deploy_log_redaction() {
+        let dir = make_temp_dir("prelaunch_guard");
+        // Empty sandbox -> blocked!
+        assert!(check_offline_launch_credentials(&dir).is_err());
+
+        // Email without password -> still blocked!
+        fs::write(dir.join("config.txt"), "[EA]\nEA_email=a@b.com\nEA_password=\n").unwrap();
+        assert!(check_offline_launch_credentials(&dir).is_err());
+
+        // Non-empty license_cache.txt -> allowed!
+        fs::write(dir.join("license_cache.txt"), b"CACHED_TOKEN").unwrap();
+        assert!(check_offline_launch_credentials(&dir).is_ok());
+
+        // Remove license_cache.txt, add valid password -> allowed!
+        fs::remove_file(dir.join("license_cache.txt")).unwrap();
+        fs::write(
+            dir.join("config.txt"),
+            "[EA]\nEA_email=pilot@example.com\nEA_password=MyRealPass!\n",
+        )
+        .unwrap();
+        assert!(check_offline_launch_credentials(&dir).is_ok());
+
+        // Verify deploy logger redacts email local-part and EA_password plaintext
+        let log_file = dir.join("offline_mp_deploy.log");
+        append_deploy_log_to_path(
+            &log_file,
+            "INFO",
+            "Test",
+            "Saved email=secret.user@example.com EA_password=NeverLeakThis99",
+        );
+        let logged = fs::read_to_string(&log_file).unwrap();
+        assert!(!logged.contains("secret.user"));
+        assert!(!logged.contains("NeverLeakThis99"));
+        assert!(logged.contains("<EMAIL>@example.com"));
+        assert!(logged.contains("EA_password=<REDACTED>"));
 
         let _ = fs::remove_dir_all(&dir);
     }

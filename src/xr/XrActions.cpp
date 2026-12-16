@@ -2,13 +2,27 @@
 #include "../module/Logger.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
+#include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <vector>
 
 namespace bf1vr::xr {
+
+namespace {
+
+std::string ToLowerAscii(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return s;
+}
+
+} // namespace
 
 #define XR_CHECK(cmd) \
     do { \
@@ -54,6 +68,20 @@ bool XrActions::Initialize(XrInstance instance, XrSession session, XrSpace appSp
     m_syncCounter = 0;
     m_activeInteractionProfiles[0] = "<none>";
     m_activeInteractionProfiles[1] = "<none>";
+    m_runtimeName.clear();
+
+    XrInstanceProperties instanceProps{ XR_TYPE_INSTANCE_PROPERTIES };
+    if (XR_SUCCEEDED(xrGetInstanceProperties(instance, &instanceProps))) {
+        m_runtimeName = instanceProps.runtimeName;
+    }
+
+    const float initialPitch = ComputeNaturalBarrelPitchPresetDeg(m_runtimeName, "<none>");
+    for (int i = 0; i < 2; ++i) {
+        m_activeNaturalBarrelPitchDeg[i] = initialPitch;
+        m_inputStates[i].naturalBarrelPitchDeg = initialPitch;
+        m_gripPoseStates[i].naturalBarrelPitchDeg = initialPitch;
+        m_aimPoseStates[i].naturalBarrelPitchDeg = initialPitch;
+    }
 
     // 1. 创建 ActionSet ("main" => /actions/main/out/haptic)
     XrActionSetCreateInfo actionSetInfo{ XR_TYPE_ACTION_SET_CREATE_INFO };
@@ -93,8 +121,38 @@ bool XrActions::Initialize(XrInstance instance, XrSession session, XrSpace appSp
     // 触觉震动输出 Action (/actions/main/out/haptic)
     if (!CreateAction("haptic", "Haptic Feedback", XR_ACTION_TYPE_VIBRATION_OUTPUT, m_hapticAction)) return false;
 
-    // 2. 建议 Oculus Touch Controller 绑定配置（SteamVR / PICO Connect 映射标准）
-    XrPath touchProfile = StringToPath(instance, "/interaction_profiles/oculus/touch_controller");
+    auto SuggestProfile = [&](const char* profilePathStr, const std::vector<XrActionSuggestedBinding>& bindings) {
+        const XrPath profilePath = StringToPath(instance, profilePathStr);
+        if (profilePath == XR_NULL_PATH) {
+            bf1vr::Log(std::string("[OpenXR Actions] Suggest ") + profilePathStr + " skipped (XR_NULL_PATH).");
+            return;
+        }
+        std::vector<XrActionSuggestedBinding> validBindings;
+        validBindings.reserve(bindings.size());
+        for (const auto& b : bindings) {
+            if (b.action != XR_NULL_HANDLE && b.binding != XR_NULL_PATH) {
+                validBindings.push_back(b);
+            }
+        }
+        if (validBindings.empty()) {
+            return;
+        }
+
+        XrInteractionProfileSuggestedBinding suggested{ XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING };
+        suggested.interactionProfile = profilePath;
+        suggested.suggestedBindings = validBindings.data();
+        suggested.countSuggestedBindings = static_cast<uint32_t>(validBindings.size());
+        const XrResult res = xrSuggestInteractionProfileBindings(instance, &suggested);
+        if (res == XR_ERROR_PATH_UNSUPPORTED) {
+            bf1vr::Log(std::string("[OpenXR Actions] Suggest ") + profilePathStr +
+                       " skipped (XR_ERROR_PATH_UNSUPPORTED on this runtime).");
+        } else {
+            bf1vr::Log(std::string("[OpenXR Actions] Suggest ") + profilePathStr +
+                       " result: " + std::to_string(res));
+        }
+    };
+
+    // 2. 建议 Oculus Touch Controller 绑定配置（Quest 2/3/3S/Pro, VDXR / Oculus / SteamVR 映射标准）
     std::vector<XrActionSuggestedBinding> touchBindings = {
         // Aim & Grip Poses
         { m_aimPoseAction, StringToPath(instance, "/user/hand/left/input/aim/pose") },
@@ -125,31 +183,13 @@ bool XrActions::Initialize(XrInstance instance, XrSession session, XrSpace appSp
         { m_hapticAction, StringToPath(instance, "/user/hand/left/output/haptic") },
         { m_hapticAction, StringToPath(instance, "/user/hand/right/output/haptic") }
     };
+    SuggestProfile("/interaction_profiles/oculus/touch_controller", touchBindings);
 
-    XrInteractionProfileSuggestedBinding touchSuggested{ XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING };
-    touchSuggested.interactionProfile = touchProfile;
-    touchSuggested.suggestedBindings = touchBindings.data();
-    touchSuggested.countSuggestedBindings = static_cast<uint32_t>(touchBindings.size());
-    XrResult touchRes = xrSuggestInteractionProfileBindings(instance, &touchSuggested);
-    bf1vr::Log(std::string("[OpenXR Actions] Suggest oculus/touch_controller result: ") + std::to_string(touchRes));
-
-    // 2a. 建议 ByteDance PICO 4 Controller 原生绑定配置（仅在运行时启用 XR_BD_controller_interaction 时生效，不支持则静默跳过）
-    XrPath pico4Profile = StringToPath(instance, "/interaction_profiles/bytedance/pico4_controller");
-    if (pico4Profile != XR_NULL_PATH) {
-        XrInteractionProfileSuggestedBinding pico4Suggested{ XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING };
-        pico4Suggested.interactionProfile = pico4Profile;
-        pico4Suggested.suggestedBindings = touchBindings.data();
-        pico4Suggested.countSuggestedBindings = static_cast<uint32_t>(touchBindings.size());
-        XrResult pico4Res = xrSuggestInteractionProfileBindings(instance, &pico4Suggested);
-        if (pico4Res == XR_ERROR_PATH_UNSUPPORTED) {
-            bf1vr::Log("[OpenXR Actions] Suggest bytedance/pico4_controller skipped (XR_ERROR_PATH_UNSUPPORTED on this runtime).");
-        } else {
-            bf1vr::Log(std::string("[OpenXR Actions] Suggest bytedance/pico4_controller result: ") + std::to_string(pico4Res));
-        }
-    }
+    // 2a. 建议 ByteDance PICO 4 & PICO Neo 3 Controller 原生绑定配置（仅在运行时支持 XR_BD_controller_interaction 时生效）
+    SuggestProfile("/interaction_profiles/bytedance/pico4_controller", touchBindings);
+    SuggestProfile("/interaction_profiles/bytedance/pico_neo3_controller", touchBindings);
 
     // 2b. 建议 Valve Index Controller 绑定配置（SteamVR 原生手柄兼容）
-    XrPath indexProfile = StringToPath(instance, "/interaction_profiles/valve/index_controller");
     std::vector<XrActionSuggestedBinding> indexBindings = {
         { m_aimPoseAction, StringToPath(instance, "/user/hand/left/input/aim/pose") },
         { m_aimPoseAction, StringToPath(instance, "/user/hand/right/input/aim/pose") },
@@ -170,16 +210,89 @@ bool XrActions::Initialize(XrInstance instance, XrSession session, XrSpace appSp
         { m_hapticAction, StringToPath(instance, "/user/hand/left/output/haptic") },
         { m_hapticAction, StringToPath(instance, "/user/hand/right/output/haptic") }
     };
+    SuggestProfile("/interaction_profiles/valve/index_controller", indexBindings);
 
-    XrInteractionProfileSuggestedBinding indexSuggested{ XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING };
-    indexSuggested.interactionProfile = indexProfile;
-    indexSuggested.suggestedBindings = indexBindings.data();
-    indexSuggested.countSuggestedBindings = static_cast<uint32_t>(indexBindings.size());
-    XrResult indexRes = xrSuggestInteractionProfileBindings(instance, &indexSuggested);
-    bf1vr::Log(std::string("[OpenXR Actions] Suggest valve/index_controller result: ") + std::to_string(indexRes));
+    // 2c. 建议 HP Reverb G2 Controller 原生绑定（支持 X/Y/A/B 与模拟侧握，需 XR_EXT_hp_mixed_reality_controller）
+    SuggestProfile("/interaction_profiles/hp/mixed_reality_controller", touchBindings);
+
+    // 2d. 建议 Microsoft Motion Controller (WMR / HP Reverb G2 通用) 绑定配置
+    //     注意：OpenXR 1.0 核心规范中 microsoft/motion_controller 侧握为 boolean squeeze/click（自动转为 float 0/1），
+    //     触控板点击映射为 primaryButton（X/A），菜单键映射为 secondaryButton（左 Y/右 B）与 menuButton。
+    std::vector<XrActionSuggestedBinding> wmrBindings = {
+        { m_aimPoseAction, StringToPath(instance, "/user/hand/left/input/aim/pose") },
+        { m_aimPoseAction, StringToPath(instance, "/user/hand/right/input/aim/pose") },
+        { m_gripPoseAction, StringToPath(instance, "/user/hand/left/input/grip/pose") },
+        { m_gripPoseAction, StringToPath(instance, "/user/hand/right/input/grip/pose") },
+        { m_triggerAction, StringToPath(instance, "/user/hand/left/input/trigger/value") },
+        { m_triggerAction, StringToPath(instance, "/user/hand/right/input/trigger/value") },
+        { m_squeezeAction, StringToPath(instance, "/user/hand/left/input/squeeze/click") },
+        { m_squeezeAction, StringToPath(instance, "/user/hand/right/input/squeeze/click") },
+        { m_thumbstickAction, StringToPath(instance, "/user/hand/left/input/thumbstick") },
+        { m_thumbstickAction, StringToPath(instance, "/user/hand/right/input/thumbstick") },
+        { m_thumbstickClickAction, StringToPath(instance, "/user/hand/left/input/thumbstick/click") },
+        { m_thumbstickClickAction, StringToPath(instance, "/user/hand/right/input/thumbstick/click") },
+        { m_primaryButtonAction, StringToPath(instance, "/user/hand/left/input/trackpad/click") },
+        { m_primaryButtonAction, StringToPath(instance, "/user/hand/right/input/trackpad/click") },
+        { m_secondaryButtonAction, StringToPath(instance, "/user/hand/left/input/menu/click") },
+        { m_secondaryButtonAction, StringToPath(instance, "/user/hand/right/input/menu/click") },
+        { m_menuButtonAction, StringToPath(instance, "/user/hand/left/input/menu/click") },
+        { m_hapticAction, StringToPath(instance, "/user/hand/left/output/haptic") },
+        { m_hapticAction, StringToPath(instance, "/user/hand/right/output/haptic") }
+    };
+    SuggestProfile("/interaction_profiles/microsoft/motion_controller", wmrBindings);
+
+    // 2e. 建议 HTC Vive Wand Controller 绑定配置
+    //     触控板二维坐标 -> thumbstick（移动/转向），触控板按压 -> thumbstickClick（底部区域在 Sync 中分区映射为 primaryButton A/X），
+    //     菜单键 -> secondaryButton（左暂停/重定心，右换弹/切射击模式）与 menuButton，侧握 squeeze/click -> grip。
+    std::vector<XrActionSuggestedBinding> viveWandBindings = {
+        { m_aimPoseAction, StringToPath(instance, "/user/hand/left/input/aim/pose") },
+        { m_aimPoseAction, StringToPath(instance, "/user/hand/right/input/aim/pose") },
+        { m_gripPoseAction, StringToPath(instance, "/user/hand/left/input/grip/pose") },
+        { m_gripPoseAction, StringToPath(instance, "/user/hand/right/input/grip/pose") },
+        { m_triggerAction, StringToPath(instance, "/user/hand/left/input/trigger/value") },
+        { m_triggerAction, StringToPath(instance, "/user/hand/right/input/trigger/value") },
+        { m_squeezeAction, StringToPath(instance, "/user/hand/left/input/squeeze/click") },
+        { m_squeezeAction, StringToPath(instance, "/user/hand/right/input/squeeze/click") },
+        { m_thumbstickAction, StringToPath(instance, "/user/hand/left/input/trackpad") },
+        { m_thumbstickAction, StringToPath(instance, "/user/hand/right/input/trackpad") },
+        { m_thumbstickClickAction, StringToPath(instance, "/user/hand/left/input/trackpad/click") },
+        { m_thumbstickClickAction, StringToPath(instance, "/user/hand/right/input/trackpad/click") },
+        { m_secondaryButtonAction, StringToPath(instance, "/user/hand/left/input/menu/click") },
+        { m_secondaryButtonAction, StringToPath(instance, "/user/hand/right/input/menu/click") },
+        { m_menuButtonAction, StringToPath(instance, "/user/hand/left/input/menu/click") },
+        { m_hapticAction, StringToPath(instance, "/user/hand/left/output/haptic") },
+        { m_hapticAction, StringToPath(instance, "/user/hand/right/output/haptic") }
+    };
+    SuggestProfile("/interaction_profiles/htc/vive_controller", viveWandBindings);
+
+    // 2f. 建议 HTC Vive Cosmos Controller 绑定配置（需 XR_HTC_vive_cosmos_controller_interaction，侧握为 squeeze/click）
+    std::vector<XrActionSuggestedBinding> viveCosmosBindings = {
+        { m_aimPoseAction, StringToPath(instance, "/user/hand/left/input/aim/pose") },
+        { m_aimPoseAction, StringToPath(instance, "/user/hand/right/input/aim/pose") },
+        { m_gripPoseAction, StringToPath(instance, "/user/hand/left/input/grip/pose") },
+        { m_gripPoseAction, StringToPath(instance, "/user/hand/right/input/grip/pose") },
+        { m_triggerAction, StringToPath(instance, "/user/hand/left/input/trigger/value") },
+        { m_triggerAction, StringToPath(instance, "/user/hand/right/input/trigger/value") },
+        { m_squeezeAction, StringToPath(instance, "/user/hand/left/input/squeeze/click") },
+        { m_squeezeAction, StringToPath(instance, "/user/hand/right/input/squeeze/click") },
+        { m_thumbstickAction, StringToPath(instance, "/user/hand/left/input/thumbstick") },
+        { m_thumbstickAction, StringToPath(instance, "/user/hand/right/input/thumbstick") },
+        { m_thumbstickClickAction, StringToPath(instance, "/user/hand/left/input/thumbstick/click") },
+        { m_thumbstickClickAction, StringToPath(instance, "/user/hand/right/input/thumbstick/click") },
+        { m_primaryButtonAction, StringToPath(instance, "/user/hand/left/input/x/click") },
+        { m_primaryButtonAction, StringToPath(instance, "/user/hand/right/input/a/click") },
+        { m_secondaryButtonAction, StringToPath(instance, "/user/hand/left/input/y/click") },
+        { m_secondaryButtonAction, StringToPath(instance, "/user/hand/right/input/b/click") },
+        { m_menuButtonAction, StringToPath(instance, "/user/hand/left/input/menu/click") },
+        { m_hapticAction, StringToPath(instance, "/user/hand/left/output/haptic") },
+        { m_hapticAction, StringToPath(instance, "/user/hand/right/output/haptic") }
+    };
+    SuggestProfile("/interaction_profiles/htc/vive_cosmos_controller", viveCosmosBindings);
+
+    // 2g. 建议 HTC Vive Focus 3 / XR Elite Controller 绑定配置（需 XR_HTC_vive_focus3_controller_interaction）
+    SuggestProfile("/interaction_profiles/htc/vive_focus3_controller", touchBindings);
 
     // 3. 建议 Simple Controller 绑定配置（基础通用兜底）
-    XrPath simpleProfile = StringToPath(instance, "/interaction_profiles/khr/simple_controller");
     std::vector<XrActionSuggestedBinding> simpleBindings = {
         { m_aimPoseAction, StringToPath(instance, "/user/hand/left/input/aim/pose") },
         { m_aimPoseAction, StringToPath(instance, "/user/hand/right/input/aim/pose") },
@@ -191,13 +304,7 @@ bool XrActions::Initialize(XrInstance instance, XrSession session, XrSpace appSp
         { m_hapticAction, StringToPath(instance, "/user/hand/left/output/haptic") },
         { m_hapticAction, StringToPath(instance, "/user/hand/right/output/haptic") }
     };
-
-    XrInteractionProfileSuggestedBinding simpleSuggested{ XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING };
-    simpleSuggested.interactionProfile = simpleProfile;
-    simpleSuggested.suggestedBindings = simpleBindings.data();
-    simpleSuggested.countSuggestedBindings = static_cast<uint32_t>(simpleBindings.size());
-    XrResult simpleRes = xrSuggestInteractionProfileBindings(instance, &simpleSuggested);
-    bf1vr::Log(std::string("[OpenXR Actions] Suggest khr/simple_controller result: ") + std::to_string(simpleRes));
+    SuggestProfile("/interaction_profiles/khr/simple_controller", simpleBindings);
 
     // 4. 为左右手 Aim 与 Grip 创建 ActionSpace
     for (int i = 0; i < 2; ++i) {
@@ -225,10 +332,74 @@ bool XrActions::Initialize(XrInstance instance, XrSession session, XrSpace appSp
     return true;
 }
 
+float XrActions::ComputeNaturalBarrelPitchPresetDeg(
+    const std::string& runtimeName,
+    const std::string& interactionProfile) noexcept
+{
+    const std::string rt = ToLowerAscii(runtimeName);
+    const std::string prof = ToLowerAscii(interactionProfile);
+
+    // 1. Hardware-specific profiles whose OpenXR /input/grip/pose pitch offset is distinct
+    if (prof.find("valve/index_controller") != std::string::npos) {
+        return -40.0f;
+    }
+    if (prof.find("microsoft/motion_controller") != std::string::npos ||
+        prof.find("hp/mixed_reality_controller") != std::string::npos)
+    {
+        return -35.0f;
+    }
+    if (prof.find("htc/vive_controller") != std::string::npos) {
+        return -42.0f;
+    }
+    if (prof.find("htc/vive_cosmos_controller") != std::string::npos ||
+        prof.find("htc/vive_focus3_controller") != std::string::npos)
+    {
+        return -36.0f;
+    }
+
+    // 2. Touch / PICO / fallback profiles: distinguish native VDXR/Oculus, native PICO Connect, and SteamVR
+    if (rt.find("virtualdesktop") != std::string::npos ||
+        rt.find("vdxr") != std::string::npos ||
+        rt.find("oculus") != std::string::npos ||
+        rt.find("meta") != std::string::npos)
+    {
+        return -34.0f;
+    }
+    if (rt.find("pico") != std::string::npos ||
+        rt.find("bytedance") != std::string::npos)
+    {
+        return -38.0f;
+    }
+
+    // 3. SteamVR Touch / PICO via SteamVR / default baseline
+    return -45.0f;
+}
+
+void XrActions::ApplyViveWandTrackpadPartition(ControllerInputState& inOutState) noexcept {
+    // Vive Wand has no dedicated A/X face buttons: pressing the lower quadrant of the trackpad
+    // triggers primaryButton (Right=Jump/Vault, Left=PeekHUD/BigMap) without double-firing L3/R3.
+    if (inOutState.thumbstickClick &&
+        std::isfinite(inOutState.thumbstick.x) &&
+        std::isfinite(inOutState.thumbstick.y) &&
+        inOutState.thumbstick.y < -0.50f &&
+        std::abs(inOutState.thumbstick.x) < 0.50f)
+    {
+        inOutState.primaryButton = true;
+        inOutState.thumbstickClick = false;
+    }
+}
+
 void XrActions::RefreshActiveInteractionProfiles() {
     if (m_instance == XR_NULL_HANDLE || m_session == XR_NULL_HANDLE) {
         m_activeInteractionProfiles[0] = "<none>";
         m_activeInteractionProfiles[1] = "<none>";
+        const float defPitch = ComputeNaturalBarrelPitchPresetDeg(m_runtimeName, "<none>");
+        for (int i = 0; i < 2; ++i) {
+            m_activeNaturalBarrelPitchDeg[i] = defPitch;
+            m_inputStates[i].naturalBarrelPitchDeg = defPitch;
+            m_gripPoseStates[i].naturalBarrelPitchDeg = defPitch;
+            m_aimPoseStates[i].naturalBarrelPitchDeg = defPitch;
+        }
         return;
     }
 
@@ -242,10 +413,21 @@ void XrActions::RefreshActiveInteractionProfiles() {
         const std::string resolved = (XR_SUCCEEDED(res) && state.interactionProfile != XR_NULL_PATH)
             ? PathToString(m_instance, state.interactionProfile)
             : "<none>";
+        const float presetPitch = ComputeNaturalBarrelPitchPresetDeg(m_runtimeName, resolved);
+        m_activeNaturalBarrelPitchDeg[i] = presetPitch;
+        m_inputStates[i].naturalBarrelPitchDeg = presetPitch;
+        m_gripPoseStates[i].naturalBarrelPitchDeg = presetPitch;
+        m_aimPoseStates[i].naturalBarrelPitchDeg = presetPitch;
+
         if (resolved != m_activeInteractionProfiles[i]) {
             m_activeInteractionProfiles[i] = resolved;
-            bf1vr::Log(std::string("[OpenXR Actions] Active interaction profile (") +
-                       (i == 0 ? "left" : "right") + "): " + resolved);
+            std::ostringstream oss;
+            oss << std::fixed << std::setprecision(1)
+                << "[OpenXR Actions] Active interaction profile (" << (i == 0 ? "left" : "right")
+                << "): " << resolved
+                << " | runtime='" << (m_runtimeName.empty() ? "<unknown>" : m_runtimeName)
+                << "' | naturalBarrelPitchDeg=" << presetPitch;
+            bf1vr::Log(oss.str());
         }
     }
 }
@@ -255,6 +437,13 @@ std::string XrActions::GetActiveInteractionProfile(HandIndex hand) const {
         return "<none>";
     }
     return m_activeInteractionProfiles[static_cast<size_t>(hand)];
+}
+
+float XrActions::GetActiveNaturalBarrelPitchDeg(HandIndex hand) const {
+    if (hand != HandIndex::Left && hand != HandIndex::Right) {
+        return -45.0f;
+    }
+    return m_activeNaturalBarrelPitchDeg[static_cast<size_t>(hand)];
 }
 
 bool XrActions::Sync(XrSession session, XrSpace appSpace, XrTime predictedDisplayTime) {
@@ -355,6 +544,17 @@ bool XrActions::Sync(XrSession session, XrSpace appSpace, XrTime predictedDispla
         XrActionStateBoolean menuState{ XR_TYPE_ACTION_STATE_BOOLEAN };
         xrGetActionStateBoolean(session, &getInfo, &menuState);
         in.menuButton = menuState.isActive && menuState.currentState;
+
+        // HTC Vive Wand trackpad bottom-quadrant click -> primaryButton (A/X)
+        if (m_activeInteractionProfiles[i] == "/interaction_profiles/htc/vive_controller") {
+            ApplyViveWandTrackpadPartition(in);
+        }
+
+        // Propagate calibrated (runtime + controllerProfile) base barrel pitch preset into states
+        const float activePitch = m_activeNaturalBarrelPitchDeg[i];
+        in.naturalBarrelPitchDeg = activePitch;
+        m_gripPoseStates[i].naturalBarrelPitchDeg = activePitch;
+        m_aimPoseStates[i].naturalBarrelPitchDeg = activePitch;
     }
 
     return true;
@@ -545,8 +745,11 @@ void XrActions::Shutdown() {
 
     m_session = XR_NULL_HANDLE;
     m_instance = XR_NULL_HANDLE;
+    m_runtimeName.clear();
     m_activeInteractionProfiles[0] = "<none>";
     m_activeInteractionProfiles[1] = "<none>";
+    m_activeNaturalBarrelPitchDeg[0] = -45.0f;
+    m_activeNaturalBarrelPitchDeg[1] = -45.0f;
     m_syncCounter = 0;
 }
 

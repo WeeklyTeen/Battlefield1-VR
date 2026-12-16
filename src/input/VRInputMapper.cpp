@@ -113,6 +113,13 @@ void VRInputMapper::Reset() {
     m_periscopeScopeActive = false;
     m_lastAimingEyeIdx = 1;
     m_periscopeSpotCooldownSec = 0.0f;
+    m_rightVehicleChordLatched = false;
+    m_rightVehicleChordLatchedDir = 0;
+    m_rightVehicleChordTriggeredThisHold = false;
+    m_leftVehicleChordLatched = false;
+    m_leftVehicleChordLatchedDir = 0;
+    m_leftVehicleSelfRepairWasHeld = false;
+    m_airshipBombSightLatched = false;
     m_l3State = HoldButtonState{};
     m_r3State = HoldButtonState{};
     m_xState = HoldButtonState{};
@@ -151,11 +158,61 @@ float VRInputMapper::ExtractYawRadians(const XrQuaternionf& orientation) {
     return std::atan2(-m._13, m._11);
 }
 
+float VRInputMapper::ExtractPitchDegrees(const XrQuaternionf& orientation) noexcept {
+    // OpenXR right-handed Y-up, -Z forward: looking up = positive pitch, looking down = negative pitch.
+    const XrVector3f fwd = RotateVecByQuat(orientation, XrVector3f{ 0.0f, 0.0f, -1.0f });
+    if (!std::isfinite(fwd.x) || !std::isfinite(fwd.y) || !std::isfinite(fwd.z)) {
+        return 0.0f;
+    }
+    const float horiz = std::sqrt(fwd.x * fwd.x + fwd.z * fwd.z);
+    return std::atan2(fwd.y, horiz) * (180.0f / kPi);
+}
+
+uint8_t VRInputMapper::ClassifyChordStickDirection(
+    XrVector2f stick,
+    float engageThreshold) noexcept
+{
+    if (!std::isfinite(stick.x) || !std::isfinite(stick.y)) {
+        return 0u;
+    }
+    const float thresh = std::isfinite(engageThreshold)
+        ? std::clamp(engageThreshold, 0.05f, 1.0f)
+        : kVehicleChordEngageThreshold;
+    const float ax = std::abs(stick.x);
+    const float ay = std::abs(stick.y);
+    if (std::max(ax, ay) < thresh) {
+        return 0u;
+    }
+    if (ay >= ax) {
+        return (stick.y > 0.0f) ? 1u : 3u; // 1=Up, 3=Down
+    }
+    return (stick.x > 0.0f) ? 2u : 4u; // 2=Right, 4=Left
+}
+
+bool VRInputMapper::UpdateAirshipDownwardBombSightLatch(
+    bool currentlyActive,
+    bool eligible,
+    float hmdPitchDegrees,
+    float engageDeg,
+    float releaseDeg) noexcept
+{
+    if (!eligible || !std::isfinite(hmdPitchDegrees)) {
+        return false;
+    }
+    const float safeEngage = std::isfinite(engageDeg) ? engageDeg : kAirshipBombSightEngagePitchDeg;
+    const float safeRelease = std::isfinite(releaseDeg) ? releaseDeg : kAirshipBombSightReleasePitchDeg;
+    if (!currentlyActive) {
+        return (hmdPitchDegrees <= safeEngage);
+    }
+    return !(hmdPitchDegrees > safeRelease);
+}
+
 XrPosef VRInputMapper::BuildBaseRightWeaponPose(
     const xr::HandPoseState& rightGripPose,
     const xr::HandPoseState& rightAimPose,
     const VRConfig& cfg,
-    float extraLocalPitchDeg)
+    float extraLocalPitchDeg,
+    float baseNaturalPitchDeg)
 {
     const bool gripValid = rightGripPose.isActive && rightGripPose.isPoseValid;
     const bool aimValid  = rightAimPose.isActive  && rightAimPose.isPoseValid;
@@ -167,13 +224,20 @@ XrPosef VRInputMapper::BuildBaseRightWeaponPose(
 
     // Anchor BOTH position and base orientation on GripPose (palm center & handle frame)
     // when available, falling back to AimPose only when GripPose is invalid.
-    const XrPosef& sourcePose = gripValid ? rightGripPose.pose : rightAimPose.pose;
+    const xr::HandPoseState& sourceState = gripValid ? rightGripPose : rightAimPose;
+    const XrPosef& sourcePose = sourceState.pose;
     palmAnchoredBase.position = sourcePose.position;
 
-    // Unconditionally apply natural -45 deg (+ optional mounted MG extra pitch) around local +X
-    // so PICO 4 / Touch handles aim dead-level horizontally.
+    // Apply calibrated (runtime + controllerProfile) natural barrel pitch (+ optional mounted MG extra pitch)
+    // around local +X so the active headset's grip pose aims dead-level horizontally.
+    float resolvedBasePitch = kDefaultNaturalBarrelPitchDeg;
+    if (std::isfinite(baseNaturalPitchDeg)) {
+        resolvedBasePitch = std::clamp(baseNaturalPitchDeg, -85.0f, 45.0f);
+    } else if (std::isfinite(sourceState.naturalBarrelPitchDeg)) {
+        resolvedBasePitch = std::clamp(sourceState.naturalBarrelPitchDeg, -85.0f, 45.0f);
+    }
     const float safeExtraPitch = std::isfinite(extraLocalPitchDeg) ? extraLocalPitchDeg : 0.0f;
-    const float totalPitchDeg = kDefaultNaturalBarrelPitchDeg + safeExtraPitch;
+    const float totalPitchDeg = resolvedBasePitch + safeExtraPitch;
     const XMVECTOR qBase = SafeNormalizeQuaternion(sourcePose.orientation);
     const XMMATRIX baseRot = XMMatrixRotationQuaternion(qBase);
     const XMMATRIX pitchRot = XMMatrixRotationX(totalPitchDeg * kDegToRad);
@@ -188,7 +252,8 @@ XrPosef VRInputMapper::BuildBaseLeftWeaponPose(
     const xr::HandPoseState& leftGripPose,
     const xr::HandPoseState& leftAimPose,
     const VRConfig& cfg,
-    float extraLocalPitchDeg)
+    float extraLocalPitchDeg,
+    float baseNaturalPitchDeg)
 {
     const bool gripValid = leftGripPose.isActive && leftGripPose.isPoseValid;
     const bool aimValid  = leftAimPose.isActive  && leftAimPose.isPoseValid;
@@ -199,12 +264,19 @@ XrPosef VRInputMapper::BuildBaseLeftWeaponPose(
     }
 
     // Anchor BOTH position and base orientation on leftGripPose (fallback leftAimPose),
-    // applying the exact same (-45 deg + extraLocalPitchDeg) local +X pitch as BuildBaseRightWeaponPose.
-    const XrPosef& sourcePose = gripValid ? leftGripPose.pose : leftAimPose.pose;
+    // applying the exact same (resolvedBasePitch + extraLocalPitchDeg) local +X pitch as BuildBaseRightWeaponPose.
+    const xr::HandPoseState& sourceState = gripValid ? leftGripPose : leftAimPose;
+    const XrPosef& sourcePose = sourceState.pose;
     palmAnchoredBase.position = sourcePose.position;
 
+    float resolvedBasePitch = kDefaultNaturalBarrelPitchDeg;
+    if (std::isfinite(baseNaturalPitchDeg)) {
+        resolvedBasePitch = std::clamp(baseNaturalPitchDeg, -85.0f, 45.0f);
+    } else if (std::isfinite(sourceState.naturalBarrelPitchDeg)) {
+        resolvedBasePitch = std::clamp(sourceState.naturalBarrelPitchDeg, -85.0f, 45.0f);
+    }
     const float safeExtraPitch = std::isfinite(extraLocalPitchDeg) ? extraLocalPitchDeg : 0.0f;
-    const float totalPitchDeg = kDefaultNaturalBarrelPitchDeg + safeExtraPitch;
+    const float totalPitchDeg = resolvedBasePitch + safeExtraPitch;
     const XMVECTOR qBase = SafeNormalizeQuaternion(sourcePose.orientation);
     const XMMATRIX baseRot = XMMatrixRotationQuaternion(qBase);
     const XMMATRIX pitchRot = XMMatrixRotationX(totalPitchDeg * kDegToRad);
@@ -585,6 +657,12 @@ uint16_t VRInputMapper::GetDefaultVirtualKey(GameplayAction action) {
     case GameplayAction::ToggleDebugHud:               return 0;
     case GameplayAction::CycleVehicleSeat:             return 0;
     case GameplayAction::SwitchVehicleFireType:        return 'F';
+    case GameplayAction::SelectVehicleSlot1:           return '1';
+    case GameplayAction::SelectVehicleSlot2:           return '2';
+    case GameplayAction::SelectVehicleSlot3:           return '3';
+    case GameplayAction::SelectVehicleSlot4:           return '4';
+    case GameplayAction::NextVehicleSeat:              return 0;
+    case GameplayAction::PrevOrDriverVehicleSeat:      return 0;
     case GameplayAction::None:
     default:
         return 0;
@@ -646,19 +724,57 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
     };
 
     // =========================================================================
-    // 0. Base Effective Right Weapon Pose (Palm-Centered GripPose + AimPose Orientation + Ergonomic Offset)
+    // 0. Seat Mode Classification, Grip States & Base Effective Right Weapon Pose
     // =========================================================================
+    const bool inControlledVehicleSeat =
+        input.inMountedWeapon ||
+        input.inVehicleDriver ||
+        input.inIndirectArtillery ||
+        input.inHoverAirshipPilot;
+    const bool inAnyVehicleSeat =
+        input.inVehicleOrTurret ||
+        inControlledVehicleSeat ||
+        input.inVehiclePassenger6DoF;
+    const bool isInfantryPassenger6DoF =
+        input.inVehiclePassenger6DoF && !inControlledVehicleSeat;
+    const bool suppressInfantryBodyZones =
+        inControlledVehicleSeat || (input.inVehicleOrTurret && !input.inVehiclePassenger6DoF);
+    const bool inOpenPintleSpadeGrip =
+        input.inMountedWeapon &&
+        !input.isMountedWeaponDamped &&
+        !input.inVehicleDriver &&
+        !input.inIndirectArtillery &&
+        !input.inHoverAirshipPilot;
+
+    const bool rightGripNow = m_rightGripDown
+        ? (input.rightInput.grip >= kRightGripReleaseThreshold)
+        : (input.rightInput.grip > kRightGripPressThreshold);
+    const bool leftGripNow = m_leftGripDown
+        ? (input.leftInput.grip >= kForegripReleaseThreshold)
+        : (input.leftInput.grip > kForegripGrabThreshold);
+
     const bool rightAimValid  = input.rightAimPose.isActive  && input.rightAimPose.isPoseValid;
     const bool rightGripValid = input.rightHandPose.isActive && input.rightHandPose.isPoseValid;
     const bool leftHandValid  = input.leftHandPose.isActive  && input.leftHandPose.isPoseValid;
     const bool rightWeaponValid = rightAimValid || rightGripValid;
 
-    // Handheld weapons and Trench Periscope / Binoculars share the natural pistol/handgun grip
-    // posture (0.0 deg extra pitch on top of kDefaultNaturalBarrelPitchDeg = -45.0 deg), keeping
-    // the periscope optical axis horizontal, its twin green masts vertical, and 1P wrist untwisted.
-    const float extraWeaponPitchDeg = (input.inMountedWeapon && !input.isMountedWeaponDamped)
+    // Handheld weapons, W4 passenger firearms, and Trench Periscope / Binoculars share the natural
+    // pistol/handgun grip posture (0.0 deg extra pitch on top of active calibrated runtime/controller preset).
+    const float extraWeaponPitchDeg = inOpenPintleSpadeGrip
         ? safeCfg.mountedWeaponPitchOffsetDeg
         : 0.0f;
+
+    float resolvedBasePitchDeg = kDefaultNaturalBarrelPitchDeg;
+    if (std::isfinite(input.rightInput.naturalBarrelPitchDeg) &&
+        std::abs(input.rightInput.naturalBarrelPitchDeg - kDefaultNaturalBarrelPitchDeg) > 1e-4f)
+    {
+        resolvedBasePitchDeg = input.rightInput.naturalBarrelPitchDeg;
+    } else if (rightWeaponValid) {
+        const xr::HandPoseState& srcState = rightGripValid ? input.rightHandPose : input.rightAimPose;
+        if (std::isfinite(srcState.naturalBarrelPitchDeg)) {
+            resolvedBasePitchDeg = srcState.naturalBarrelPitchDeg;
+        }
+    }
 
     XrPosef rawRightWeaponPose{ { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } };
     if (rightWeaponValid) {
@@ -666,25 +782,60 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
             input.rightHandPose,
             input.rightAimPose,
             safeCfg,
-            extraWeaponPitchDeg);
+            extraWeaponPitchDeg,
+            resolvedBasePitchDeg);
     }
 
     // =========================================================================
-    // 1. Left Stick Locomotion (HMD-Yaw Oriented in Infantry; Seat-Local in Mounted Weapons)
+    // 1. Left Stick Locomotion & Seat-Local Vehicle Driving
     // =========================================================================
-    const bool effectiveInVehicleOrTurret = input.inVehicleOrTurret || input.inMountedWeapon;
-
     const XrVector2f rawLeftStick = input.leftInput.thumbstick;
     const float rawLeftStickLen = std::sqrt(rawLeftStick.x * rawLeftStick.x + rawLeftStick.y * rawLeftStick.y);
-    out.moveHmdLocal = ApplyRadialDeadzone(rawLeftStick, kStickRadialDeadzone);
+    const XrVector2f deadzonedLeftStick = ApplyRadialDeadzone(rawLeftStick, kStickRadialDeadzone);
 
-    if (input.inMountedWeapon) {
-        // Keep seat-local A/D/W/S completely decoupled from HMD head-look yaw so wheeling
-        // a Field Gun carriage (A/D) stays predictable while looking around in 6DoF.
-        out.moveWorldDir.x = out.moveHmdLocal.x;
-        out.moveWorldDir.y = 0.0f;
-        out.moveWorldDir.z = -out.moveHmdLocal.y;
+    if (inControlledVehicleSeat) {
+        if (leftGripNow) {
+            // Left Grip Chord active: mute seat-local driving & WASD movement completely
+            out.vehicleDriveStick = XrVector2f{ 0.0f, 0.0f };
+            out.moveHmdLocal      = XrVector2f{ 0.0f, 0.0f };
+            out.moveWorldDir      = XrVector3f{ 0.0f, 0.0f, 0.0f };
+            out.moveW = out.moveS = out.moveA = out.moveD = false;
+        } else {
+            // Raw seat-local driving / carriage movement (NEVER rotated by HMD head-look yaw)
+            out.vehicleDriveStick = deadzonedLeftStick;
+            out.moveHmdLocal      = deadzonedLeftStick;
+            out.moveWorldDir.x    = deadzonedLeftStick.x;
+            out.moveWorldDir.y    = 0.0f;
+            out.moveWorldDir.z    = -deadzonedLeftStick.y;
+            out.moveW = (out.moveHmdLocal.y >  kMoveKeyThreshold);
+            out.moveS = (out.moveHmdLocal.y < -kMoveKeyThreshold);
+            out.moveD = (out.moveHmdLocal.x >  kMoveKeyThreshold);
+            out.moveA = (out.moveHmdLocal.x < -kMoveKeyThreshold);
+        }
+        out.autoSprintHeld = false;
+    } else if (isInfantryPassenger6DoF) {
+        // W4 Open Infantry Passenger (Sidecar / Scout Car / Heavy Bomber Repair Cabin):
+        // seated passenger has zero locomotion movement and zero auto-sprint.
+        out.vehicleDriveStick = XrVector2f{ 0.0f, 0.0f };
+        out.moveHmdLocal      = XrVector2f{ 0.0f, 0.0f };
+        out.moveWorldDir      = XrVector3f{ 0.0f, 0.0f, 0.0f };
+        out.moveW = out.moveS = out.moveA = out.moveD = false;
+        out.autoSprintHeld    = false;
+    } else if (inAnyVehicleSeat) {
+        // Generic vehicle fallback (e.g. D4/D5 stubs): seat-local movement, zero auto-sprint leak.
+        out.vehicleDriveStick = deadzonedLeftStick;
+        out.moveHmdLocal      = deadzonedLeftStick;
+        out.moveWorldDir.x    = deadzonedLeftStick.x;
+        out.moveWorldDir.y    = 0.0f;
+        out.moveWorldDir.z    = -deadzonedLeftStick.y;
+        out.moveW = (out.moveHmdLocal.y >  kMoveKeyThreshold);
+        out.moveS = (out.moveHmdLocal.y < -kMoveKeyThreshold);
+        out.moveD = (out.moveHmdLocal.x >  kMoveKeyThreshold);
+        out.moveA = (out.moveHmdLocal.x < -kMoveKeyThreshold);
+        out.autoSprintHeld    = false;
     } else {
+        out.vehicleDriveStick = XrVector2f{ 0.0f, 0.0f };
+        out.moveHmdLocal      = deadzonedLeftStick;
         const float hmdYaw = input.hmdPoseValid ? ExtractYawRadians(input.hmdPose.orientation) : 0.0f;
         const float cosY = std::cos(hmdYaw);
         const float sinY = std::sin(hmdYaw);
@@ -693,24 +844,36 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
         out.moveWorldDir.x = out.moveHmdLocal.x * cosY - out.moveHmdLocal.y * sinY;
         out.moveWorldDir.y = 0.0f;
         out.moveWorldDir.z = -out.moveHmdLocal.x * sinY - out.moveHmdLocal.y * cosY;
+
+        out.moveW = (out.moveHmdLocal.y >  kMoveKeyThreshold);
+        out.moveS = (out.moveHmdLocal.y < -kMoveKeyThreshold);
+        out.moveD = (out.moveHmdLocal.x >  kMoveKeyThreshold);
+        out.moveA = (out.moveHmdLocal.x < -kMoveKeyThreshold);
+
+        // Outer-ring auto-sprint: pure infantry only (disabled in all vehicle seats)
+        out.autoSprintHeld =
+            std::isfinite(rawLeftStickLen) &&
+            (rawLeftStickLen > safeCfg.autoSprintStickThreshold) &&
+            (rawLeftStick.y >= -0.25f) &&
+            !input.isIronSightAiming;
     }
 
-    out.moveW = (out.moveHmdLocal.y >  kMoveKeyThreshold);
-    out.moveS = (out.moveHmdLocal.y < -kMoveKeyThreshold);
-    out.moveD = (out.moveHmdLocal.x >  kMoveKeyThreshold);
-    out.moveA = (out.moveHmdLocal.x < -kMoveKeyThreshold);
-
-    // Outer-ring auto-sprint: infantry only (disabled in mounted weapons)
-    out.autoSprintHeld =
-        !input.inMountedWeapon &&
-        std::isfinite(rawLeftStickLen) &&
-        (rawLeftStickLen > safeCfg.autoSprintStickThreshold) &&
-        (rawLeftStick.y >= -0.25f) &&
-        !input.isIronSightAiming;
-
     // =========================================================================
-    // 2. Right Trigger (Fire) & Left Trigger (Virtual Gunstock / Optical Scope / Engine RMB)
+    // 2. D3 Downward Bomb Sight, Right Trigger (Fire) & Left Trigger (Gunstock / Optical Scope)
     // =========================================================================
+    {
+        const bool bombSightEligible =
+            input.inHoverAirshipPilot && input.airshipBombSlotActive && input.hmdPoseValid;
+        const float hmdPitchDeg = bombSightEligible ? ExtractPitchDegrees(input.hmdPose.orientation) : 0.0f;
+        m_airshipBombSightLatched = UpdateAirshipDownwardBombSightLatch(
+            m_airshipBombSightLatched,
+            bombSightEligible,
+            hmdPitchDeg,
+            kAirshipBombSightEngagePitchDeg,
+            kAirshipBombSightReleasePitchDeg);
+        out.airshipDownwardBombSightActive = m_airshipBombSightLatched;
+    }
+
     const bool prevFire = m_fireDown;
     m_fireDown = m_fireDown
         ? (input.rightInput.trigger >= kTriggerReleaseThreshold)
@@ -725,31 +888,24 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
     out.stabilizeAimHeld = m_stabilizeAimDown;
     const bool leftTriggerJustPressed = (m_stabilizeAimDown && !prevStabilizeAim);
 
-    if (m_stabilizeAimDown) {
-        if (input.inMountedWeapon) {
-            if (input.mountedWeaponHasOpticalScope) {
-                // Optical/periscope gunner seat: allow engine zoom + fine-aim smoothing
-                out.opticalScopeActive = true;
-                out.engineSecondaryUseHeld = true;
-                out.virtualGunstockActive = true;
-            } else {
-                // Open-sight emplacement (Vickers/Maxim HMG, AA): pure VR fine-aim, suppress HMD FOV zoom
-                out.opticalScopeActive = false;
-                out.engineSecondaryUseHeld = false;
-                out.virtualGunstockActive = true;
-            }
-        } else if (!input.inVehicleOrTurret && input.isFirearmEquipped) {
-            out.opticalScopeActive = false;
-            out.virtualGunstockActive = true;
+    if (inControlledVehicleSeat) {
+        out.opticalScopeActive     = (input.mountedWeaponHasOpticalScope && out.stabilizeAimHeld);
+        out.engineSecondaryUseHeld = out.opticalScopeActive || out.airshipDownwardBombSightActive;
+        out.virtualGunstockActive  = out.stabilizeAimHeld;
+    } else if (m_stabilizeAimDown) {
+        if (!suppressInfantryBodyZones && input.isFirearmEquipped) {
+            // Infantry & W4 passenger firearm: pure VR Virtual Gunstock (suppresses engine RMB ADS)
+            out.opticalScopeActive     = false;
+            out.virtualGunstockActive  = true;
             out.engineSecondaryUseHeld = false;
         } else {
-            out.opticalScopeActive = false;
-            out.virtualGunstockActive = !input.inVehicleOrTurret && !input.isOneHandedWeapon;
+            out.opticalScopeActive     = false;
+            out.virtualGunstockActive  = !suppressInfantryBodyZones && !input.isOneHandedWeapon;
             out.engineSecondaryUseHeld = true;
         }
     } else {
-        out.opticalScopeActive = false;
-        out.virtualGunstockActive = false;
+        out.opticalScopeActive     = false;
+        out.virtualGunstockActive  = false;
         out.engineSecondaryUseHeld = false;
     }
 
@@ -761,7 +917,7 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
     const bool effectiveAllowForegrip = input.allowTwoHandedForegrip && !input.isTrenchPeriscopeOrBinoculars;
     const XrVector3f& rightPalmPos = rightGripValid ? input.rightHandPose.pose.position : input.rightAimPose.pose.position;
     const bool periscopeTwoHandStabilize =
-        !input.inMountedWeapon &&
+        !suppressInfantryBodyZones &&
         input.isTrenchPeriscopeOrBinoculars &&
         bothHandsValid &&
         (input.leftInput.grip > 0.50f) &&
@@ -778,9 +934,10 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
     out.foregrip.distanceToAnchorMeters = distToForegrip;
 
     const bool wasTwoHanded = m_isTwoHandedGripping;
-    if (input.inMountedWeapon) {
-        // Wave 5: Do NOT run infantry foregrip snap while on a mounted weapon;
+    if (suppressInfantryBodyZones) {
+        // Wave 5 / Wave 12: Do NOT run infantry foregrip snap in controlled vehicle seats;
         // tripod spade-grips are reported explicitly via mountedLeftGripHeld / mountedRightGripHeld.
+        // W4 Open Infantry Passenger (suppressInfantryBodyZones == false) keeps full 2H foregrip!
         m_isTwoHandedGripping = false;
     } else if (!m_isTwoHandedGripping) {
         if (effectiveAllowForegrip &&
@@ -805,7 +962,7 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
     out.foregrip.snapEvent    = (!wasTwoHanded && m_isTwoHandedGripping);
     out.foregrip.releaseEvent = (wasTwoHanded && !m_isTwoHandedGripping);
     out.foregrip.showProximityHintRing =
-        !input.inMountedWeapon &&
+        !suppressInfantryBodyZones &&
         effectiveAllowForegrip &&
         bothHandsValid &&
         !m_isTwoHandedGripping &&
@@ -825,7 +982,7 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
     if (m_periscopeSpotCooldownSec > 0.0f) {
         m_periscopeSpotCooldownSec = std::max(0.0f, m_periscopeSpotCooldownSec - dt);
     }
-    if (!input.inMountedWeapon && !input.inPauseMenu && !input.isWeaponReloading && rightWeaponValid) {
+    if (!suppressInfantryBodyZones && !input.inPauseMenu && !input.isWeaponReloading && rightWeaponValid) {
         if (input.isTrenchPeriscopeOrBinoculars) {
             m_sniperScopeActive = false;
             m_periscopeScopeActive = (out.stabilizeAimHeld || out.fireHeld);
@@ -923,7 +1080,7 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
             m_hasSmoothedWeaponPose = true;
         } else {
             const bool applyWeightDamping =
-                !input.inMountedWeapon &&
+                !suppressInfantryBodyZones &&
                 !input.isOneHandedWeapon &&
                 !m_isTwoHandedGripping &&
                 (safeCfg.oneHandedWeightDamping > 0.001f);
@@ -1042,8 +1199,8 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
         out.currentRightHandZone = BodyZone::WorldPointing;
     }
 
-    // Subtle hover haptic on rising entry into any non-WorldPointing body zone (outside vehicles/emplacements)
-    if (!effectiveInVehicleOrTurret &&
+    // Subtle hover haptic on rising entry into any non-WorldPointing body zone (infantry & W4 passenger)
+    if (!suppressInfantryBodyZones &&
         out.currentRightHandZone != BodyZone::WorldPointing &&
         out.currentRightHandZone != m_prevRightHandZone)
     {
@@ -1052,15 +1209,7 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
     }
     m_prevRightHandZone = out.currentRightHandZone;
 
-    const bool rightGripNow = m_rightGripDown
-        ? (input.rightInput.grip >= kRightGripReleaseThreshold)
-        : (input.rightInput.grip > kRightGripPressThreshold);
-
-    const bool leftGripNow = m_leftGripDown
-        ? (input.leftInput.grip >= kRightGripReleaseThreshold)
-        : (input.leftInput.grip > kRightGripPressThreshold);
-
-    if (effectiveInVehicleOrTurret) {
+    if (suppressInfantryBodyZones) {
         m_rightChestGrenadeArmed = false;
         m_rightGripStartedInChest = false;
         m_rightChestStickLatched = false;
@@ -1084,8 +1233,9 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
         m_rightChestGadgetSelected = false;
         m_rightGripStartedInWorld = false;
         m_rightPickupHapticFired = false;
+        m_rightVehicleChordTriggeredThisHold = false;
 
-        if (!effectiveInVehicleOrTurret) {
+        if (!suppressInfantryBodyZones) {
             switch (out.currentRightHandZone) {
             case BodyZone::RightShoulder:
                 EmitAction(GameplayAction::SwitchPrimaryWeapon);
@@ -1127,22 +1277,25 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
                 break;
             case BodyZone::WorldPointing:
             default:
-                EmitAction(GameplayAction::InteractOrEnterVehicle);
-                m_rightGripStartedInWorld = true;
-                if (m_rightGripHeldSeconds >= kWorldPickupHoldSeconds) {
-                    out.worldPickupHoldActive = true;
-                    m_rightPickupHapticFired = true;
-                    EmitHaptic(xr::WeaponHapticKind::BodyZoneSelect);
+                // Never emit 'E' Interact/Enter or world weapon pickup inside any vehicle (including W4 passenger)
+                if (!inAnyVehicleSeat) {
+                    EmitAction(GameplayAction::InteractOrEnterVehicle);
+                    m_rightGripStartedInWorld = true;
+                    if (m_rightGripHeldSeconds >= kWorldPickupHoldSeconds) {
+                        out.worldPickupHoldActive = true;
+                        m_rightPickupHapticFired = true;
+                        EmitHaptic(xr::WeaponHapticKind::BodyZoneSelect);
+                    }
                 }
                 break;
             }
         }
-        // Inside vehicle/emplacement: ExitVehicle moved to long-press B (>= 0.55s);
-        // Right Grip NEVER triggers ExitVehicle (short-tap in FaceMask toggles GasMask on release).
+        // Inside vehicle/emplacement: ExitVehicle is unified on long-press B (>= 0.55s);
+        // Right Grip NEVER triggers ExitVehicle (short-tap in FaceMask without chord toggles GasMask on release).
     } else if (rightGripNow && m_rightGripDown) {
         m_rightGripHeldSeconds += dt;
         const bool inChestChordContext =
-            !effectiveInVehicleOrTurret &&
+            !suppressInfantryBodyZones &&
             (m_rightGripStartedInChest || out.currentRightHandZone == BodyZone::Chest);
         if (inChestChordContext) {
             const float chestStickY = input.rightInput.thumbstick.y;
@@ -1169,7 +1322,7 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
             }
         }
 
-        if (!effectiveInVehicleOrTurret && m_rightChestGrenadeArmed && !m_rightChestGadgetSelected) {
+        if (!suppressInfantryBodyZones && m_rightChestGrenadeArmed && !m_rightChestGadgetSelected) {
             if (input.hmdPoseValid && rightWeaponValid) {
                 const XrVector3f curLocal = WorldToBodyLocal(input.hmdPose, bodyZoneHandPos);
                 if (Distance3(curLocal, m_rightChestGrabBodyLocal) >= safeCfg.chestGrenadePullDistanceMeters) {
@@ -1181,7 +1334,7 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
             } else {
                 m_rightChestGrenadeArmed = false;
             }
-        } else if (!effectiveInVehicleOrTurret &&
+        } else if (!inAnyVehicleSeat &&
                    m_rightGripStartedInWorld &&
                    m_rightGripHeldSeconds >= kWorldPickupHoldSeconds)
         {
@@ -1192,11 +1345,12 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
             }
         }
     } else if (!rightGripNow && m_rightGripDown) {
-        if (effectiveInVehicleOrTurret &&
+        if (suppressInfantryBodyZones &&
             m_rightGripStartedInFaceMask &&
+            !m_rightVehicleChordTriggeredThisHold &&
             m_rightGripHeldSeconds < kLongPressExitVehicleSeconds)
         {
-            // Short-tap (< 0.55s) in FaceMask zone toggles gas mask cleanly.
+            // Short-tap (< 0.55s) in FaceMask zone (without using slot chord) toggles gas mask cleanly.
             EmitAction(GameplayAction::ToggleGasMask);
             out.bodyZoneSelectEvent = true;
             EmitHaptic(xr::WeaponHapticKind::BodyZoneSelect);
@@ -1212,6 +1366,7 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
         m_rightGripStartedInFaceMask = false;
         m_rightGripStartedInWorld = false;
         m_rightPickupHapticFired = false;
+        m_rightVehicleChordTriggeredThisHold = false;
     }
 
     // --- 4b. Free Left Hand Chest Pull-Away Grenade & WorldPointing Weapon Pickup Hold ---
@@ -1220,7 +1375,7 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
         m_leftGripStartedInWorld = false;
         m_leftGripHeldSeconds = 0.0f;
         m_leftPickupHapticFired = false;
-    } else if (!effectiveInVehicleOrTurret) {
+    } else if (!suppressInfantryBodyZones) {
         if (leftGripNow && !m_leftGripDown) {
             m_leftGripStartedInWorld = false;
             m_leftGripHeldSeconds = 0.0f;
@@ -1232,7 +1387,7 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
                     m_leftChestGrenadeArmed = true;
                     m_leftChestGrabBodyLocal = WorldToBodyLocal(input.hmdPose, input.leftHandPose.pose.position);
                     EmitHaptic(xr::WeaponHapticKind::BodyZoneHover);
-                } else if (leftZone != BodyZone::FaceMask) {
+                } else if (!inAnyVehicleSeat && leftZone != BodyZone::FaceMask) {
                     // Wave 5.2: Free Left Hand only has Chest (grenade) vs World pickup — never hijacked by hip/shoulder.
                     m_leftGripStartedInWorld = true;
                     m_leftGripHeldSeconds = dt;
@@ -1256,7 +1411,7 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
                 } else {
                     m_leftChestGrenadeArmed = false;
                 }
-            } else if (m_leftGripStartedInWorld) {
+            } else if (!inAnyVehicleSeat && m_leftGripStartedInWorld) {
                 m_leftGripHeldSeconds += dt;
                 if (m_leftGripHeldSeconds >= kWorldPickupHoldSeconds) {
                     out.worldPickupHoldActive = true;
@@ -1279,7 +1434,7 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
     out.chestGrenadeArmed = (m_rightChestGrenadeArmed || m_leftChestGrenadeArmed);
 
     // Wave 5.2: 0.00s immediate pre-alignment hand output (0=None, 1=Right, 2=Left; prefer free Left if both held)
-    if (!effectiveInVehicleOrTurret) {
+    if (!inAnyVehicleSeat) {
         if (leftGripNow && m_leftGripStartedInWorld && !m_isTwoHandedGripping && !periscopeTwoHandStabilize && !m_leftChestGrenadeArmed) {
             out.worldPickupPreAlignHand = 2;
         } else if (rightGripNow && m_rightGripStartedInWorld && !m_rightChestGrenadeArmed) {
@@ -1292,7 +1447,7 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
     }
 
     // --- 4c. Tripod / Non-Damped Mounted MG Spade-Grip Hold Flags ---
-    if (input.inMountedWeapon && !input.isMountedWeaponDamped) {
+    if (inOpenPintleSpadeGrip) {
         out.mountedLeftGripHeld  = leftGripNow  && leftHandValid;
         out.mountedRightGripHeld = rightGripNow && rightWeaponValid && !m_rightGripStartedInFaceMask;
     } else {
@@ -1300,28 +1455,183 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
         out.mountedRightGripHeld = false;
     }
 
-    // =========================================================================
-    // 5. Right Stick: Damped Turret Continuous Aim OR Snap Turn & Spot Target
-    // =========================================================================
+    // --- 4d. Wave 12: Grip + Stick 4-Way Vehicle Modifier Chords (Zero L3/R3 Dependency) ---
     const float rStickX = input.rightInput.thumbstick.x;
     const float rStickY = input.rightInput.thumbstick.y;
 
-    if (input.inMountedWeapon && input.isMountedWeaponDamped) {
-        // Damped heavy weapons (e.g. Field Gun FK96 / Mark V sponson): deadzoned turret yaw/pitch
-        // with 0.40x fine-aim scaling when Left Trigger is held (VRGamePresenter applies ShapeDampedTurretStick once).
-        XrVector2f aimStick = ApplyRadialDeadzone(input.rightInput.thumbstick, kStickRadialDeadzone);
+    // Right Grip Chord (inControlledVehicleSeat): Up=Slot1, Down=Slot2, Right=Slot3, Left=Slot4
+    if (inControlledVehicleSeat && rightGripNow) {
+        out.vehicleRightChordHeld = true;
+        const uint8_t rDir = ClassifyChordStickDirection(
+            input.rightInput.thumbstick, kVehicleChordEngageThreshold);
+        const float rMaxAxis = (std::isfinite(rStickX) && std::isfinite(rStickY))
+            ? std::max(std::abs(rStickX), std::abs(rStickY))
+            : 0.0f;
+
+        if (!m_rightVehicleChordLatched) {
+            if (rDir != 0u) {
+                GameplayAction slotAction = GameplayAction::None;
+                switch (rDir) {
+                case 1u: slotAction = GameplayAction::SelectVehicleSlot1; break; // Up
+                case 3u: slotAction = GameplayAction::SelectVehicleSlot2; break; // Down
+                case 2u: slotAction = GameplayAction::SelectVehicleSlot3; break; // Right
+                case 4u: slotAction = GameplayAction::SelectVehicleSlot4; break; // Left
+                default: break;
+                }
+                if (slotAction != GameplayAction::None) {
+                    EmitAction(slotAction);
+                    EmitHaptic(xr::WeaponHapticKind::BodyZoneSelect);
+                    m_rightVehicleChordLatched = true;
+                    m_rightVehicleChordLatchedDir = rDir;
+                    m_rightVehicleChordTriggeredThisHold = true;
+                }
+            }
+        } else if (rMaxAxis < kVehicleChordResetThreshold) {
+            m_rightVehicleChordLatched = false;
+            m_rightVehicleChordLatchedDir = 0u;
+        }
+
+        out.vehicleRightChordDir = (rDir != 0u)
+            ? rDir
+            : (m_rightVehicleChordLatched ? m_rightVehicleChordLatchedDir : 0u);
+    } else {
+        out.vehicleRightChordHeld = false;
+        out.vehicleRightChordDir = 0u;
+        m_rightVehicleChordLatched = false;
+        m_rightVehicleChordLatchedDir = 0u;
+    }
+
+    // Left Grip Chord (inControlledVehicleSeat OR free Left Grip in W4 passenger):
+    //   Up=SpotTarget, Right=NextVehicleSeat, Left=PrevOrDriverVehicleSeat,
+    //   Down (<= -0.50f continuous, controlled seats only)=vehicleSelfRepairHeld
+    {
+        const bool w4LeftChordEligible =
+            isInfantryPassenger6DoF &&
+            leftGripNow &&
+            !m_isTwoHandedGripping &&
+            !periscopeTwoHandStabilize &&
+            !m_leftChestGrenadeArmed;
+        const bool leftChordActive =
+            (inControlledVehicleSeat && leftGripNow) || w4LeftChordEligible;
+
+        if (leftChordActive) {
+            out.vehicleLeftChordHeld = true;
+            const float lStickX = input.leftInput.thumbstick.x;
+            const float lStickY = input.leftInput.thumbstick.y;
+            const bool lFinite = std::isfinite(lStickX) && std::isfinite(lStickY);
+            const float lMaxAxis = lFinite ? std::max(std::abs(lStickX), std::abs(lStickY)) : 0.0f;
+
+            const bool repairStickHeld =
+                inControlledVehicleSeat &&
+                lFinite &&
+                (lStickY <= kVehicleSelfRepairStickThreshold) &&
+                (std::abs(lStickY) >= std::abs(lStickX));
+
+            if (repairStickHeld) {
+                out.vehicleSelfRepairHeld = true;
+                out.vehicleLeftChordDir = 3u;
+                m_leftVehicleChordLatched = false;
+                m_leftVehicleChordLatchedDir = 0u;
+                if (!m_leftVehicleSelfRepairWasHeld) {
+                    EmitHaptic(xr::WeaponHapticKind::BodyZoneSelect);
+                    m_leftVehicleSelfRepairWasHeld = true;
+                }
+            } else {
+                out.vehicleSelfRepairHeld = false;
+                m_leftVehicleSelfRepairWasHeld = false;
+
+                const uint8_t lDir = ClassifyChordStickDirection(
+                    input.leftInput.thumbstick, kVehicleChordEngageThreshold);
+
+                if (!m_leftVehicleChordLatched) {
+                    if (lDir == 1u) {
+                        EmitAction(GameplayAction::SpotTarget);
+                        EmitHaptic(xr::WeaponHapticKind::BodyZoneSelect);
+                        m_leftVehicleChordLatched = true;
+                        m_leftVehicleChordLatchedDir = 1u;
+                    } else if (lDir == 2u) {
+                        EmitAction(GameplayAction::NextVehicleSeat);
+                        EmitHaptic(xr::WeaponHapticKind::BodyZoneSelect);
+                        m_leftVehicleChordLatched = true;
+                        m_leftVehicleChordLatchedDir = 2u;
+                    } else if (lDir == 4u) {
+                        EmitAction(GameplayAction::PrevOrDriverVehicleSeat);
+                        EmitHaptic(xr::WeaponHapticKind::BodyZoneSelect);
+                        m_leftVehicleChordLatched = true;
+                        m_leftVehicleChordLatchedDir = 4u;
+                    }
+                } else if (lMaxAxis < kVehicleChordResetThreshold) {
+                    m_leftVehicleChordLatched = false;
+                    m_leftVehicleChordLatchedDir = 0u;
+                }
+
+                const uint8_t activeDir = (lDir == 1u || lDir == 2u || lDir == 4u) ? lDir : 0u;
+                out.vehicleLeftChordDir = (activeDir != 0u)
+                    ? activeDir
+                    : (m_leftVehicleChordLatched ? m_leftVehicleChordLatchedDir : 0u);
+            }
+        } else {
+            out.vehicleLeftChordHeld = false;
+            out.vehicleLeftChordDir = 0u;
+            out.vehicleSelfRepairHeld = false;
+            m_leftVehicleChordLatched = false;
+            m_leftVehicleChordLatchedDir = 0u;
+            m_leftVehicleSelfRepairWasHeld = false;
+        }
+    }
+
+    // =========================================================================
+    // 5. Right Stick: D3 Airship Altitude / D2-W2-W3 Damped Turret Aim / Snap Turn & Spot
+    // =========================================================================
+    const XrVector2f deadzonedRightStick = ApplyRadialDeadzone(input.rightInput.thumbstick, kStickRadialDeadzone);
+
+    if (out.vehicleRightChordHeld) {
+        // Right Grip Chord active: mute turret aim, airship altitude, snap turn, and spot target
+        out.turretAimStick      = XrVector2f{ 0.0f, 0.0f };
+        out.airshipAltitudeAxis = 0.0f;
+        m_snapTurnLatched       = false;
+        m_spotLatched           = false;
+    } else if (input.inHoverAirshipPilot) {
+        // D3 Hover Airship Pilot:
+        //   - Normal flight: Right Stick Y drives vertical altitude axis [-1..1]
+        //   - Holding LT in 11 deg call-in binoculars (opticalScopeActive): Right Stick aims with 0.40x fine-aim
+        if (out.opticalScopeActive) {
+            XrVector2f aimStick = ShapeDampedTurretStick(deadzonedRightStick, safeCfg.turretStickSensitivity);
+            aimStick.x *= 0.40f;
+            aimStick.y *= 0.40f;
+            out.turretAimStick      = aimStick;
+            out.airshipAltitudeAxis = 0.0f;
+        } else {
+            out.turretAimStick      = XrVector2f{ 0.0f, 0.0f };
+            out.airshipAltitudeAxis = std::clamp(deadzonedRightStick.y, -1.0f, 1.0f);
+        }
+        m_snapTurnLatched = false;
+        m_spotLatched     = false;
+    } else if (inControlledVehicleSeat && (input.isMountedWeaponDamped || input.inIndirectArtillery)) {
+        // D2 Combat Driver, W2 Damped Gunner, W3 Indirect Artillery:
+        //   Shaped damped turret/reticle aim with 0.40x fine-aim scaling when Left Trigger is held.
+        XrVector2f aimStick = ShapeDampedTurretStick(deadzonedRightStick, safeCfg.turretStickSensitivity);
         if (out.stabilizeAimHeld) {
             aimStick.x *= 0.40f;
             aimStick.y *= 0.40f;
         }
-        out.turretAimStick = aimStick;
-        m_snapTurnLatched = false;
-        m_spotLatched = false;
+        out.turretAimStick      = aimStick;
+        out.airshipAltitudeAxis = 0.0f;
+        m_snapTurnLatched       = false;
+        m_spotLatched           = false;
+    } else if (input.inVehicleDriver) {
+        // D1 Transport Driver (Scout Car / Motorcycle / Armored Car / Boat):
+        //   Relies on 6DoF HMD free-look; keep Right Stick quiet (no snap turn, no accidental SpotTarget).
+        out.turretAimStick      = XrVector2f{ 0.0f, 0.0f };
+        out.airshipAltitudeAxis = 0.0f;
+        m_snapTurnLatched       = false;
+        m_spotLatched           = false;
     } else {
-        out.turretAimStick = XrVector2f{ 0.0f, 0.0f };
+        out.turretAimStick      = XrVector2f{ 0.0f, 0.0f };
+        out.airshipAltitudeAxis = 0.0f;
 
         const bool suppressSnapForChestGadget =
-            !effectiveInVehicleOrTurret &&
+            !suppressInfantryBodyZones &&
             m_rightGripDown &&
             (m_rightGripStartedInChest || out.currentRightHandZone == BodyZone::Chest) &&
             (std::abs(rStickY) > 0.30f);
@@ -1339,7 +1649,7 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
             m_snapTurnLatched = false;
         }
 
-        const bool inChestZone = (!effectiveInVehicleOrTurret && out.currentRightHandZone == BodyZone::Chest);
+        const bool inChestZone = (!suppressInfantryBodyZones && out.currentRightHandZone == BodyZone::Chest);
         if (!m_rightGripDown && !inChestZone) {
             if (!m_spotLatched && rStickY > kSpotEngageThreshold) {
                 EmitAction(GameplayAction::SpotTarget);
@@ -1356,16 +1666,19 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
     // 6. Face & Stick Buttons: A, B, X, Y, L3, R3
     // =========================================================================
 
-    // A: Mounted Weapon => SwitchVehicleFireType (0.30s debounce, jumpVaultHeld=false); Infantry => Jump / Vault (Space)
+    // A: Controlled Vehicle Seat => SwitchVehicleFireType (0.30s debounce, jumpVaultHeld=false);
+    //    W4 Passenger => suppressed (jumpVaultHeld=false); Infantry => Jump / Vault (Space)
     if (m_switchFireTypeCooldownSec > 0.0f) {
         m_switchFireTypeCooldownSec = std::max(0.0f, m_switchFireTypeCooldownSec - dt);
     }
-    if (input.inMountedWeapon) {
+    if (inControlledVehicleSeat) {
         out.jumpVaultHeld = false;
         if (input.rightInput.primaryButton && !m_prevAButton && m_switchFireTypeCooldownSec <= 0.0f) {
             EmitAction(GameplayAction::SwitchVehicleFireType);
             m_switchFireTypeCooldownSec = kSwitchFireTypeCooldownSeconds;
         }
+    } else if (isInfantryPassenger6DoF) {
+        out.jumpVaultHeld = false;
     } else {
         out.jumpVaultHeld = input.rightInput.primaryButton;
         if (input.rightInput.primaryButton && !m_prevAButton) {
@@ -1376,18 +1689,18 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
     }
     m_prevAButton = input.rightInput.primaryButton;
 
-    // B: Vehicle/Mounted => Short (< 0.55s) = Reload ('R'), Long (>= 0.55s) = Unified ExitVehicle ('E');
+    // B: Any Vehicle Seat (incl. W4) => Short (< 0.55s) = Reload ('R'), Long (>= 0.55s) = Unified ExitVehicle ('E');
     //    Infantry => Short (< 0.45s) = Reload ('R'), Long (>= 0.45s) = ToggleFireMode ('V')
     {
         bool shortRel = false;
         bool longTrig = false;
-        const float bLongSec = effectiveInVehicleOrTurret
+        const float bLongSec = inAnyVehicleSeat
             ? kLongPressExitVehicleSeconds
             : kLongPressFireModeSeconds;
         StepHoldButton(m_bState, input.rightInput.secondaryButton, dt, bLongSec, shortRel, longTrig);
         if (shortRel) EmitAction(GameplayAction::Reload);
         if (longTrig) {
-            if (effectiveInVehicleOrTurret) {
+            if (inAnyVehicleSeat) {
                 EmitAction(GameplayAction::ExitVehicle);
                 out.bodyZoneSelectEvent = true;
                 EmitHaptic(xr::WeaponHapticKind::BodyZoneSelect);
@@ -1397,15 +1710,13 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
         }
     }
 
-    // L3: Mounted Weapon => Short = SpotTarget ('Q', suppresses Melee);
+    // L3: Any Vehicle Seat => Suppressed (zero L3 high-frequency dependency; Spot is Left Grip + Stick Up);
     //     Infantry => Short = MeleeAttack ('F', Bayonet Charge while sprinting), Long (>= 0.45s) = EquipMeleeWeapon
     {
         bool shortRel = false;
         bool longTrig = false;
         StepHoldButton(m_l3State, input.leftInput.thumbstickClick, dt, kLongPressMeleeSeconds, shortRel, longTrig);
-        if (input.inMountedWeapon) {
-            if (shortRel) EmitAction(GameplayAction::SpotTarget);
-        } else {
+        if (!inAnyVehicleSeat) {
             if (shortRel) EmitAction(GameplayAction::MeleeAttack);
             if (longTrig) EmitAction(GameplayAction::EquipMeleeWeapon);
         }
@@ -1461,7 +1772,7 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
     }
 
     // R3: In Pause Menu => RecenterHmdAndStandingHeight;
-    //     In Mounted Weapon => Short = CycleVehicleSeat (suppresses Crouch/Prone);
+    //     In Any Vehicle Seat => Suppressed (zero R3 dependency; seat switch is Left Grip + Stick Left/Right);
     //     In Infantry => Short = ToggleCrouch, Long (>= 0.45s) = ToggleProne ('Z')
     {
         if (input.inPauseMenu) {
@@ -1479,13 +1790,10 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
             } else if (!input.rightInput.thumbstickClick) {
                 m_r3State = HoldButtonState{};
             }
-        } else if (input.inMountedWeapon) {
+        } else if (inAnyVehicleSeat) {
             bool shortRel = false;
             bool longTrig = false;
             StepHoldButton(m_r3State, input.rightInput.thumbstickClick, dt, kLongPressProneSeconds, shortRel, longTrig);
-            if (shortRel) {
-                EmitAction(GameplayAction::CycleVehicleSeat);
-            }
         } else {
             bool shortRel = false;
             bool longTrig = false;
@@ -1512,8 +1820,9 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
     // =========================================================================
     // 7. Physical Height-Linked Squat Crouch & Vertical Stance Compensation
     // =========================================================================
-    if (input.inMountedWeapon) {
-        // Suppress physical squat crouch & stance compensation while seated/manning emplacements
+    if (inAnyVehicleSeat) {
+        // Suppress physical squat crouch & stance compensation across ALL vehicle seats
+        // so seated players never leak LeftCtrl (e.g. airship descent) or double-dip camera height.
         m_isPhysicalCrouching = false;
         m_buttonCrouchActive = false;
         m_buttonProneActive = false;
