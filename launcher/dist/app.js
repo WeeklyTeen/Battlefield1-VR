@@ -77,7 +77,7 @@
   });
 
   const PREVIEW_STATE = Object.freeze({
-    launcherVersion: '0.0.2',
+    launcherVersion: '0.0.3',
     gameDir: '',
     platform: 'Unknown',
     installMode: 'Uninstalled',
@@ -416,7 +416,7 @@
       return;
     }
 
-    els.version.textContent = info.launcherVersion || '0.0.2';
+    els.version.textContent = info.launcherVersion || '0.0.3';
 
     // Platform badge
     const platformLabel =

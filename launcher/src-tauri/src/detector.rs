@@ -11,7 +11,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY};
 use winreg::RegKey;
 
-pub const LAUNCHER_VERSION: &str = "0.0.2";
+pub const LAUNCHER_VERSION: &str = "0.0.3";
 pub const LEGACY_BF1_EXE_SIZE: u64 = 208_568_744;
 pub const LEGACY_BF1_EXE_SHA256: &str =
     "85AB9372867DA52E0E490E315499A2B06281CB0A9B524C50CAE0BA41D59139AA";

@@ -65,6 +65,7 @@ struct HudOverlayFrameData {
 
     bool isTwoHandedGripping = false;
     bool isOneHandedWeapon = false;
+    bool isFirearmWeapon = true;
     bool isReloading = false;
     bool isCrouching = false;
     bool isProne = false;
@@ -109,6 +110,18 @@ struct HudOverlayFrameData {
     bool mountedHasRealOpticalMask = false;     // True only when mounted zoom has a real optical mesh/reticle
     bool hasInfantryReticleStagePos = false;    // Recoil-synced infantry 3D reticle stage position (world->stage)
     DirectX::XMFLOAT3 infantryReticleStagePos{ 0.0f, 0.0f, 0.0f };
+
+    // ---- Wave 11 / 11.2: Support Mortar Iris-Open Vignette, Low-Left Map Outer-Top HUD Anchor, Single-Eye Sniper Scope & Dual-Tube Periscope ----
+    bool inDeployedMortar = false;
+    bool inMortarShellCamera = false;
+    float mortarIrisFadeAlpha = 0.0f;           // [0.0 = iris open .. 1.0 = full black cut], expands outward from center!
+    bool hasMortarHudAnchor = false;            // 3D Stage-space anchor outside & above the outer top rim of the low-left mortar map
+    DirectX::XMFLOAT3 mortarHudAnchorStagePos{ 0.0f, 0.0f, 0.0f };
+    uint8_t opticalScopeEyeMask = 0;            // 0=None, 1=Left Eye, 2=Right Eye, 3=Both Eyes (Periscope/Binoculars)
+    bool opticalScopeIsPeriscope = false;
+    float opticalMagnification = 1.0f;
+    DirectX::XMFLOAT2 eyepieceCenterTan[2]{ { 0.0f, 0.0f }, { 0.0f, 0.0f } };
+    float eyepieceRollRad[2]{ 0.0f, 0.0f };
 };
 
 /**
@@ -126,6 +139,10 @@ struct HudOverlayFrameData {
  */
 class VRHudOverlay {
 public:
+    static constexpr float kMortarShellCamInnerRadius     = 0.265f;
+    static constexpr float kMortarShellCamOuterRadius     = 0.365f;
+    static constexpr float kPeriscopeRangefinderCenterTanY = -0.280f;
+
     VRHudOverlay() = default;
     ~VRHudOverlay();
 
@@ -140,6 +157,7 @@ public:
     // Call inside the per-eye loop after the scene blit (with eye RTV already bound).
     void RenderForEye(
         ID3D11DeviceContext* context,
+        size_t eyeIndex,
         const XrView& eyeView,
         const HudOverlayFrameData& data);
 
@@ -206,10 +224,14 @@ private:
     void BuildGunSideHud(const HudOverlayFrameData& data);
     void BuildForegripProximityRing(const HudOverlayFrameData& data);
     void BuildDynamic3DReticle(const HudOverlayFrameData& data);
+    void BuildCollimatedPeriscopeRangefinderHud(const HudOverlayFrameData& data);
 
     bool m_initialized = false;
     UINT m_vertexCapacity = 32768;
     UINT m_vertexCount = 0;
+    UINT m_stageVertexCount = 0;
+    UINT m_eyepieceVertexStart = 0;
+    UINT m_eyepieceVertexCount = 0;
 
     float m_vignetteCurrentAlpha = 0.0f;
     float m_opticalScopeVignetteAlpha = 0.0f;

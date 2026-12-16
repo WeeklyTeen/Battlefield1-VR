@@ -3,6 +3,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <DirectXMath.h>
 
@@ -212,6 +215,11 @@ struct WeaponBridgeInput {
     bool worldPickupHoldActive = false;
     // Wave 5.2: 0.00s 立即预对准地面拾取手 (0=None, 1=Right, 2=Left)，在按下握持键首帧即锁定 AimingSimulation 偏航与俯仰！
     uint8_t worldPickupPreAlignHand = 0;
+
+    // Wave 11: 步兵高倍光学狙击镜 / 战壕潜望镜与望远镜开镜输入（潜望镜抬高 +0.38m 越墙测距与索敌射线起点）
+    bool infantryOpticalScopeActive = false;
+    bool elevatedPeriscopeActive = false;
+    float elevatedPeriscopeLiftMeters = 0.38f;
 };
 
 struct WeaponBridgeState {
@@ -330,6 +338,23 @@ struct WeaponBridgeState {
     bool isMultiPelletShotgun = false;              // true = 多弹丸鹿弹霰弹枪 (NumberOfBulletsPerShell > 1)；false = 步枪/冲锋枪/手枪/独头弹
     uint32_t bulletsPerShell = 1;                   // ShotConfigData::NumberOfBulletsPerShell (FiringFunctionData + 0x104)
     float shotgunPelletConeRad = 0.0f;              // 物理弹丸散布锥半角（弧度，来自 FiringFunctionData::WeaponDispersion，上眼瞄准不收缩此物理底值）
+
+    // Wave 11: 支援兵迫击炮（第一人称跪姿操炮锚点 + 选择性小地图恢复 + 眨眼黑场过渡 3D 防晕跟弹视角）
+    bool inDeployedMortar = false;
+    bool inMortarShellCamera = false;
+    bool hasMortar1pAnchor = false;
+    DirectX::XMFLOAT3 mortar1pEyeWorldPos{ 0.0f, 0.0f, 0.0f };
+    float mortar1pBaseYawRad = 0.0f;
+    DirectX::XMFLOAT3 mortarTubeBaseWorldPos{ 0.0f, 0.0f, 0.0f };
+    float mortarBlinkFadeAlpha = 0.0f;
+
+    // Wave 11: 侦察兵高倍光学狙击镜（单眼纯黑眼罩开镜 + 另一只眼 1:1 真实世界）与战壕潜望镜/望远镜（双眼纯黑眼罩 + 潜望抬高越墙测距索敌）
+    bool hasMagnifiedRifleScope = false;
+    bool isTrenchPeriscopeOrBinoculars = false;
+    bool isElevatedTrenchPeriscope = false;
+    int32_t opticalSightType = 0;                   // WeaponZoomLevelData::SightType (+0x2C): 2=Magnifier, 3=Iron, 4=Short, 5=Medium, 6=Long
+    float opticalZoomFovDeg = 55.0f;                // ZoomLevelData::FieldOfView (+0x10)
+    float opticalMagnification = 1.0f;              // 55.0 / opticalZoomFovDeg, clamped [2.0 .. 12.0]
 };
 
 struct WeaponBridgeDiagnostics {
@@ -386,8 +411,8 @@ public:
     // 线程安全读取最新一帧桥接状态快照（供 TID_Dx 的 VRHudOverlay 与 VRGamePresenter 消费）
     WeaponBridgeState GetLastState() const;
 
-    // 通过实时校验后的 UISettings::DrawEnable (+0x0048) 控制原版 2D 全屏 HUD 可见性
-    bool SetVanillaHudDrawEnable(bool enable);
+    // 通过实时校验后的 SelectiveHud ProfileOptionsManager 控制角落 HUD 可见性（keepMinimapVisible=true 供迫击炮单独恢复落点小地图数据源）
+    bool SetVanillaHudDrawEnable(bool enable, bool keepMinimapVisible = false);
     void RestoreVanillaHudDrawEnable();
     bool IsVanillaHudDrawEnabled() const;
 
@@ -404,13 +429,22 @@ public:
     void RequestMountedFireTypeSwitch() noexcept;
 
     // Wave 2.1: 供 FrostbiteGameRendererHook 在 Render / WorldRenderModule 提交 GPU 蒙皮前幂等刷新 Post-Ant 1P 骨骼覆写
-    void RefreshPostAntSkeletonBeforeRender() noexcept;
+    void RefreshPostAntSkeletonBeforeRender(bool forceBlocking = false) noexcept;
+
+    // Wave 11.3: 逐眼渲染 Pass 级 1P 全前景（武器 + 双臂）隐藏开关：
+    //   在开镜眼（单眼狙击镜或双眼潜望镜）渲染 Pass 前置 true，非开镜裸眼 Pass 前置 false，
+    //   彻底消除第一人称枪身/水冷套筒/拉机柄近距离遮挡高倍开镜视野，同时保证裸眼 100% 正常显示 6DoF 武器与双手！
+    void SetHideAll1pForegroundForCurrentPass(bool hide) noexcept;
+    bool IsHideAll1pForegroundForCurrentPass() const noexcept;
 
     // Wave 3: 1P 深度骨架/蒙皮/子对象诊断转储 (供 VRTelemetryServer / bf1vr_probe.py 1p-dump 使用)
     std::string Capture1pDeepDumpJson();
 
     // 实时查询并分类当前活动寒霜 Camera（零代码补丁，基于 ClientCameraViewManager +0x208 与 getType() 继承链）
     static ActiveCameraKind ClassifyActiveCamera(CameraClassificationState* outDetails = nullptr);
+
+    // 查询当前 Win32 硬件鼠标指针是否处于显示状态（主菜单、战局部署大地图、ESC 暂停菜单及配装页均为 true；实时 3D 战斗与过场为 false）
+    static bool IsWin32MouseCursorVisible() noexcept;
 
     // 读取 fb::RenderView::localTransform.y (+0x034) 实时士兵眼高（站 ~1.56m / 蹲 ~1.10m / 趴 ~0.40m）
     static float ReadLiveLocalEyeHeightMeters(uintptr_t renderViewVa, float fallbackMeters = 1.56f);
@@ -1757,6 +1791,550 @@ public:
             }
         }
         return false;
+    }
+
+    // =========================================================================
+    // Wave 11 纯函数库：支援兵迫击炮 1P 操炮/跟弹眨眼状态机 + 侦察兵光学狙击镜/潜望镜分类与光路几何
+    // =========================================================================
+    struct MortarRuntimeState {
+        uintptr_t entryPtr = 0;
+        float entryGraceTimerSec = 0.0f;
+        bool latchedAnchor = false;
+        DirectX::XMFLOAT3 baseWorldPos{ 0.0f, 0.0f, 0.0f };
+        DirectX::XMFLOAT3 initialGroundCamPos{ 0.0f, 0.0f, 0.0f };
+        float baseYawRad = 0.0f;
+        bool inShellCamera = false;
+        float timeSinceLastShotSec = 999.0f;
+        float postFirePreBlinkTimerSec = 0.0f;
+        float blinkHoldTimerSec = 0.0f;
+        float blinkFadeAlpha = 0.0f;
+    };
+
+    struct InfantryOpticsClassification {
+        bool hasMagnifiedRifleScope = false;
+        bool isTrenchPeriscopeOrBinoculars = false;
+        bool isElevatedTrenchPeriscope = false;
+        int32_t sightType = 0;
+        float zoomFovDeg = 55.0f;
+        float magnification = 1.0f;
+    };
+
+    static inline bool ContainsAsciiCaseInsensitive(const char* haystack, const char* needle) noexcept {
+        if (!haystack || !needle || needle[0] == '\0') return false;
+        for (size_t i = 0; haystack[i] != '\0'; ++i) {
+            size_t j = 0;
+            while (needle[j] != '\0' && haystack[i + j] != '\0') {
+                char a = haystack[i + j];
+                char b = needle[j];
+                if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+                if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+                if (a != b) break;
+                ++j;
+            }
+            if (needle[j] == '\0') return true;
+        }
+        return false;
+    }
+
+    static inline bool IsDeployedMortarMetadata(
+        const char* vehTypeStr,
+        const char* vehNameSid,
+        const char* activeWeaponDmgName) noexcept
+    {
+        return ContainsAsciiCaseInsensitive(vehTypeStr, "mortar") ||
+               ContainsAsciiCaseInsensitive(vehNameSid, "mortar") ||
+               ContainsAsciiCaseInsensitive(activeWeaponDmgName, "mortar");
+    }
+
+    // 计算支援兵迫击炮第一人称跪姿中立眼位（位于炮座底盘正后方 backOffsetMeters=0.52m、跪姿眼高 eyeHeightMeters=0.96m）
+    static inline DirectX::XMFLOAT3 ComputeMortar1pKneelingEyePos(
+        const DirectX::XMFLOAT3& mortarBasePos,
+        float mortarYawRad,
+        float backOffsetMeters = 0.52f,
+        float eyeHeightMeters = 0.96f) noexcept
+    {
+        // 在 OpenXR / 寒霜相机水平偏航约定下，前向为 (-sin(yaw), 0, -cos(yaw))，后方为 (+sin(yaw), 0, +cos(yaw))
+        const float backX = std::sin(mortarYawRad);
+        const float backZ = std::cos(mortarYawRad);
+        return DirectX::XMFLOAT3(
+            mortarBasePos.x + backX * backOffsetMeters,
+            mortarBasePos.y + eyeHeightMeters,
+            mortarBasePos.z + backZ * backOffsetMeters);
+    }
+
+    // 推进迫击炮“地面第一人称（随右摇杆绕炮座同步公转） <-> 空中炮弹跟随镜头”状态机与中心扩散虹膜过渡
+    // 修复：彻底移除基于 initialGroundCamPos 水平距离 dxzCam > 2.40m 的误判（原版地面环绕相机半径 ~2.6m，旋转 >60° 水平位移可达 ~5.2m），
+    //       严格以相对炮座底盘的真实高度抬升 dby > 3.40m（或开火窗口内高度+三维距离联合抬升 / UavCamera）识别升空跟弹镜头，
+    //       并在地面操炮期间每帧同步 mortarLiveYawRad 令玩家跪姿机位与视角围绕炮座平滑公转！
+    static inline void StepMortarShellCameraAndBlinkState(
+        MortarRuntimeState& state,
+        uintptr_t entryPtr,
+        bool inDeployedMortar,
+        bool firedShotThisTick,
+        const DirectX::XMFLOAT3& incomingCamPos,
+        const DirectX::XMFLOAT3& mortarBasePos,
+        float mortarLiveYawRad,
+        float dtSeconds,
+        bool isUavOrProjectileCamera = false) noexcept
+    {
+        const float dt = (std::isfinite(dtSeconds) && dtSeconds > 0.0f) ? (std::min)(dtSeconds, 0.20f) : 0.0111f;
+
+        auto triggerBlinkCut = [&]() noexcept {
+            state.blinkFadeAlpha = 1.0f;
+            state.blinkHoldTimerSec = 0.095f;
+            state.postFirePreBlinkTimerSec = 0.0f;
+        };
+
+        auto stepBlinkTimers = [&]() noexcept {
+            if (state.blinkHoldTimerSec > 0.0f) {
+                state.blinkHoldTimerSec = (std::max)(0.0f, state.blinkHoldTimerSec - dt);
+                state.blinkFadeAlpha = 1.0f;
+            } else if (state.postFirePreBlinkTimerSec > 0.0f) {
+                state.postFirePreBlinkTimerSec = (std::max)(0.0f, state.postFirePreBlinkTimerSec - dt);
+                state.blinkFadeAlpha = (std::min)(1.0f, state.blinkFadeAlpha + dt * 4.2f);
+            } else if (state.blinkFadeAlpha > 0.0f) {
+                // 0.38s 平滑中心扩散虹膜渐出 (Iris-Open reveal)
+                state.blinkFadeAlpha = (std::max)(0.0f, state.blinkFadeAlpha - dt / 0.38f);
+            }
+        };
+
+        if (!inDeployedMortar) {
+            if (state.latchedAnchor && state.entryGraceTimerSec > 0.0f) {
+                if (state.inShellCamera) {
+                    state.inShellCamera = false;
+                    triggerBlinkCut();
+                }
+                state.entryGraceTimerSec = (std::max)(0.0f, state.entryGraceTimerSec - dt);
+                state.timeSinceLastShotSec = (std::min)(999.0f, state.timeSinceLastShotSec + dt);
+                stepBlinkTimers();
+                if (state.entryGraceTimerSec <= 0.0f && state.blinkFadeAlpha <= 0.001f) {
+                    state = MortarRuntimeState{};
+                }
+            } else {
+                state = MortarRuntimeState{};
+            }
+            return;
+        }
+
+        const bool sameEntry = state.latchedAnchor && (entryPtr != 0) && (state.entryPtr == entryPtr);
+        if (!sameEntry) {
+            state.entryPtr = entryPtr;
+            state.baseWorldPos = mortarBasePos;
+            state.initialGroundCamPos = incomingCamPos;
+            state.baseYawRad = mortarLiveYawRad;
+            state.latchedAnchor = true;
+            state.inShellCamera = false;
+            state.timeSinceLastShotSec = 999.0f;
+            state.postFirePreBlinkTimerSec = 0.0f;
+        } else {
+            const float bdx = mortarBasePos.x - state.baseWorldPos.x;
+            const float bdy = mortarBasePos.y - state.baseWorldPos.y;
+            const float bdz = mortarBasePos.z - state.baseWorldPos.z;
+            if ((bdx * bdx + bdy * bdy + bdz * bdz) < (1.5f * 1.5f)) {
+                state.baseWorldPos = mortarBasePos;
+            }
+        }
+        state.entryGraceTimerSec = 0.45f;
+        if (firedShotThisTick) {
+            state.timeSinceLastShotSec = 0.0f;
+        } else {
+            state.timeSinceLastShotSec = (std::min)(999.0f, state.timeSinceLastShotSec + dt);
+        }
+
+        const float dbx = incomingCamPos.x - state.baseWorldPos.x;
+        const float dby = incomingCamPos.y - state.baseWorldPos.y;
+        const float dbz = incomingCamPos.z - state.baseWorldPos.z;
+        const float distXZFromBase = std::sqrt(dbx * dbx + dbz * dbz);
+        const float distFromBase   = std::sqrt(dbx * dbx + dby * dby + dbz * dbz);
+
+        // 原版迫击炮地面第三人称环绕相机恒定在 dby ≈ 1.3m..1.8m, distXZ ≈ 2.2m..3.2m 圆周上公转；
+        // 仅当真正升空跟弹（UavCamera，或垂直抬升 > 3.40m，或开火后垂直 > 2.45m 且离底座 > 5.40m）才切入跟弹镜头！
+        const bool recentShotWindow = (state.timeSinceLastShotSec <= 14.0f);
+        const bool prevShellCam = state.inShellCamera;
+        if (!state.inShellCamera) {
+            if (isUavOrProjectileCamera ||
+                dby > 3.40f ||
+                (recentShotWindow && dby > 2.45f && (distXZFromBase > 4.60f || distFromBase > 5.40f)))
+            {
+                state.inShellCamera = true;
+            }
+        } else {
+            if (!isUavOrProjectileCamera && dby < 2.15f && distXZFromBase < 3.90f && distFromBase < 4.50f) {
+                state.inShellCamera = false;
+            }
+        }
+
+        // 地面第一人称期间：跪姿机位与基准朝向围绕炮座随右摇杆（mortarLiveYawRad）实时同步公转！
+        if (!state.inShellCamera && std::isfinite(mortarLiveYawRad)) {
+            state.baseYawRad = mortarLiveYawRad;
+        }
+
+        if (state.inShellCamera != prevShellCam) {
+            triggerBlinkCut();
+        } else if (firedShotThisTick && !state.inShellCamera) {
+            state.postFirePreBlinkTimerSec = 0.14f;
+        }
+
+        stepBlinkTimers();
+    }
+
+    // 寒霜标准 55° 垂直基准正切放大倍率换算：M = tan(27.5°) / tan(zoomFovDeg / 2)
+    // 与《战地 1》配装界面 2.0x / 2.5x / 3.0x / 3.5x / 4.0x / 5.0x / 6.0x / 8.0x / 10.0x 严格一一对应！
+    static inline float ComputeFrostbiteTangentMagnification(
+        float zoomFovDeg,
+        float minMag = 1.0f,
+        float maxMag = 12.0f) noexcept
+    {
+        constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+        const float clampedFov = std::clamp(std::isfinite(zoomFovDeg) ? zoomFovDeg : 55.0f, 3.0f, 65.0f);
+        const float denom = std::tan(0.5f * clampedFov * kDegToRad);
+        if (!(denom > 1e-4f)) return maxMag;
+        const float refTan = std::tan(27.5f * kDegToRad); // 0.52056705f
+        return std::clamp(refTan / denom, minMag, maxMag);
+    }
+
+    // 分类全兵种管状光学倍镜 (Marksman/Sniper/Patrol/Telescopic/Suppressive) vs 机瞄/反射透镜 (Factory/Infantry/Trench/Storm/Optical/Carbine)
+    // vs 战壕潜望镜/战役望远镜（严格排除侦察兵无镜步枪与信号弹 FlareGun！）
+    static inline InfantryOpticsClassification ClassifyInfantryWeaponOptics(
+        bool isFirearmWeapon,
+        bool isOneHandedWeapon,
+        bool isMultiPelletShotgun,
+        int32_t rawWeaponClass,
+        int32_t ammoMagCapacity,
+        const char* assetOrUnlockName,
+        const char* damageGiverName,
+        int32_t zoomSightType,
+        float effectiveZoomFovDeg,
+        bool /*enableBreathControl*/,
+        bool fadeToBlackInZoomTransition,
+        bool allowPeekOverCover,
+        bool /*useDetailedRangeMeterQuery*/,
+        float /*maxRangeMeterDistance*/,
+        bool useWeaponMeshZoom1p = true) noexcept
+    {
+        InfantryOpticsClassification res{};
+        res.sightType = zoomSightType;
+        const float validZoomFov = (std::isfinite(effectiveZoomFovDeg) && effectiveZoomFovDeg >= 3.0f && effectiveZoomFovDeg <= 65.0f)
+            ? effectiveZoomFovDeg
+            : 55.0f;
+        res.zoomFovDeg = validZoomFov;
+
+        const bool isFlareOrLauncher =
+            ContainsAsciiCaseInsensitive(assetOrUnlockName, "flare") ||
+            ContainsAsciiCaseInsensitive(damageGiverName, "flare") ||
+            ContainsAsciiCaseInsensitive(assetOrUnlockName, "mortar") ||
+            ContainsAsciiCaseInsensitive(assetOrUnlockName, "crossbow") ||
+            ContainsAsciiCaseInsensitive(assetOrUnlockName, "grenade") ||
+            ContainsAsciiCaseInsensitive(assetOrUnlockName, "rocket");
+
+        const bool nameIsPeriscope =
+            ContainsAsciiCaseInsensitive(assetOrUnlockName, "periscope") ||
+            ContainsAsciiCaseInsensitive(damageGiverName, "periscope");
+        const bool nameIsBinocular =
+            ContainsAsciiCaseInsensitive(assetOrUnlockName, "binocular") ||
+            ContainsAsciiCaseInsensitive(damageGiverName, "binocular") ||
+            ContainsAsciiCaseInsensitive(assetOrUnlockName, "spottingscope") ||
+            ContainsAsciiCaseInsensitive(damageGiverName, "spottingscope");
+
+        // 严格限定只有真正的战壕潜望镜 (TrenchPeriscope / AllowPeekOverCover) 与战役望远镜 (Binoculars) 进入双筒潜望镜模式，
+        // 彻底剔除信号弹 (FlareGun) 等带测距默认字段的普通配备！
+        const bool isGadgetRangefinder =
+            !isFlareOrLauncher &&
+            rawWeaponClass != 3 /* exclude AT Rocket Gun */ &&
+            (nameIsPeriscope || nameIsBinocular || (!isFirearmWeapon && allowPeekOverCover && ammoMagCapacity <= 0));
+
+        if (isGadgetRangefinder) {
+            res.isTrenchPeriscopeOrBinoculars = true;
+            res.isElevatedTrenchPeriscope = nameIsPeriscope || allowPeekOverCover;
+            const float effFov = (validZoomFov <= 42.0f) ? validZoomFov : 11.5f;
+            res.zoomFovDeg = effFov;
+            res.magnification = ComputeFrostbiteTangentMagnification(effFov, 2.0f, 12.0f);
+            return res;
+        }
+
+        // 全兵种枪械（医疗/支援/侦察/突击）管状高倍镜判定：
+        //   - SightType_Magnifier(2) / SightType_MediumRange(5) / SightType_LongRange(6) -> 管状倍镜触发单眼开镜；
+        //   - SightType_IronSights(3) / SightType_ShortRange(4, "光学瞄具 Optical / 卡宾 Carbine") -> 严格保持 1:1 裸眼举枪瞄准！
+        //   - 决不使用 base SoldierWeaponData::EnableBreathControl（侦察兵步兵/战壕机瞄步枪同样拥有屏息标记）！
+        if (!isFlareOrLauncher && isFirearmWeapon && !isOneHandedWeapon && !isMultiPelletShotgun && rawWeaponClass != 3) {
+            const bool nameForcesIronOrReflex =
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_infantry") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_factory") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_trench") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_storm") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_optical") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_lens") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_reddot") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_carbine") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_lowweight") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_experimental") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_backbored") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_sweeper") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_defensive") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_hunter") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_slug") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_wep_pedersen") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_wep_accuracy") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_wep_stability") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_wep_range") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_irons") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_radiumsights") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_buckhorn") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_peepsight") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_aasight") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_lattey");
+
+            const bool nameIndicatesTubeScope =
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_scope") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_wep_scope") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_bipodscope") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_suppression") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_suppressive") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_sniper") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_marksman") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_patrol") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_telescopic") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_silenced") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_sharpshooter") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_spscope") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_spsilencer") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_wep_long") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_wep_medrange") ||
+                ContainsAsciiCaseInsensitive(assetOrUnlockName, "_splongrange");
+
+            const bool sightIsTelescopic =
+                (zoomSightType == 2 /*SightType_Magnifier*/ ||
+                 zoomSightType == 5 /*SightType_MediumRange*/ ||
+                 zoomSightType == 6 /*SightType_LongRange*/);
+            const bool sightIsIronOrReflex =
+                (zoomSightType == 3 /*SightType_IronSights*/ ||
+                 zoomSightType == 4 /*SightType_ShortRange*/);
+
+            // 在《战地 1》中：机瞄 FOV >= 29.18° (1.0x..2.0x)，2.5x 光学反射透镜 (Optical/Carbine) 最低 FOV 为 23.53°，
+            // 而全兵种管状光学倍镜 (2.5x..10.0x) 均 <= 23.6°（默认 >= 3.0x 均 <= 19.72°），因此 <= 22.8° 物理视场角可直接确认为管状高倍镜！
+            const bool isTubeScope =
+                sightIsTelescopic ||
+                (!sightIsIronOrReflex && !nameForcesIronOrReflex &&
+                 (nameIndicatesTubeScope ||
+                  (validZoomFov <= 22.8f) ||
+                  ((fadeToBlackInZoomTransition || !useWeaponMeshZoom1p) && validZoomFov <= 24.5f)));
+
+            if (isTubeScope) {
+                res.hasMagnifiedRifleScope = true;
+                const float effFov = (validZoomFov <= 38.0f) ? validZoomFov : 14.83f; // 14.83° = 4.0x
+                res.zoomFovDeg = effFov;
+                res.magnification = ComputeFrostbiteTangentMagnification(effFov, 2.0f, 12.0f);
+            }
+        }
+        return res;
+    }
+
+    // 光学倍率转引擎对称渲染半视场角：tan(renderHalfFov) = tan(eyepieceHalfAngle) / magnification
+    // 确保在头显表观半角 eyepieceHalfAngle (步枪镜 ~0.39 rad / 潜望镜 ~0.72 rad) 的目镜窗口内呈现严格 1:1 的 M 倍视网膜角放大率！
+    static inline float ComputeOpticalScopeRenderHalfAngleRad(
+        float eyepieceApparentHalfAngleRad,
+        float magnification) noexcept
+    {
+        const float safeEyeHalf = std::clamp(eyepieceApparentHalfAngleRad, 0.12f, 0.85f);
+        const float safeMag = std::clamp(magnification, 1.0f, 20.0f);
+        return std::atan(std::tan(safeEyeHalf) / safeMag);
+    }
+
+    // Wave 11.3 纯函数：战壕潜望镜 (U_TrPeriscope) / 望远镜 1P 视觉模型绕局部 +Y 轴 180° 偏航翻转
+    //   实机截图与骨骼实锤：U_TrPeriscope 的 Wep_Root(+Z) 朝向玩家目镜端、(-Z) 朝向顶部双物镜端（与普通枪械 +Z=枪口 恰好相差 180°），
+    //   直接套用枪械矩阵会导致目镜朝前、物镜朝自己且右手腕外翻 180°；
+    //   绕局部 +Y 轴旋转 180° (row0 = -row0, row1 = +row1, row2 = -row2, det = +1) 即可令目镜正对玩家、物镜朝向战场且手腕零扭曲，
+    //   同时保持 m_shootSpace / 索敌射线前向不变！
+    static inline DirectX::XMFLOAT4X4 FlipFrostbiteWeaponMatrixYaw180(
+        const DirectX::XMFLOAT4X4& fbMat) noexcept
+    {
+        DirectX::XMFLOAT4X4 out = fbMat;
+        out._11 = -fbMat._11; out._12 = -fbMat._12; out._13 = -fbMat._13; out._14 = 0.0f;
+        out._21 =  fbMat._21; out._22 =  fbMat._22; out._23 =  fbMat._23; out._24 = 0.0f;
+        out._31 = -fbMat._31; out._32 = -fbMat._32; out._33 = -fbMat._33; out._34 = 0.0f;
+        out._41 =  fbMat._41; out._42 =  fbMat._42; out._43 =  fbMat._43; out._44 = 0.0f;
+        return out;
+    }
+
+    // Wave 11.3 纯函数：纯扳机开镜时，按左右眼到瞄准镜光轴 (grip + 8.8cm*up + t*fwd) 的垂直距离就近选择主瞄准眼 (0=左眼, 1=右眼)，
+    //   无任何空间距离拒绝阈值（无论玩家在胸前还是贴腮按下左扳机均 100% 可靠选眼锁存）！
+    static inline uint8_t PickClosestAimingEyeForScope(
+        const DirectX::XMFLOAT3& leftEyePos,
+        const DirectX::XMFLOAT3& rightEyePos,
+        const DirectX::XMFLOAT3& weaponGripPos,
+        const DirectX::XMFLOAT3& weaponForward,
+        const DirectX::XMFLOAT3& weaponUp,
+        uint8_t prevAimingEyeIdx = 1u,
+        bool applyHysteresis = false) noexcept
+    {
+        const float upLen = std::sqrt(
+            weaponUp.x * weaponUp.x +
+            weaponUp.y * weaponUp.y +
+            weaponUp.z * weaponUp.z);
+        const DirectX::XMFLOAT3 up = (std::isfinite(upLen) && upLen > 1e-4f)
+            ? DirectX::XMFLOAT3(weaponUp.x / upLen, weaponUp.y / upLen, weaponUp.z / upLen)
+            : DirectX::XMFLOAT3(0.0f, 1.0f, 0.0f);
+
+        const DirectX::XMFLOAT3 sightOrigin(
+            weaponGripPos.x + up.x * 0.088f,
+            weaponGripPos.y + up.y * 0.088f,
+            weaponGripPos.z + up.z * 0.088f);
+
+        const float fwdLen = std::sqrt(
+            weaponForward.x * weaponForward.x +
+            weaponForward.y * weaponForward.y +
+            weaponForward.z * weaponForward.z);
+        const DirectX::XMFLOAT3 fwd = (std::isfinite(fwdLen) && fwdLen > 1e-4f)
+            ? DirectX::XMFLOAT3(weaponForward.x / fwdLen, weaponForward.y / fwdLen, weaponForward.z / fwdLen)
+            : DirectX::XMFLOAT3(0.0f, 0.0f, -1.0f);
+
+        auto perpDistToAxis = [&](const DirectX::XMFLOAT3& eyePos) noexcept -> float {
+            const float vx = eyePos.x - sightOrigin.x;
+            const float vy = eyePos.y - sightOrigin.y;
+            const float vz = eyePos.z - sightOrigin.z;
+            const float along = vx * fwd.x + vy * fwd.y + vz * fwd.z;
+            const float px = vx - fwd.x * along;
+            const float py = vy - fwd.y * along;
+            const float pz = vz - fwd.z * along;
+            return std::sqrt(px * px + py * py + pz * pz);
+        };
+
+        const float perpL = perpDistToAxis(leftEyePos);
+        const float perpR = perpDistToAxis(rightEyePos);
+        const float biasL = (applyHysteresis && prevAimingEyeIdx == 0u) ? -0.008f : 0.0f;
+        const float biasR = (applyHysteresis && prevAimingEyeIdx == 1u) ? -0.008f : 0.0f;
+        return ((perpL + biasL) < (perpR + biasR)) ? 0u : 1u;
+    }
+
+    // 自动判定玩家将带镜步枪/机枪贴近左眼(0)还是右眼(1)，并结合左扳机/双手自然举枪上眼与迟滞阈值输出单眼开镜激活态
+    static inline bool SelectDominantAimingEyeAndEvaluateScope(
+        const DirectX::XMFLOAT3& leftEyePos,
+        const DirectX::XMFLOAT3& rightEyePos,
+        const DirectX::XMFLOAT3& weaponGripPos,
+        const DirectX::XMFLOAT3& weaponForward,
+        const DirectX::XMFLOAT3& weaponUp,
+        bool leftTriggerHeld,
+        bool wasScopeActive,
+        uint8_t prevAimingEyeIdx,
+        uint8_t& outAimingEyeIdx) noexcept
+    {
+        const float upLen = std::sqrt(
+            weaponUp.x * weaponUp.x +
+            weaponUp.y * weaponUp.y +
+            weaponUp.z * weaponUp.z);
+        const DirectX::XMFLOAT3 up = (std::isfinite(upLen) && upLen > 1e-4f)
+            ? DirectX::XMFLOAT3(weaponUp.x / upLen, weaponUp.y / upLen, weaponUp.z / upLen)
+            : DirectX::XMFLOAT3(0.0f, 1.0f, 0.0f);
+
+        // 一战步枪/轻机枪高位架设管状光学瞄准镜光轴中心约位于主握把上方 8.8cm (~8.5-10cm)
+        const DirectX::XMFLOAT3 sightOrigin(
+            weaponGripPos.x + up.x * 0.088f,
+            weaponGripPos.y + up.y * 0.088f,
+            weaponGripPos.z + up.z * 0.088f);
+
+        const float fwdLen = std::sqrt(
+            weaponForward.x * weaponForward.x +
+            weaponForward.y * weaponForward.y +
+            weaponForward.z * weaponForward.z);
+        const DirectX::XMFLOAT3 fwd = (std::isfinite(fwdLen) && fwdLen > 1e-4f)
+            ? DirectX::XMFLOAT3(weaponForward.x / fwdLen, weaponForward.y / fwdLen, weaponForward.z / fwdLen)
+            : DirectX::XMFLOAT3(0.0f, 0.0f, -1.0f);
+
+        auto evalEye = [&](const DirectX::XMFLOAT3& eyePos, float& outPerpDist, float& outDist3D) noexcept {
+            const float vx = eyePos.x - sightOrigin.x;
+            const float vy = eyePos.y - sightOrigin.y;
+            const float vz = eyePos.z - sightOrigin.z;
+            outDist3D = std::sqrt(vx * vx + vy * vy + vz * vz);
+            const float along = vx * fwd.x + vy * fwd.y + vz * fwd.z;
+            const float px = vx - fwd.x * along;
+            const float py = vy - fwd.y * along;
+            const float pz = vz - fwd.z * along;
+            outPerpDist = std::sqrt(px * px + py * py + pz * pz);
+        };
+
+        float perpL = 99.0f, distL = 99.0f;
+        float perpR = 99.0f, distR = 99.0f;
+        evalEye(leftEyePos, perpL, distL);
+        evalEye(rightEyePos, perpR, distR);
+
+        // 8mm 轴向迟滞防左右眼临界抖动
+        const float biasL = (wasScopeActive && prevAimingEyeIdx == 0) ? -0.008f : 0.0f;
+        const float biasR = (wasScopeActive && prevAimingEyeIdx == 1) ? -0.008f : 0.0f;
+        const uint8_t chosenEye = ((perpL + biasL) < (perpR + biasR)) ? 0u : 1u;
+        outAimingEyeIdx = chosenEye;
+
+        if (!leftTriggerHeld) {
+            return false;
+        }
+
+        const float chosenPerp = (chosenEye == 0u) ? perpL : perpR;
+        const float chosenDist = (chosenEye == 0u) ? distL : distR;
+        const float chosenEyeY = (chosenEye == 0u) ? leftEyePos.y : rightEyePos.y;
+        const float gripBelowEye = chosenEyeY - weaponGripPos.y;
+
+        // 放宽开镜进入垂直轴偏差与握把落差（杜绝自然贴腮举枪或扣左扳机因过紧的径向阈值被误拒），同时放回腰际 (>=0.45m) 干净退镜！
+        const float maxDist3D   = wasScopeActive ? 0.64f : 0.48f;
+        const float maxPerpDist = wasScopeActive ? 0.44f : 0.28f;
+        const float maxDropY    = wasScopeActive ? 0.43f : 0.31f;
+        const float minDropY    = wasScopeActive ? -0.24f : -0.18f;
+
+        return (chosenDist <= maxDist3D) &&
+               (chosenPerp <= maxPerpDist) &&
+               (gripBelowEye >= minDropY) &&
+               (gripBelowEye <= maxDropY);
+    }
+
+    // 构建地平线零滚转稳定的光学物镜世界矩阵（row0=Right, row1=Up, row2=Back=-Forward, row3=LensWorldPos）
+    static inline DirectX::XMFLOAT4X4 BuildHorizonLeveledOpticalCameraMatrix(
+        const DirectX::XMFLOAT3& lensWorldPos,
+        const DirectX::XMFLOAT3& forwardDirWorld,
+        float stereoIpdOffsetMeters = 0.0f) noexcept
+    {
+        using namespace DirectX;
+        XMVECTOR fwd = XMVectorSet(forwardDirWorld.x, forwardDirWorld.y, forwardDirWorld.z, 0.0f);
+        if (XMVectorGetX(XMVector3LengthSq(fwd)) < 1e-6f) {
+            fwd = XMVectorSet(0.0f, 0.0f, -1.0f, 0.0f);
+        } else {
+            fwd = XMVector3Normalize(fwd);
+        }
+
+        const XMVECTOR worldUp = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+        XMVECTOR right = XMVector3Cross(fwd, worldUp);
+        if (XMVectorGetX(XMVector3LengthSq(right)) < 1e-4f) {
+            right = XMVectorSet(1.0f, 0.0f, 0.0f, 0.0f);
+            right = XMVector3Normalize(XMVectorSubtract(right, XMVectorScale(fwd, XMVectorGetX(XMVector3Dot(right, fwd)))));
+        } else {
+            right = XMVector3Normalize(right);
+        }
+        const XMVECTOR up   = XMVector3Normalize(XMVector3Cross(right, fwd));
+        const XMVECTOR back = XMVectorNegate(fwd);
+        const XMVECTOR pos  = XMVectorAdd(
+            XMVectorSet(lensWorldPos.x, lensWorldPos.y, lensWorldPos.z, 1.0f),
+            XMVectorScale(right, stereoIpdOffsetMeters));
+
+        XMFLOAT4X4 out{};
+        XMStoreFloat4x4(&out, XMMATRIX(
+            XMVectorSetW(right, 0.0f),
+            XMVectorSetW(up,    0.0f),
+            XMVectorSetW(back,  0.0f),
+            XMVectorSetW(pos,   1.0f)));
+        return out;
+    }
+
+    // Wave 11.3 纯函数：构造开镜眼 Pass 的 1P 前景相机裁剪矩阵（不动 3D 世界相机，仅将前景相机沿前向 -row2 与上向 +row1 外移 +25.0m，
+    //   使全部 1P 枪身/水冷套筒/拉机柄/手臂几何体落于前景近裁剪面后方被 GPU 硬件完整剔除，裸眼 Pass 原样返回零修改）！
+    static inline DirectX::XMFLOAT4X4 ComputeOpticalForegroundCullCameraMatrix(
+        const DirectX::XMFLOAT4X4& worldCamMat,
+        bool isOpticalPass,
+        float cullShiftMeters = 25.0f) noexcept
+    {
+        DirectX::XMFLOAT4X4 fg = worldCamMat;
+        if (isOpticalPass) {
+            fg._41 += (-fg._31 + fg._21) * cullShiftMeters;
+            fg._42 += (-fg._32 + fg._22) * cullShiftMeters;
+            fg._43 += (-fg._33 + fg._23) * cullShiftMeters;
+        }
+        return fg;
     }
 
 private:

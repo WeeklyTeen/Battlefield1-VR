@@ -5,8 +5,8 @@ use crate::detector::{
     resolve_effective_game_dir,
 };
 use crate::installer::{
-    compute_file_sha256_upper, enforce_profsave_dx11, install_vr_mode_for_dir,
-    remount_existing_vr_sandbox, upsert_managed_user_cfg_for_host,
+    compute_file_sha256_upper, disarm_ea_igo_shared_memory_best_effort, enforce_profsave_dx11,
+    install_vr_mode_for_dir, remount_existing_vr_sandbox, upsert_managed_user_cfg_for_host,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -1801,6 +1801,8 @@ pub fn launch_offline_mp_vr_now() -> Result<OfflineMpStatus, String> {
             "当前 VR 沙盒中缺少 BF1OFFLINE.exe，请先下载或导入离线多人扩展包。".to_string(),
         );
     }
+
+    let _ = disarm_ea_igo_shared_memory_best_effort();
 
     Command::new(&offline_exe)
         .current_dir(&launch_dir)

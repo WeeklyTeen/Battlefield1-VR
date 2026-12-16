@@ -30,6 +30,11 @@ struct ScreenPixelPoint {
     int y = 0;
 };
 
+struct FittedClientSize {
+    int width = 1280;
+    int height = 720;
+};
+
 // Build a PlanarQuadFrame from an OpenXR quad pose (local +X right, +Y up, +Z facing viewer).
 inline PlanarQuadFrame MakePlanarQuadFromPose(
     const XrPosef& quadPose,
@@ -185,6 +190,107 @@ inline ScreenPixelPoint ProjectUvToClampedWindowPixel(
         std::clamp(rawX, minX, maxX),
         std::clamp(rawY, minY, maxY)
     };
+}
+
+// Compute an even-pixel CinemaFlat client resolution that fits strictly inside the monitor's
+// DPI-virtualized work area (preventing 4K / 150%-DPI or 4232x4232 SteamVR windows from overflowing
+// the desktop where Win32 SetCursorPos cannot reach bottom-right UI buttons like DEPLOY).
+inline FittedClientSize ComputeFittedCinemaClientSize(
+    int maxAvailClientW,
+    int maxAvailClientH,
+    int preferredClientW,
+    int preferredClientH) noexcept
+{
+    const int availW = (std::max)(320, maxAvailClientW) & ~1;
+    const int availH = (std::max)(240, maxAvailClientH) & ~1;
+
+    // Preserve user's desktop client size untouched if it already fits inside the work area
+    // and has a normal non-square desktop aspect ratio (>= 1.18, excluding 1:1 SteamVR targets).
+    if (preferredClientW >= 320 && preferredClientH >= 240 &&
+        preferredClientW <= availW && preferredClientH <= availH)
+    {
+        const float prefAspect = static_cast<float>(preferredClientW) / static_cast<float>(preferredClientH);
+        if (prefAspect >= 1.18f && prefAspect <= 3.60f) {
+            return FittedClientSize{ preferredClientW & ~1, preferredClientH & ~1 };
+        }
+    }
+
+    float aspect = 16.0f / 9.0f;
+    if (preferredClientW >= 320 && preferredClientH >= 240) {
+        const float rawAspect = static_cast<float>(preferredClientW) / static_cast<float>(preferredClientH);
+        if (rawAspect >= 1.18f && rawAspect <= 3.60f) {
+            aspect = rawAspect;
+        }
+    }
+
+    int fitW = availW;
+    int fitH = static_cast<int>(std::floor(static_cast<float>(fitW) / aspect));
+    if (fitH > availH) {
+        fitH = availH;
+        fitW = static_cast<int>(std::floor(static_cast<float>(fitH) * aspect));
+    }
+
+    fitW = std::clamp(fitW & ~1, 320, availW);
+    fitH = std::clamp(fitH & ~1, 240, availH);
+    return FittedClientSize{ fitW, fitH };
+}
+
+// Anti-jitter laser cursor gate: suppresses continuous SetCursorPos writes while the controller rests
+// (so gamepad button navigation focus is never stolen), waking immediately on intentional laser motion or trigger click.
+inline bool ShouldUpdateLaserMouseCursor(
+    bool hasAnchoredUv,
+    float anchoredU,
+    float anchoredV,
+    float currentU,
+    float currentV,
+    bool triggerActiveOrEdge,
+    float passiveDeadbandUv = 0.0038f) noexcept
+{
+    if (triggerActiveOrEdge) {
+        return true;
+    }
+    if (!hasAnchoredUv) {
+        return false;
+    }
+    const float du = currentU - anchoredU;
+    const float dv = currentV - anchoredV;
+    const float thresh = (std::max)(0.0f, passiveDeadbandUv);
+    return (du * du + dv * dv) >= (thresh * thresh);
+}
+
+// Dominant-axis cardinal direction classifier for CinemaFlat menu D-Pad stepping:
+//   0 = None, 1 = Up (+Y), 2 = Down (-Y), 3 = Left (-X), 4 = Right (+X)
+// Uses engage/release hysteresis and dominant-axis selection so diagonal stick pushes never double-step.
+inline int ClassifyDominantCardinalStick(
+    float stickX,
+    float stickY,
+    int prevDir = 0,
+    float engageThreshold = 0.55f,
+    float releaseThreshold = 0.35f) noexcept
+{
+    if (!std::isfinite(stickX) || !std::isfinite(stickY)) {
+        return 0;
+    }
+    const float ax = std::fabs(stickX);
+    const float ay = std::fabs(stickY);
+
+    if (prevDir != 0) {
+        switch (prevDir) {
+        case 1: if (stickY >  releaseThreshold && ay >= ax * 0.80f) return 1; break;
+        case 2: if (stickY < -releaseThreshold && ay >= ax * 0.80f) return 2; break;
+        case 3: if (stickX < -releaseThreshold && ax >= ay * 0.80f) return 3; break;
+        case 4: if (stickX >  releaseThreshold && ax >= ay * 0.80f) return 4; break;
+        default: break;
+        }
+    }
+
+    if (ax < engageThreshold && ay < engageThreshold) {
+        return 0;
+    }
+    if (ay >= ax) {
+        return (stickY >= 0.0f) ? 1 : 2;
+    }
+    return (stickX >= 0.0f) ? 4 : 3;
 }
 
 } // namespace bf1vr::input

@@ -1,4 +1,8 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include "VRInputMapper.hpp"
+#include "../bf1/FrostbiteWeaponBridge.hpp"
 #include "../math/XrMath.hpp"
 
 #include <DirectXMath.h>
@@ -86,6 +90,9 @@ void VRInputMapper::Reset() {
     m_rightGripHeldSeconds = 0.0f;
     m_rightGripVehicleExitTriggered = false;
     m_rightGripStartedInFaceMask = false;
+    m_rightGripStartedInChest = false;
+    m_rightChestStickLatched = false;
+    m_rightChestGadgetSelected = false;
     m_rightGripStartedInWorld = false;
     m_rightPickupHapticFired = false;
     m_leftGripDown = false;
@@ -102,6 +109,10 @@ void VRInputMapper::Reset() {
     m_spotLatched = false;
     m_prevAButton = false;
     m_xDebugComboLatched = false;
+    m_sniperScopeActive = false;
+    m_periscopeScopeActive = false;
+    m_lastAimingEyeIdx = 1;
+    m_periscopeSpotCooldownSec = 0.0f;
     m_l3State = HoldButtonState{};
     m_r3State = HoldButtonState{};
     m_xState = HoldButtonState{};
@@ -428,11 +439,11 @@ BodyZone VRInputMapper::ClassifyRightGripBodyZone(const XrPosef& hmdPose, const 
 
     // 2. Right Shoulder Zone (widened slightly for PICO 4 inside-out tracking):
     //    behind / above right shoulder -> SwitchPrimaryWeapon ('1')
-    //    Keep zero overlap with Chest (y <= -0.15 && fwd >= 0.02).
-    if (x >= 0.06f && x <= 0.62f &&
-        y >= -0.24f && y <= 0.42f &&
+    //    Keep clean separation from sternum/pectoral Chest zone (even when controller is pressed flat against chest under HMD).
+    if (x >= 0.08f && x <= 0.62f &&
+        y >= -0.22f && y <= 0.42f &&
         fwd >= -0.52f &&
-        ((y > -0.15f && fwd <= 0.06f) || fwd <= 0.02f))
+        ((y > -0.14f && fwd <= 0.06f) || fwd <= -0.10f || (x >= 0.28f && fwd <= 0.02f)))
     {
         return BodyZone::RightShoulder;
     }
@@ -447,10 +458,11 @@ BodyZone VRInputMapper::ClassifyRightGripBodyZone(const XrPosef& hmdPose, const 
         return (x < 0.0f) ? BodyZone::LeftHipHolster : BodyZone::RightHipHolster;
     }
 
-    // 4. Chest Zone: -0.15m..-0.44m below HMD, in front of torso -> Grenade / Gadget 1 / Gadget 2
-    if (y <= -0.15f && y >= -0.44f &&
-        std::abs(x) <= 0.30f &&
-        fwd >= 0.02f && fwd <= 0.36f)
+    // 4. Chest Zone: -0.14m..-0.48m below HMD, in front of torso (fwd down to -0.09m accounts for HMD lenses
+    //    projecting ~8-11cm ahead of the sternum when pressing controller directly against chest) -> Grenade / Gadget 1 / Gadget 2
+    if (y <= -0.14f && y >= -0.48f &&
+        std::abs(x) <= 0.34f &&
+        fwd >= -0.09f && fwd <= 0.40f)
     {
         return BodyZone::Chest;
     }
@@ -641,7 +653,10 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
     const bool leftHandValid  = input.leftHandPose.isActive  && input.leftHandPose.isPoseValid;
     const bool rightWeaponValid = rightAimValid || rightGripValid;
 
-    const float mountedExtraPitchDeg = (input.inMountedWeapon && !input.isMountedWeaponDamped)
+    // Handheld weapons and Trench Periscope / Binoculars share the natural pistol/handgun grip
+    // posture (0.0 deg extra pitch on top of kDefaultNaturalBarrelPitchDeg = -45.0 deg), keeping
+    // the periscope optical axis horizontal, its twin green masts vertical, and 1P wrist untwisted.
+    const float extraWeaponPitchDeg = (input.inMountedWeapon && !input.isMountedWeaponDamped)
         ? safeCfg.mountedWeaponPitchOffsetDeg
         : 0.0f;
 
@@ -651,7 +666,7 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
             input.rightHandPose,
             input.rightAimPose,
             safeCfg,
-            mountedExtraPitchDeg);
+            extraWeaponPitchDeg);
     }
 
     // =========================================================================
@@ -703,10 +718,12 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
     out.fireHeld = m_fireDown;
     out.fireJustPressed = (m_fireDown && !prevFire);
 
+    const bool prevStabilizeAim = m_stabilizeAimDown;
     m_stabilizeAimDown = m_stabilizeAimDown
         ? (input.leftInput.trigger >= kTriggerReleaseThreshold)
         : (input.leftInput.trigger > kTriggerPressThreshold);
     out.stabilizeAimHeld = m_stabilizeAimDown;
+    const bool leftTriggerJustPressed = (m_stabilizeAimDown && !prevStabilizeAim);
 
     if (m_stabilizeAimDown) {
         if (input.inMountedWeapon) {
@@ -727,7 +744,7 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
             out.engineSecondaryUseHeld = false;
         } else {
             out.opticalScopeActive = false;
-            out.virtualGunstockActive = false;
+            out.virtualGunstockActive = !input.inVehicleOrTurret && !input.isOneHandedWeapon;
             out.engineSecondaryUseHeld = true;
         }
     } else {
@@ -740,6 +757,15 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
     // 3. Two-Handed Foregrip State Machine, One-Handed Weight Inertia & Virtual Gunstock
     // =========================================================================
     const bool bothHandsValid = rightWeaponValid && leftHandValid;
+    // Disable rifle foregrip (leftPos - rightPos) on Trench Periscope so two side-by-side hands never twist aim 90 deg sideways
+    const bool effectiveAllowForegrip = input.allowTwoHandedForegrip && !input.isTrenchPeriscopeOrBinoculars;
+    const XrVector3f& rightPalmPos = rightGripValid ? input.rightHandPose.pose.position : input.rightAimPose.pose.position;
+    const bool periscopeTwoHandStabilize =
+        !input.inMountedWeapon &&
+        input.isTrenchPeriscopeOrBinoculars &&
+        bothHandsValid &&
+        (input.leftInput.grip > 0.50f) &&
+        (Distance3(input.leftHandPose.pose.position, rightPalmPos) <= 0.42f);
 
     const XrVector3f foregripAnchor = input.hasForegripAnchor
         ? input.foregripAnchorPos
@@ -757,7 +783,7 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
         // tripod spade-grips are reported explicitly via mountedLeftGripHeld / mountedRightGripHeld.
         m_isTwoHandedGripping = false;
     } else if (!m_isTwoHandedGripping) {
-        if (input.allowTwoHandedForegrip &&
+        if (effectiveAllowForegrip &&
             bothHandsValid &&
             input.leftInput.grip > kForegripGrabThreshold &&
             distToForegrip <= safeCfg.foregripSnapRadiusMeters)
@@ -767,7 +793,7 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
     } else {
         // Never force-detach by distance while Left Grip stays held — release ONLY on
         // Left Grip release (< 0.35), weapon switch to 1H, or tracking loss.
-        if (!input.allowTwoHandedForegrip ||
+        if (!effectiveAllowForegrip ||
             !bothHandsValid ||
             input.leftInput.grip < kForegripReleaseThreshold)
         {
@@ -780,7 +806,7 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
     out.foregrip.releaseEvent = (wasTwoHanded && !m_isTwoHandedGripping);
     out.foregrip.showProximityHintRing =
         !input.inMountedWeapon &&
-        input.allowTwoHandedForegrip &&
+        effectiveAllowForegrip &&
         bothHandsValid &&
         !m_isTwoHandedGripping &&
         (distToForegrip <= safeCfg.foregripHintRadiusMeters);
@@ -789,6 +815,96 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
         EmitHaptic(xr::WeaponHapticKind::ForegripSnap);
     } else if (out.foregrip.releaseEvent) {
         EmitHaptic(xr::WeaponHapticKind::ForegripRelease);
+    }
+
+    // Wave 11.3: Pure trigger-gated optical scope activation (zero proximity auto-open):
+    //   - Trench Periscope / Binoculars: hold EITHER Left Trigger OR Right Trigger to enter dual-tube view;
+    //   - All Magnified Firearm Scopes: require Two-Handed Gripping + Left Trigger held to enter single-eye scope view.
+    // Evaluated BEFORE weapon pose smoothing so high-magnification angular damping locks 100% coaxially onto BOTH
+    // FrostbiteGameRendererHook's optical lens camera AND ClientWeapon::m_shootSpace!
+    if (m_periscopeSpotCooldownSec > 0.0f) {
+        m_periscopeSpotCooldownSec = std::max(0.0f, m_periscopeSpotCooldownSec - dt);
+    }
+    if (!input.inMountedWeapon && !input.inPauseMenu && !input.isWeaponReloading && rightWeaponValid) {
+        if (input.isTrenchPeriscopeOrBinoculars) {
+            m_sniperScopeActive = false;
+            m_periscopeScopeActive = (out.stabilizeAimHeld || out.fireHeld);
+            out.engineSecondaryUseHeld = false; // Never trigger vanilla 2D FadeToBlack overlay
+            if (m_periscopeScopeActive) {
+                out.infantryOpticalEyeMask = 3u;
+                out.virtualGunstockActive = true;
+                out.autoSprintHeld = false;
+                if ((out.fireJustPressed || leftTriggerJustPressed) && m_periscopeSpotCooldownSec <= 0.0f) {
+                    EmitAction(GameplayAction::SpotTarget);
+                    m_periscopeSpotCooldownSec = 0.20f;
+                }
+            }
+        } else if (input.hasMagnifiedRifleScope) {
+            m_periscopeScopeActive = false;
+            const bool wantRifleScope = m_isTwoHandedGripping && bothHandsValid && out.stabilizeAimHeld;
+            uint8_t chosenEye = m_lastAimingEyeIdx;
+            if (wantRifleScope && (input.hmdPoseValid || input.hasStereoEyePoses)) {
+                XrVector3f rawCheckFwd = RotateVecByQuat(rawRightWeaponPose.orientation, XrVector3f{ 0.0f, 0.0f, -1.0f });
+                XrVector3f rawCheckUp  = RotateVecByQuat(rawRightWeaponPose.orientation, XrVector3f{ 0.0f, 1.0f,  0.0f });
+                XrVector3f tmpFwd{}, tmpUp{}, tmpRight{};
+                XrQuaternionf tmpQuat{};
+                if (ComputeTwoHandedBasis(rawRightWeaponPose, input.leftHandPose.pose.position, tmpFwd, tmpUp, tmpRight, tmpQuat)) {
+                    rawCheckFwd = tmpFwd;
+                    rawCheckUp  = tmpUp;
+                }
+
+                XrVector3f lEye = input.leftEyeStagePos;
+                XrVector3f rEye = input.rightEyeStagePos;
+                if (!input.hasStereoEyePoses) {
+                    const XrVector3f hmdRight = input.hmdPoseValid
+                        ? RotateVecByQuat(input.hmdPose.orientation, XrVector3f{ 1.0f, 0.0f, 0.0f })
+                        : XrVector3f{ 1.0f, 0.0f, 0.0f };
+                    lEye = XrVector3f{
+                        input.hmdPose.position.x - hmdRight.x * 0.032f,
+                        input.hmdPose.position.y - hmdRight.y * 0.032f,
+                        input.hmdPose.position.z - hmdRight.z * 0.032f
+                    };
+                    rEye = XrVector3f{
+                        input.hmdPose.position.x + hmdRight.x * 0.032f,
+                        input.hmdPose.position.y + hmdRight.y * 0.032f,
+                        input.hmdPose.position.z + hmdRight.z * 0.032f
+                    };
+                }
+
+                chosenEye = bf1::FrostbiteWeaponBridge::PickClosestAimingEyeForScope(
+                    XMFLOAT3(lEye.x, lEye.y, lEye.z),
+                    XMFLOAT3(rEye.x, rEye.y, rEye.z),
+                    XMFLOAT3(rawRightWeaponPose.position.x, rawRightWeaponPose.position.y, rawRightWeaponPose.position.z),
+                    XMFLOAT3(rawCheckFwd.x, rawCheckFwd.y, rawCheckFwd.z),
+                    XMFLOAT3(rawCheckUp.x, rawCheckUp.y, rawCheckUp.z),
+                    m_lastAimingEyeIdx,
+                    m_sniperScopeActive);
+            }
+            m_lastAimingEyeIdx = chosenEye;
+            m_sniperScopeActive = wantRifleScope;
+            out.dominantAimingEyeIndex = chosenEye;
+            if (m_sniperScopeActive) {
+                out.infantryOpticalEyeMask = (chosenEye == 0u) ? 1u : 2u;
+                out.sniperBreathHoldActive = (rawLeftStickLen < 0.25f);
+                out.virtualGunstockActive = true;
+                out.engineSecondaryUseHeld = false;
+                out.autoSprintHeld = false;
+            }
+        } else {
+            m_sniperScopeActive = false;
+            m_periscopeScopeActive = false;
+        }
+    } else {
+        m_sniperScopeActive = false;
+        m_periscopeScopeActive = false;
+    }
+
+    const bool highMagOpticalSmoothing = (out.infantryOpticalEyeMask != 0u);
+    float highMagRotHz = highMagOpticalSmoothing
+        ? std::clamp(22.0f / std::clamp(input.opticalMagnification, 2.0f, 12.0f), 3.2f, 7.5f)
+        : 1e6f;
+    if (highMagOpticalSmoothing && periscopeTwoHandStabilize) {
+        highMagRotHz *= 0.65f;
     }
 
     // Apply frame-rate-independent exponential inertia smoothing (one-handed long-gun weight)
@@ -812,8 +928,8 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
                 !m_isTwoHandedGripping &&
                 (safeCfg.oneHandedWeightDamping > 0.001f);
             const bool applyVirtualGunstock =
-                out.virtualGunstockActive &&
-                (safeCfg.virtualGunstockStrength > 0.001f);
+                (out.virtualGunstockActive && (safeCfg.virtualGunstockStrength > 0.001f)) ||
+                highMagOpticalSmoothing;
 
             if (!applyWeightDamping && !applyVirtualGunstock) {
                 // 1:1 tracking (pistols, two-handed gripping without virtual gunstock, or damping=0)
@@ -828,10 +944,14 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
                     rotHz = std::min(rotHz, 13.5f / mass);
                     posHz = std::min(posHz, 22.0f / mass);
                 }
-                if (applyVirtualGunstock) {
+                if (out.virtualGunstockActive && safeCfg.virtualGunstockStrength > 0.001f) {
                     const float strength = safeCfg.virtualGunstockStrength;
                     rotHz = std::min(rotHz, 45.0f - 34.0f * strength);
                     posHz = std::min(posHz, 50.0f - 36.0f * strength);
+                }
+                if (highMagOpticalSmoothing) {
+                    rotHz = std::min(rotHz, highMagRotHz);
+                    posHz = std::min(posHz, 16.0f);
                 }
 
                 const float alphaRot = (dt > 0.0f) ? (1.0f - std::exp(-rotHz * dt)) : 1.0f;
@@ -859,12 +979,17 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
                 rawRight,
                 rawTwoHandedQuat))
         {
-            if (out.virtualGunstockActive && safeCfg.virtualGunstockStrength > 0.001f) {
+            if ((out.virtualGunstockActive && safeCfg.virtualGunstockStrength > 0.001f) || highMagOpticalSmoothing) {
                 if (!m_hasSmoothedTwoHandedRot) {
                     m_smoothedTwoHandedRot = rawTwoHandedQuat;
                     m_hasSmoothedTwoHandedRot = true;
                 } else {
-                    const float gsRotHz = 45.0f - 34.0f * safeCfg.virtualGunstockStrength;
+                    float gsRotHz = (safeCfg.virtualGunstockStrength > 0.001f)
+                        ? (45.0f - 34.0f * safeCfg.virtualGunstockStrength)
+                        : 1e6f;
+                    if (highMagOpticalSmoothing) {
+                        gsRotHz = std::min(gsRotHz, highMagRotHz);
+                    }
                     const float alphaRot = (dt > 0.0f) ? (1.0f - std::exp(-gsRotHz * dt)) : 1.0f;
                     m_smoothedTwoHandedRot = SlerpQuatShortestArc(m_smoothedTwoHandedRot, rawTwoHandedQuat, alphaRot);
                 }
@@ -937,6 +1062,9 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
 
     if (effectiveInVehicleOrTurret) {
         m_rightChestGrenadeArmed = false;
+        m_rightGripStartedInChest = false;
+        m_rightChestStickLatched = false;
+        m_rightChestGadgetSelected = false;
         m_leftChestGrenadeArmed = false;
         m_rightGripStartedInWorld = false;
         m_rightPickupHapticFired = false;
@@ -951,6 +1079,9 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
         m_rightGripHeldSeconds = dt;
         m_rightGripVehicleExitTriggered = false;
         m_rightGripStartedInFaceMask = (out.currentRightHandZone == BodyZone::FaceMask);
+        m_rightGripStartedInChest = (out.currentRightHandZone == BodyZone::Chest);
+        m_rightChestStickLatched = false;
+        m_rightChestGadgetSelected = false;
         m_rightGripStartedInWorld = false;
         m_rightPickupHapticFired = false;
 
@@ -977,12 +1108,18 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
                     EmitAction(GameplayAction::EquipGadget1);
                     out.bodyZoneSelectEvent = true;
                     EmitHaptic(xr::WeaponHapticKind::BodyZoneSelect);
+                    m_rightChestGadgetSelected = true;
+                    m_rightChestStickLatched = true;
+                    m_rightChestGrenadeArmed = false;
                 } else if (input.rightInput.thumbstick.y < -kStickZoneAxisThreshold) {
                     EmitAction(GameplayAction::EquipGadget2);
                     out.bodyZoneSelectEvent = true;
                     EmitHaptic(xr::WeaponHapticKind::BodyZoneSelect);
+                    m_rightChestGadgetSelected = true;
+                    m_rightChestStickLatched = true;
+                    m_rightChestGrenadeArmed = false;
                 } else if (input.hmdPoseValid && rightWeaponValid) {
-                    // Wave 5: Arm Right-Hand Chest Grenade (body-local anchor prevents false throw while walking)
+                    // Wave 5: Arm Right-Hand Chest Grenade (canceled automatically if Right Stick selects Gadget 1/2 while held)
                     m_rightChestGrenadeArmed = true;
                     m_rightChestGrabBodyLocal = WorldToBodyLocal(input.hmdPose, bodyZoneHandPos);
                     EmitHaptic(xr::WeaponHapticKind::BodyZoneHover);
@@ -1004,7 +1141,35 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
         // Right Grip NEVER triggers ExitVehicle (short-tap in FaceMask toggles GasMask on release).
     } else if (rightGripNow && m_rightGripDown) {
         m_rightGripHeldSeconds += dt;
-        if (!effectiveInVehicleOrTurret && m_rightChestGrenadeArmed) {
+        const bool inChestChordContext =
+            !effectiveInVehicleOrTurret &&
+            (m_rightGripStartedInChest || out.currentRightHandZone == BodyZone::Chest);
+        if (inChestChordContext) {
+            const float chestStickY = input.rightInput.thumbstick.y;
+            if (!m_rightChestStickLatched && chestStickY > kStickZoneAxisThreshold) {
+                EmitAction(GameplayAction::EquipGadget1);
+                out.bodyZoneSelectEvent = true;
+                EmitHaptic(xr::WeaponHapticKind::BodyZoneSelect);
+                m_rightGripStartedInChest = true;
+                m_rightChestGadgetSelected = true;
+                m_rightChestStickLatched = true;
+                m_rightChestGrenadeArmed = false;
+                m_rightGripStartedInWorld = false;
+            } else if (!m_rightChestStickLatched && chestStickY < -kStickZoneAxisThreshold) {
+                EmitAction(GameplayAction::EquipGadget2);
+                out.bodyZoneSelectEvent = true;
+                EmitHaptic(xr::WeaponHapticKind::BodyZoneSelect);
+                m_rightGripStartedInChest = true;
+                m_rightChestGadgetSelected = true;
+                m_rightChestStickLatched = true;
+                m_rightChestGrenadeArmed = false;
+                m_rightGripStartedInWorld = false;
+            } else if (m_rightChestStickLatched && std::abs(chestStickY) < kStickZoneResetThreshold) {
+                m_rightChestStickLatched = false;
+            }
+        }
+
+        if (!effectiveInVehicleOrTurret && m_rightChestGrenadeArmed && !m_rightChestGadgetSelected) {
             if (input.hmdPoseValid && rightWeaponValid) {
                 const XrVector3f curLocal = WorldToBodyLocal(input.hmdPose, bodyZoneHandPos);
                 if (Distance3(curLocal, m_rightChestGrabBodyLocal) >= safeCfg.chestGrenadePullDistanceMeters) {
@@ -1038,6 +1203,9 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
         }
         // Releasing Right Grip before crossing pull distance silently cancels chest grenade.
         m_rightChestGrenadeArmed = false;
+        m_rightGripStartedInChest = false;
+        m_rightChestStickLatched = false;
+        m_rightChestGadgetSelected = false;
         m_rightGripDown = false;
         m_rightGripHeldSeconds = 0.0f;
         m_rightGripVehicleExitTriggered = false;
@@ -1047,7 +1215,7 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
     }
 
     // --- 4b. Free Left Hand Chest Pull-Away Grenade & WorldPointing Weapon Pickup Hold ---
-    if (m_isTwoHandedGripping) {
+    if (m_isTwoHandedGripping || periscopeTwoHandStabilize) {
         m_leftChestGrenadeArmed = false;
         m_leftGripStartedInWorld = false;
         m_leftGripHeldSeconds = 0.0f;
@@ -1112,7 +1280,7 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
 
     // Wave 5.2: 0.00s immediate pre-alignment hand output (0=None, 1=Right, 2=Left; prefer free Left if both held)
     if (!effectiveInVehicleOrTurret) {
-        if (leftGripNow && m_leftGripStartedInWorld && !m_isTwoHandedGripping && !m_leftChestGrenadeArmed) {
+        if (leftGripNow && m_leftGripStartedInWorld && !m_isTwoHandedGripping && !periscopeTwoHandStabilize && !m_leftChestGrenadeArmed) {
             out.worldPickupPreAlignHand = 2;
         } else if (rightGripNow && m_rightGripStartedInWorld && !m_rightChestGrenadeArmed) {
             out.worldPickupPreAlignHand = 1;
@@ -1152,9 +1320,15 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
     } else {
         out.turretAimStick = XrVector2f{ 0.0f, 0.0f };
 
+        const bool suppressSnapForChestGadget =
+            !effectiveInVehicleOrTurret &&
+            m_rightGripDown &&
+            (m_rightGripStartedInChest || out.currentRightHandZone == BodyZone::Chest) &&
+            (std::abs(rStickY) > 0.30f);
+
         // In DirectXMath right-handed +Y-up space, (0,0,-1) * RotY(theta) = (-sin(theta), 0, -cos(theta)):
         // negative theta turns clockwise toward +X (RIGHT); positive theta turns CCW toward -X (LEFT).
-        if (!m_snapTurnLatched) {
+        if (!m_snapTurnLatched && !suppressSnapForChestGadget) {
             if (std::abs(rStickX) > kSnapTurnEngageThreshold) {
                 const float sign = (rStickX > 0.0f) ? -1.0f : 1.0f;
                 out.snapTurnDeltaDegrees = sign * safeCfg.snapTurnDegrees;
@@ -1165,7 +1339,8 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
             m_snapTurnLatched = false;
         }
 
-        if (!m_rightGripDown) {
+        const bool inChestZone = (!effectiveInVehicleOrTurret && out.currentRightHandZone == BodyZone::Chest);
+        if (!m_rightGripDown && !inChestZone) {
             if (!m_spotLatched && rStickY > kSpotEngageThreshold) {
                 EmitAction(GameplayAction::SpotTarget);
                 m_spotLatched = true;

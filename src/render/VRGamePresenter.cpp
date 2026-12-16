@@ -2,6 +2,7 @@
 #include <d3d11_4.h>
 #include "../bf1/FrostbiteRenderView.hpp"
 #include "../bf1/FrostbiteTypeProbe.hpp"
+#include "../input/CinemaLaserMath.hpp"
 #include "../module/Logger.hpp"
 
 #include <d3dcompiler.h>
@@ -27,7 +28,9 @@ cbuffer ScreenConstantBuffer : register(b0)
 {
     row_major matrix ModelViewProjection;
     float4 UvScaleOffset;   // (scaleU, scaleV, offsetU, offsetV)
-    float4 BorderControl;   // x > 0.5 -> draw Cinema cyan frame border; 0.0 -> clean DirectHMD fullscreen blit
+    float4 BorderControl;   // x: 0=normal blit, 1=optical eyecup+reticle, 2=3D Circular Mortar Map; y=tanEyepieceHalf; z=reticleStyle (1=Sniper, 2=Periscope); w=mag
+    float4 EyeFovTangents;  // (tanLeft, tanRight, tanUp, tanDown) of current OpenXR eyeView.fov
+    float4 ScopeTransform;  // (centerTanX, centerTanY, cosRoll, sinRoll)
 };
 
 Texture2D g_texture : register(t0);
@@ -41,21 +44,155 @@ struct VS_INPUT
 
 struct PS_INPUT
 {
-    float4 pos : SV_POSITION;
-    float2 uv  : TEXCOORD0;
+    float4 pos   : SV_POSITION;
+    float2 uv    : TEXCOORD0;
+    float2 rawUv : TEXCOORD1;
 };
 
 PS_INPUT VSMain(VS_INPUT input)
 {
     PS_INPUT output;
-    output.pos = mul(float4(input.pos, 1.0f), ModelViewProjection);
-    output.uv  = input.uv * UvScaleOffset.xy + UvScaleOffset.zw;
+    output.pos   = mul(float4(input.pos, 1.0f), ModelViewProjection);
+    output.uv    = input.uv * UvScaleOffset.xy + UvScaleOffset.zw;
+    output.rawUv = input.uv;
     return output;
 }
 
 float4 PSMain(PS_INPUT input) : SV_TARGET
 {
-    return g_texture.Sample(g_sampler, input.uv);
+    if (BorderControl.x < 0.5f)
+    {
+        return g_texture.Sample(g_sampler, input.uv);
+    }
+
+    // Mode 1: Horizon-Locked Floating Optical Eyepiece + 100% Light-Tight Black Eyecup + Etched Sniper / Dual-Tube Periscope Reticle
+    if (BorderControl.x < 1.5f)
+    {
+        float tanX   = lerp(EyeFovTangents.x, EyeFovTangents.y, input.rawUv.x);
+        float tanY   = lerp(EyeFovTangents.z, EyeFovTangents.w, input.rawUv.y);
+        float tanR   = max(BorderControl.y, 0.05f);
+        float dx     = tanX - ScopeTransform.x;
+        float dy     = tanY - ScopeTransform.y;
+        // Counter-rotate head roll so localY is 100% locked to real-world gravity Up (+Y) and localX is locked to the real horizon!
+        float localX = dx * ScopeTransform.z - dy * ScopeTransform.w;
+        float localY = dx * ScopeTransform.w + dy * ScopeTransform.z;
+        float2 e     = float2(localX, localY) / tanR;
+
+        float r        = 0.0f;
+        float2 scopeUv = float2(0.5f, 0.5f);
+        float rimMask  = 1.0f;
+        float glassVig = 1.0f;
+
+        if (BorderControl.z < 1.5f)
+        {
+            r = length(e);
+            if (r > 1.0f)
+            {
+                return float4(0.0f, 0.0f, 0.0f, 1.0f);
+            }
+            scopeUv  = float2(0.5f + 0.5f * e.x, 0.5f - 0.5f * e.y);
+            rimMask  = smoothstep(1.000f, 0.962f, r);
+            glassVig = 0.88f + 0.12f * smoothstep(0.95f, 0.32f, r);
+        }
+        else
+        {
+            // Dual-Tube Binocular Figure-8 Aperture: overlapping left & right barrels at (-0.21, 0) and (+0.21, 0), radius 0.79
+            // (0.21 + 0.79 == 1.00 so clear binocular field spans full e.x in [-1, +1] -> ~85-88% of HMD width
+            //  with crisp black eyecup framing only at outer screen edges and zero saturate(scopeUv) edge smearing!)
+            float rLeft  = length(e - float2(-0.21f, 0.0f)) / 0.79f;
+            float rRight = length(e - float2( 0.21f, 0.0f)) / 0.79f;
+            r = min(rLeft, rRight);
+            if (r > 1.0f)
+            {
+                return float4(0.0f, 0.0f, 0.0f, 1.0f);
+            }
+            scopeUv  = float2(0.5f + 0.5f * e.x, 0.5f - 0.5f * e.y);
+            rimMask  = smoothstep(1.000f, 0.960f, r);
+            glassVig = 0.90f + 0.10f * smoothstep(0.95f, 0.30f, r);
+        }
+
+        float3 sceneCol = g_texture.Sample(g_sampler, saturate(scopeUv)).rgb;
+        sceneCol *= (rimMask * glassVig);
+
+        float ax = abs(e.x);
+        float ay = abs(e.y);
+        float coreMask = 0.0f;
+        float haloMask = 0.0f;
+
+        if (BorderControl.z < 1.5f)
+        {
+            // WWI German #4 + Mil-Dot Sniper Reticle (open upper hemisphere, bold outer 3-6-9 posts, fine center cross)
+            float fineH = (1.0f - smoothstep(0.0014f, 0.0028f, ay)) * step(ax, 0.96f);
+            float fineV = (1.0f - smoothstep(0.0014f, 0.0028f, ax)) * step(e.y, 0.42f) * step(-0.96f, e.y);
+            float postH = (1.0f - smoothstep(0.0056f, 0.0076f, ay)) * smoothstep(0.33f, 0.35f, ax) * step(ax, 0.97f);
+            float postV = (1.0f - smoothstep(0.0056f, 0.0076f, ax)) * smoothstep(0.33f, 0.35f, -e.y) * step(-0.97f, e.y);
+
+            float ticks = 0.0f;
+            [unroll]
+            for (int k = 1; k <= 3; ++k)
+            {
+                float d = 0.085f * (float)k;
+                float th = (1.0f - smoothstep(0.0015f, 0.0030f, abs(ax - d))) * (1.0f - smoothstep(0.013f, 0.016f, ay));
+                float tv = (1.0f - smoothstep(0.0015f, 0.0030f, abs(e.y + d))) * (1.0f - smoothstep(0.013f, 0.016f, ax));
+                ticks = max(ticks, max(th, tv));
+            }
+
+            coreMask = saturate(max(max(fineH, fineV), max(max(postH, postV), ticks)));
+            float haloH = (1.0f - smoothstep(0.0028f, 0.0052f, ay)) * step(ax, 0.36f);
+            float haloV = (1.0f - smoothstep(0.0028f, 0.0052f, ax)) * step(e.y, 0.42f) * step(-0.36f, e.y);
+            haloMask = saturate(max(haloH, haloV)) * (1.0f - coreMask);
+        }
+        else
+        {
+            // WWI Trench Periscope / Artillery Binocular Stadia Graduation Reticle (ax <= 0.82f, e.y in [-0.26f, +0.48f])
+            float fineH = (1.0f - smoothstep(0.0014f, 0.0028f, ay)) * step(ax, 0.82f);
+            float fineV = (1.0f - smoothstep(0.0014f, 0.0028f, ax)) * step(e.y, 0.48f) * step(-0.26f, e.y);
+
+            float stadia = 0.0f;
+            [unroll]
+            for (int k = 1; k <= 9; ++k)
+            {
+                float d = 0.085f * (float)k;
+                float halfH = ((k & 1) == 0) ? 0.030f : 0.016f;
+                float th = (1.0f - smoothstep(0.0014f, 0.0028f, abs(ax - d))) * (1.0f - smoothstep(halfH, halfH + 0.003f, ay));
+                stadia = max(stadia, th);
+            }
+            [unroll]
+            for (int m = 1; m <= 5; ++m)
+            {
+                float dv = 0.080f * (float)m;
+                float tv = (1.0f - smoothstep(0.0014f, 0.0028f, abs(ay - dv))) *
+                           step(-0.25f, e.y) *
+                           step(e.y, 0.45f) *
+                           (1.0f - smoothstep(0.016f, 0.019f, ax));
+                stadia = max(stadia, tv);
+            }
+
+            coreMask = saturate(max(max(fineH, fineV), stadia));
+            float haloH = (1.0f - smoothstep(0.0028f, 0.0052f, ay)) * step(ax, 0.82f);
+            float haloV = (1.0f - smoothstep(0.0028f, 0.0052f, ax)) * step(e.y, 0.48f) * step(-0.26f, e.y);
+            haloMask = saturate(max(haloH, haloV)) * (1.0f - coreMask);
+        }
+
+        sceneCol = lerp(sceneCol, float3(0.95f, 0.93f, 0.84f), haloMask * 0.28f * rimMask);
+        sceneCol = lerp(sceneCol, float3(0.02f, 0.02f, 0.02f), coreMask * 0.94f * rimMask);
+        return float4(sceneCol, 1.0f);
+    }
+
+    // Mode 2: Support Mortar 3D Spatial Circular Minimap Cutout
+    float2 c = input.rawUv * 2.0f - 1.0f;
+    float r  = length(c);
+    clip(1.0f - r);
+    if (r > 0.968f)
+    {
+        return float4(0.72f, 0.60f, 0.34f, 1.0f); // Thin circular WWI brass compass rim
+    }
+    if (r > 0.948f)
+    {
+        return float4(0.06f, 0.07f, 0.06f, 1.0f); // Dark slate inner ring
+    }
+    float3 mapCol = g_texture.Sample(g_sampler, saturate(input.uv)).rgb;
+    return float4(mapCol, 1.0f);
 }
 )";
 
@@ -459,6 +596,10 @@ void VRGamePresenter::SyncWindowToSteamVrResolution(IDXGISwapChain* swapChain) {
     if (!swapChain || !m_hWnd || !IsOpenXRRunning()) return;
     if (IsIconic(m_hWnd)) return;
 
+    m_lastTriggeredCinemaWidth = 0;
+    m_lastTriggeredCinemaHeight = 0;
+    m_cinemaResizeTriggerAttempts = 0;
+
     UpdateDesiredVrResolutionFromOpenXR();
     const UINT targetW = m_desiredVrWidth;
     const UINT targetH = m_desiredVrHeight;
@@ -548,6 +689,134 @@ void VRGamePresenter::SyncWindowToSteamVrResolution(IDXGISwapChain* swapChain) {
     }
 }
 
+void VRGamePresenter::SyncWindowToCinemaDesktopWorkArea(IDXGISwapChain* swapChain) {
+    if (!swapChain || !m_hWnd || !IsWindow(m_hWnd) || !IsOpenXRRunning()) return;
+    if (IsIconic(m_hWnd)) return;
+
+    ReleaseVrCursorClip();
+    m_lastTriggeredVrWidth = 0;
+    m_lastTriggeredVrHeight = 0;
+    m_resizeTriggerAttempts = 0;
+
+    BOOL isFullscreen = FALSE;
+    if (SUCCEEDED(swapChain->GetFullscreenState(&isFullscreen, nullptr)) && isFullscreen) {
+        if (!m_loggedFullscreenAutoExit) {
+            m_loggedFullscreenAutoExit = true;
+            bf1vr::Log("[VR Resolution] Exclusive fullscreen detected in CinemaFlat -> calling SetFullscreenState(FALSE) for 1:1 DPI-safe laser cursor framing.");
+        }
+        swapChain->SetFullscreenState(FALSE, nullptr);
+        return;
+    }
+    m_loggedFullscreenAutoExit = false;
+
+    HMONITOR hMon = MonitorFromWindow(m_hWnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!hMon || !GetMonitorInfoW(hMon, &mi)) {
+        return;
+    }
+
+    const int workW = mi.rcWork.right - mi.rcWork.left;
+    const int workH = mi.rcWork.bottom - mi.rcWork.top;
+    if (workW < 320 || workH < 240) return;
+
+    if (!m_hasSavedDesktopWindowRect) {
+        if (GetWindowRect(m_hWnd, &m_savedDesktopWindowRect)) {
+            m_hasSavedDesktopWindowRect = true;
+        }
+    }
+
+    const DWORD style   = static_cast<DWORD>(GetWindowLongPtrW(m_hWnd, GWL_STYLE));
+    const DWORD exStyle = static_cast<DWORD>(GetWindowLongPtrW(m_hWnd, GWL_EXSTYLE));
+    RECT zeroClientRc{ 0, 0, 0, 0 };
+    AdjustWindowRectEx(&zeroClientRc, style, FALSE, exStyle);
+    const int borderW = zeroClientRc.right - zeroClientRc.left;
+    const int borderH = zeroClientRc.bottom - zeroClientRc.top;
+
+    const int maxAvailClientW = (std::max)(320, workW - borderW - 4);
+    const int maxAvailClientH = (std::max)(240, workH - borderH - 4);
+
+    int prefClientW = 1920;
+    int prefClientH = 1080;
+    if (m_hasSavedDesktopWindowRect) {
+        const int savedOuterW = m_savedDesktopWindowRect.right - m_savedDesktopWindowRect.left;
+        const int savedOuterH = m_savedDesktopWindowRect.bottom - m_savedDesktopWindowRect.top;
+        if (savedOuterW - borderW >= 320 && savedOuterH - borderH >= 240) {
+            prefClientW = savedOuterW - borderW;
+            prefClientH = savedOuterH - borderH;
+        }
+    }
+
+    const input::FittedClientSize fit = input::ComputeFittedCinemaClientSize(
+        maxAvailClientW, maxAvailClientH, prefClientW, prefClientH);
+    const UINT targetW = static_cast<UINT>(fit.width);
+    const UINT targetH = static_cast<UINT>(fit.height);
+
+    RECT curClientRc{};
+    POINT tl{ 0, 0 }, br{ 0, 0 };
+    bool insideWorkArea = false;
+    if (GetClientRect(m_hWnd, &curClientRc)) {
+        tl = POINT{ curClientRc.left, curClientRc.top };
+        br = POINT{ curClientRc.right, curClientRc.bottom };
+        if (ClientToScreen(m_hWnd, &tl) && ClientToScreen(m_hWnd, &br)) {
+            insideWorkArea =
+                (tl.x >= mi.rcWork.left - 2) &&
+                (tl.y >= mi.rcWork.top  - 2) &&
+                (br.x <= mi.rcWork.right  + 2) &&
+                (br.y <= mi.rcWork.bottom + 2);
+        }
+    }
+
+    const int curW = curClientRc.right - curClientRc.left;
+    const int curH = curClientRc.bottom - curClientRc.top;
+    if (insideWorkArea &&
+        std::abs(curW - static_cast<int>(targetW)) <= 8 &&
+        std::abs(curH - static_cast<int>(targetH)) <= 8 &&
+        std::abs(static_cast<int>(m_screenWidth)  - static_cast<int>(targetW)) <= 8 &&
+        std::abs(static_cast<int>(m_screenHeight) - static_cast<int>(targetH)) <= 8)
+    {
+        m_cinemaResizeTriggerAttempts = 0;
+        return;
+    }
+
+    constexpr uint64_t kCinemaResizeRetryIntervalFrames = 60;
+    constexpr uint32_t kMaxCinemaResizeAttempts = 3;
+
+    if (m_lastTriggeredCinemaWidth != targetW || m_lastTriggeredCinemaHeight != targetH) {
+        m_lastTriggeredCinemaWidth = targetW;
+        m_lastTriggeredCinemaHeight = targetH;
+        m_cinemaResizeTriggerAttempts = 0;
+        m_lastCinemaResizeTriggerFrame = 0;
+    }
+
+    if (m_cinemaResizeTriggerAttempts < kMaxCinemaResizeAttempts &&
+        (m_lastCinemaResizeTriggerFrame == 0 ||
+         (m_presentCount - m_lastCinemaResizeTriggerFrame) >= kCinemaResizeRetryIntervalFrames))
+    {
+        g_allowOversizedVrWindow.store(false, std::memory_order_release);
+
+        RECT targetRc{ 0, 0, static_cast<LONG>(targetW), static_cast<LONG>(targetH) };
+        AdjustWindowRectEx(&targetRc, style, FALSE, exStyle);
+        const int outerW = targetRc.right - targetRc.left;
+        const int outerH = targetRc.bottom - targetRc.top;
+        const int posX = mi.rcWork.left + (std::max)(0, (workW - outerW) / 2);
+        const int posY = mi.rcWork.top  + (std::max)(0, (workH - outerH) / 2);
+
+        ++m_cinemaResizeTriggerAttempts;
+        m_lastCinemaResizeTriggerFrame = m_presentCount;
+
+        SetWindowPos(
+            m_hWnd, nullptr, posX, posY, outerW, outerH,
+            SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOACTIVATE);
+
+        bf1vr::Log("[VR Resolution] Fitting CinemaFlat HWND strictly inside desktop work area: client " +
+                   std::to_string(targetW) + "x" + std::to_string(targetH) +
+                   " (work=" + std::to_string(workW) + "x" + std::to_string(workH) +
+                   ", attempt " + std::to_string(m_cinemaResizeTriggerAttempts) + "/" +
+                   std::to_string(kMaxCinemaResizeAttempts) + ").");
+    }
+}
+
 void VRGamePresenter::RestoreDesktopWindowRect(const char* reason) {
     ReleaseVrCursorClip();
     g_allowOversizedVrWindow.store(false, std::memory_order_release);
@@ -562,6 +831,9 @@ void VRGamePresenter::RestoreDesktopWindowRect(const char* reason) {
     m_lastTriggeredVrWidth = 0;
     m_lastTriggeredVrHeight = 0;
     m_resizeTriggerAttempts = 0;
+    m_lastTriggeredCinemaWidth = 0;
+    m_lastTriggeredCinemaHeight = 0;
+    m_cinemaResizeTriggerAttempts = 0;
 
     if (w >= 320 && h >= 240) {
         SetWindowPos(
@@ -616,12 +888,21 @@ bool VRGamePresenter::GetClientScreenRectAndCenter(RECT& outScreenRect, POINT& o
 
 void VRGamePresenter::ResetCinemaInteractionState(bool releaseMouseLeftUp) {
     if (releaseMouseLeftUp && m_prevTriggerDown) {
-        mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+        INPUT upIn{};
+        upIn.type = INPUT_MOUSE;
+        upIn.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+        SendInput(1, &upIn, sizeof(INPUT));
     }
     m_prevTriggerDown = false;
     m_laserHit = false;
     m_wasInCinemaMode = false;
     m_cinemaTriggerWaitRelease = false;
+    m_hasCinemaAnchoredLaserUv = false;
+    m_cinemaAnchoredLaserUv = { 0.5f, 0.5f };
+    m_cinemaMinClickHoldFrames = 0;
+    m_cinemaStickDir = 0;
+    m_cinemaStickRepeatTimerSec = 0.0f;
+    m_cinemaTabStickDir = 0;
     m_cinemaWheelAccum = 0.0f;
     m_prevCinemaWheelActive = false;
     m_prevCinemaLeftGrip = false;
@@ -1385,6 +1666,21 @@ bool VRGamePresenter::InitializeD3D11Resources(IDXGISwapChain* swapChain) {
     D3D11_SUBRESOURCE_DATA fsId{ indices };
     vrDevice->CreateBuffer(&fsIbd, &fsId, &m_fullscreenIB);
 
+    // Wave 11: 0.44m x 0.44m 3D Floating Tactical Map Quad for 1st-Person Support Mortar
+    constexpr float kMortarMapHalfM = kMortarMapHalfExtentMeters;
+    ScreenVertex mortarMapVertices[4] = {
+        { XMFLOAT3(-kMortarMapHalfM,  kMortarMapHalfM, 0.0f), XMFLOAT2(0.0f, 0.0f) },
+        { XMFLOAT3( kMortarMapHalfM,  kMortarMapHalfM, 0.0f), XMFLOAT2(1.0f, 0.0f) },
+        { XMFLOAT3( kMortarMapHalfM, -kMortarMapHalfM, 0.0f), XMFLOAT2(1.0f, 1.0f) },
+        { XMFLOAT3(-kMortarMapHalfM, -kMortarMapHalfM, 0.0f), XMFLOAT2(0.0f, 1.0f) }
+    };
+    D3D11_BUFFER_DESC mmVbd{};
+    mmVbd.ByteWidth = sizeof(mortarMapVertices);
+    mmVbd.Usage = D3D11_USAGE_IMMUTABLE;
+    mmVbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    D3D11_SUBRESOURCE_DATA mmVd{ mortarMapVertices };
+    vrDevice->CreateBuffer(&mmVbd, &mmVd, &m_mortarMapVB);
+
     UpdateCinemaQuadAspect();
     m_hudOverlay.Initialize(vrDevice);
 
@@ -1458,6 +1754,8 @@ void VRGamePresenter::PerformHmdRecenter(const std::vector<XrView>& views, const
 
     m_trackingOrigin.Recenter(midPose.position, headYaw);
     m_inputMapper.CalibrateStandingHeight(midPose.position.y, m_lastLiveLocalEyeHeight);
+    m_cinemaPoseInitialized = false;
+    m_cinemaFollowLatched = false;
 
     std::stringstream ss;
     ss << std::fixed << std::setprecision(3)
@@ -1658,6 +1956,14 @@ bool VRGamePresenter::LatchStereoTickOnMainThread(
     outSnapshot.worldPickupPreAlignHand        = m_sharedWorldPickupPreAlignHand;
     outSnapshot.unlockEngineMultithreading     = m_sharedUnlockEngineMultithreading;
     outSnapshot.reuseLeftEyeSunShadows         = m_sharedReuseLeftEyeSunShadows;
+    outSnapshot.opticalScopeEyeMask            = m_sharedOpticalScopeEyeMask;
+    outSnapshot.opticalEyepieceHalfAngleRad    = m_sharedOpticalScopeIsPeriscope
+        ? bf1::kPeriscopeEyepieceHalfAngleRad
+        : bf1::kRifleScopeEyepieceHalfAngleRad;
+    outSnapshot.opticalMagnification           = m_sharedOpticalMagnification;
+    outSnapshot.opticalScopeIsPeriscope        = m_sharedOpticalScopeIsPeriscope;
+    outSnapshot.opticalScopeIsElevatedPeriscope = m_sharedOpticalScopeIsElevatedPeriscope;
+    outSnapshot.elevatedPeriscopeLiftMeters    = 0.38f;
     return true;
 }
 
@@ -1688,6 +1994,13 @@ void VRGamePresenter::EnqueueSubmittedEnginePass(
     item.hasValidPoses = snapshot.hasValidPoses;
     item.stageToWorldMatrix = snapshot.stageToWorldMatrix;
     item.hasStageToWorldMatrix = snapshot.hasStageToWorldMatrix;
+    item.opticalScopeEyeMask = snapshot.opticalScopeEyeMask;
+    item.opticalEyepieceHalfAngleRad = snapshot.opticalEyepieceHalfAngleRad;
+    item.opticalMagnification = snapshot.opticalMagnification;
+    item.opticalScopeIsPeriscope = snapshot.opticalScopeIsPeriscope;
+    item.hasOpticalCameraMatrices = snapshot.hasOpticalCameraMatrices;
+    item.opticalCameraWorldMat[0] = snapshot.opticalCameraWorldMat[0];
+    item.opticalCameraWorldMat[1] = snapshot.opticalCameraWorldMat[1];
     m_passQueue.push_back(item);
 }
 
@@ -1769,6 +2082,10 @@ void VRGamePresenter::PublishPoseSnapshotToMainThread(
     m_sharedWorldPickupPreAlignHand = (activeViewMode == VRViewMode::DirectHMD) ? m_lastInputOutput.worldPickupPreAlignHand : 0;
     m_sharedUnlockEngineMultithreading = cfg.unlockEngineMultithreading;
     m_sharedReuseLeftEyeSunShadows     = cfg.reuseLeftEyeSunShadows;
+    m_sharedOpticalScopeEyeMask        = (activeViewMode == VRViewMode::DirectHMD) ? m_lastInputOutput.infantryOpticalEyeMask : 0u;
+    m_sharedOpticalScopeIsPeriscope    = (m_sharedOpticalScopeEyeMask == 3u);
+    m_sharedOpticalScopeIsElevatedPeriscope = (m_sharedOpticalScopeEyeMask == 3u);
+    m_sharedOpticalMagnification       = m_sharedOpticalMagnification; // updated alongside weaponState in UpdateInteraction
 
     if (m_lastInputOutput.foregrip.isTwoHandedGripping && rightWeaponTracked) {
         m_sharedHasTwoHandedPose = true;
@@ -2058,8 +2375,16 @@ void VRGamePresenter::DispatchDiscreteAction(
     }
 
     if (directIdk != 0) {
+        const bool isGadgetSwitch =
+            (action == input::GameplayAction::EquipGadget1 || action == input::GameplayAction::EquipGadget2);
+        const uint32_t idkTicks = isGadgetSwitch ? 5u : 4u;
+        const float idkDur = isGadgetSwitch ? 0.085f : 0.075f;
         if (ikbActive) {
-            bridge.QueueInProcessKeyPulse(directIdk, 4, 0.075f);
+            bridge.QueueInProcessKeyPulse(directIdk, idkTicks, idkDur);
+        } else if (action == input::GameplayAction::EquipGadget1 && xinputPolled) {
+            xinput.QueueButtonPulse(input::kXInputBtnDpadLeft, 5, 0.085f);
+        } else if (action == input::GameplayAction::EquipGadget2 && xinputPolled) {
+            xinput.QueueButtonPulse(input::kXInputBtnDpadRight, 5, 0.085f);
         } else if (action == input::GameplayAction::InteractOrEnterVehicle && xinputPolled) {
             xinput.QueueButtonPulse(input::kXInputBtnX, 6, 0.12f);
         } else if ((action == input::GameplayAction::ToggleBigMap || !nativeInputActive || nativeBit == bf1::kNativeActNone) &&
@@ -2171,8 +2496,24 @@ void VRGamePresenter::UpdateInteraction(
     mapperIn.inPauseMenu         = (activeViewMode == VRViewMode::Cinema);
     mapperIn.hasGameEyeHeight    = true;
     mapperIn.gameEyeHeightMeters = m_lastLiveLocalEyeHeight;
+    mapperIn.hasMagnifiedRifleScope        = weaponState.hasMagnifiedRifleScope;
+    mapperIn.isTrenchPeriscopeOrBinoculars = weaponState.isTrenchPeriscopeOrBinoculars;
+    mapperIn.isElevatedTrenchPeriscope     = weaponState.isElevatedTrenchPeriscope;
+    mapperIn.opticalMagnification          = weaponState.opticalMagnification;
+    mapperIn.isWeaponReloading             = weaponState.isReloadingOrForcedAnim;
+    if (views.size() >= 2) {
+        mapperIn.hasStereoEyePoses = true;
+        mapperIn.leftEyeStagePos   = views[0].pose.position;
+        mapperIn.rightEyeStagePos  = views[1].pose.position;
+    }
 
     m_lastInputOutput = m_inputMapper.Update(mapperIn, cfg);
+    {
+        std::lock_guard<std::mutex> lock(m_syncMutex);
+        m_sharedOpticalMagnification = weaponState.opticalMagnification;
+        m_sharedOpticalScopeIsElevatedPeriscope =
+            weaponState.isElevatedTrenchPeriscope && (m_lastInputOutput.infantryOpticalEyeMask == 3u);
+    }
 
     const bool xrFocused = (m_xrContext && m_xrContext->IsSessionFocused());
     auto& xinput = input::VirtualXInputHook::Instance();
@@ -2184,24 +2525,22 @@ void VRGamePresenter::UpdateInteraction(
 
     // Left menu button -> PauseMenu (Single Authority: XInput START -> IKeyboard Escape -> Win32 VK_ESCAPE)
     bool menuBtn = leftInput.menuButton;
-    if (menuBtn && !m_prevMenuButton && xrFocused) {
+    if (menuBtn && !m_prevMenuButton && vrSessionRunning) {
+        if (m_hWnd && IsWindow(m_hWnd) && GetForegroundWindow() != m_hWnd) {
+            ReclaimGameWindowForeground(true);
+        }
         if (xinputPolled) {
             xinput.QueueButtonPulse(input::kXInputBtnStart, 4, 0.075f);
         } else if (ikbActive) {
             bridge.QueueInProcessKeyPulse(bf1::IdkKey::Escape, 4, 0.075f);
-        } else if (m_hWnd && IsWindow(m_hWnd)) {
-            if (GetForegroundWindow() != m_hWnd) {
-                ReclaimGameWindowForeground(true);
-            }
-            if (GetForegroundWindow() == m_hWnd) {
-                m_scanCodeQueue.Enqueue(VK_ESCAPE);
-            }
+        } else if (m_hWnd && IsWindow(m_hWnd) && GetForegroundWindow() == m_hWnd) {
+            m_scanCodeQueue.Enqueue(VK_ESCAPE);
         }
     }
     m_prevMenuButton = menuBtn;
 
-    // Snap Turn (both Cinema & DirectHMD)
-    if (std::fabs(m_lastInputOutput.snapTurnDeltaRadians) > 1e-4f) {
+    // Snap Turn (DirectHMD 3D gameplay ONLY — never twist 3D yaw while navigating CinemaFlat menus!)
+    if (activeViewMode == VRViewMode::DirectHMD && std::fabs(m_lastInputOutput.snapTurnDeltaRadians) > 1e-4f) {
         m_trackingOrigin.AddSnapTurn(m_lastInputOutput.snapTurnDeltaRadians);
         m_gameplaySnapTurnYaw += m_lastInputOutput.snapTurnDeltaRadians;
         while (m_gameplaySnapTurnYaw > DirectX::XM_PI)  m_gameplaySnapTurnYaw -= DirectX::XM_2PI;
@@ -2242,13 +2581,26 @@ void VRGamePresenter::UpdateInteraction(
             m_sharedPendingGrenadeQuickThrow = false;
             m_sharedWorldPickupHoldActive = false;
             m_sharedWorldPickupPreAlignHand = 0;
+            m_sharedOpticalScopeEyeMask = 0;
         }
+        m_hasSmoothedScopeCenter[0] = false;
+        m_hasSmoothedScopeCenter[1] = false;
+        m_smoothedScopeCenterTan[0] = XMFLOAT2(0.0f, 0.0f);
+        m_smoothedScopeCenterTan[1] = XMFLOAT2(0.0f, 0.0f);
 
-        // Wave 8: On the very first frame entering CinemaFlat, latch held states so combat inputs
-        // (e.g. holding fire/grip right as the soldier dies into Deploy Screen) never misfire in UI.
+        // Wave 8 / 10: On the very first frame entering CinemaFlat, latch held states so combat inputs
+        // (e.g. holding fire/grip/stick right as the soldier dies into Deploy Screen) never misfire in UI.
         if (!m_wasInCinemaMode) {
             m_wasInCinemaMode = true;
             m_cinemaTriggerWaitRelease = (rightInput.trigger > 0.35f);
+            m_hasCinemaAnchoredLaserUv = false;
+            m_cinemaMinClickHoldFrames = 0;
+            m_cinemaStickDir = input::ClassifyDominantCardinalStick(
+                leftInput.thumbstick.x, leftInput.thumbstick.y, 0, 0.55f, 0.35f);
+            m_cinemaStickRepeatTimerSec = 0.45f;
+            m_cinemaTabStickDir = (std::fabs(rightInput.thumbstick.x) > 0.55f)
+                ? ((rightInput.thumbstick.x > 0.0f) ? 1 : -1)
+                : 0;
             m_cinemaWheelAccum = 0.0f;
             m_prevCinemaWheelActive = false;
             m_prevCinemaLeftGrip = (leftInput.grip >= 0.60f);
@@ -2258,10 +2610,6 @@ void VRGamePresenter::UpdateInteraction(
             m_cinemaLeftXSuppressed = leftInput.primaryButton;
             m_prevAButton = rightInput.primaryButton;
             m_prevBButton = rightInput.secondaryButton;
-            m_prevStickUp    = (leftInput.thumbstick.y >  0.60f);
-            m_prevStickDown  = (leftInput.thumbstick.y < -0.60f);
-            m_prevStickLeft  = (leftInput.thumbstick.x < -0.60f);
-            m_prevStickRight = (leftInput.thumbstick.x >  0.60f);
         }
 
         // Wave 5.1 / 8: Smooth lazy-follow Cinema screen pose in OpenXR Stage space (updated before 1:1 laser raycast!)
@@ -2271,7 +2619,29 @@ void VRGamePresenter::UpdateInteraction(
         XMVECTOR detCinema{};
         const XMMATRIX stageToCinemaScreen = XMMatrixInverse(&detCinema, cinemaScreenToStage);
 
-        // Wave 8: Right-Hand Laser Pointer -> strictly in-window clamped mouse cursor, drag click & wheel scroll
+        auto sendMouseLeftButton = [](bool down, bool withHoverWakeNudge) {
+            if (down && withHoverWakeNudge) {
+                INPUT seq[2]{};
+                seq[0].type = INPUT_MOUSE;
+                seq[0].mi.dwFlags = MOUSEEVENTF_MOVE;
+                seq[0].mi.dx = 1;
+                seq[0].mi.dy = 0;
+                seq[1].type = INPUT_MOUSE;
+                seq[1].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+                SendInput(2, seq, sizeof(INPUT));
+            } else {
+                INPUT ev{};
+                ev.type = INPUT_MOUSE;
+                ev.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+                SendInput(1, &ev, sizeof(INPUT));
+            }
+        };
+
+        if (m_cinemaMinClickHoldFrames > 0) {
+            --m_cinemaMinClickHoldFrames;
+        }
+
+        // Wave 8 / 10: Right-Hand Laser Pointer -> 1:1 work-area-fitted window pixel mapping, anti-jitter focus guard & drag click
         m_laserHit = false;
         const bool laserPoseValid = rightAimValid || rightGripValid;
         if (laserPoseValid) {
@@ -2320,21 +2690,22 @@ void VRGamePresenter::UpdateInteraction(
             }
             const bool triggerDown = m_cinemaTriggerWaitRelease
                 ? false
-                : (m_prevTriggerDown ? (rightInput.trigger > 0.35f) : (rightInput.trigger >= 0.55f));
+                : input::UpdateAnalogHysteresis(m_prevTriggerDown, rightInput.trigger, 0.55f, 0.35f);
 
             RECT rawClientScreenRc{};
             RECT visibleClientScreenRc{};
             POINT clientCenter{};
             const bool hasValidWindowRect =
-                xrFocused && GetRawAndVisibleClientScreenRect(rawClientScreenRc, visibleClientScreenRc, clientCenter);
+                vrSessionRunning && GetRawAndVisibleClientScreenRect(rawClientScreenRc, visibleClientScreenRc, clientCenter);
 
             if (m_laserHit && hasValidWindowRect) {
-                const int rawWinW = rawClientScreenRc.right - rawClientScreenRc.left;
-                const int rawWinH = rawClientScreenRc.bottom - rawClientScreenRc.top;
-                const LONG rawX = rawClientScreenRc.left + static_cast<LONG>(std::lround(m_laserUV.x * static_cast<float>(rawWinW)));
-                const LONG rawY = rawClientScreenRc.top  + static_cast<LONG>(std::lround(m_laserUV.y * static_cast<float>(rawWinH)));
-                const LONG clampedX = std::clamp(rawX, visibleClientScreenRc.left + 2, visibleClientScreenRc.right - 2);
-                const LONG clampedY = std::clamp(rawY, visibleClientScreenRc.top  + 2, visibleClientScreenRc.bottom - 2);
+                const input::ScreenPixelPoint rawPt = input::ProjectUvToClampedWindowPixel(
+                    m_laserUV.x, m_laserUV.y,
+                    rawClientScreenRc.left, rawClientScreenRc.top,
+                    rawClientScreenRc.right, rawClientScreenRc.bottom,
+                    2);
+                const LONG clampedX = std::clamp<LONG>(rawPt.x, visibleClientScreenRc.left + 2, visibleClientScreenRc.right - 2);
+                const LONG clampedY = std::clamp<LONG>(rawPt.y, visibleClientScreenRc.top  + 2, visibleClientScreenRc.bottom - 2);
 
                 if (triggerDown && !m_prevTriggerDown) {
                     if (GetForegroundWindow() != m_hWnd) {
@@ -2342,44 +2713,70 @@ void VRGamePresenter::UpdateInteraction(
                     }
                     if (GetForegroundWindow() == m_hWnd) {
                         SetCursorPos(clampedX, clampedY);
-                        mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+                        sendMouseLeftButton(true, true);
+                        SetCursorPos(clampedX, clampedY);
                         m_prevTriggerDown = true;
+                        m_cinemaMinClickHoldFrames = 2;
+                        m_cinemaAnchoredLaserUv = m_laserUV;
+                        m_hasCinemaAnchoredLaserUv = true;
                     }
-                } else if (!triggerDown && m_prevTriggerDown) {
+                } else if (!triggerDown && m_prevTriggerDown && m_cinemaMinClickHoldFrames == 0) {
                     if (GetForegroundWindow() == m_hWnd) {
                         SetCursorPos(clampedX, clampedY);
                     }
-                    mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+                    sendMouseLeftButton(false, false);
                     m_prevTriggerDown = false;
+                    m_cinemaAnchoredLaserUv = m_laserUV;
+                    m_hasCinemaAnchoredLaserUv = true;
                 } else if (m_prevTriggerDown) {
                     if (GetForegroundWindow() == m_hWnd) {
-                        // Dragging scrollbar / deploy map while trigger stays held
-                        SetCursorPos(clampedX, clampedY);
-                    } else {
-                        mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+                        // Dragging scrollbar / deploy map while trigger stays held (with tiny 0.0012 UV jitter filter)
+                        if (input::ShouldUpdateLaserMouseCursor(
+                                m_hasCinemaAnchoredLaserUv,
+                                m_cinemaAnchoredLaserUv.x, m_cinemaAnchoredLaserUv.y,
+                                m_laserUV.x, m_laserUV.y, false, 0.0012f))
+                        {
+                            SetCursorPos(clampedX, clampedY);
+                            m_cinemaAnchoredLaserUv = m_laserUV;
+                            m_hasCinemaAnchoredLaserUv = true;
+                        }
+                    } else if (m_cinemaMinClickHoldFrames == 0) {
+                        sendMouseLeftButton(false, false);
                         m_prevTriggerDown = false;
                     }
                 } else if (GetForegroundWindow() == m_hWnd) {
-                    SetCursorPos(clampedX, clampedY);
+                    if (!m_hasCinemaAnchoredLaserUv) {
+                        // Anchor silently on entry / after button press so stationary hand tremor never steals gamepad UI focus!
+                        m_cinemaAnchoredLaserUv = m_laserUV;
+                        m_hasCinemaAnchoredLaserUv = true;
+                    } else if (input::ShouldUpdateLaserMouseCursor(
+                                   true,
+                                   m_cinemaAnchoredLaserUv.x, m_cinemaAnchoredLaserUv.y,
+                                   m_laserUV.x, m_laserUV.y, false, 0.0038f))
+                    {
+                        SetCursorPos(clampedX, clampedY);
+                        m_cinemaAnchoredLaserUv = m_laserUV;
+                    }
                 }
-            } else if (m_prevTriggerDown) {
-                if (!triggerDown || !xrFocused || !m_hWnd || !IsWindow(m_hWnd) || GetForegroundWindow() != m_hWnd) {
-                    mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+            } else if (m_prevTriggerDown && m_cinemaMinClickHoldFrames == 0) {
+                if (!triggerDown || !vrSessionRunning || !m_hWnd || !IsWindow(m_hWnd) || GetForegroundWindow() != m_hWnd) {
+                    sendMouseLeftButton(false, false);
                     m_prevTriggerDown = false;
                 }
             }
-        } else if (m_prevTriggerDown) {
-            mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+        } else if (m_prevTriggerDown && m_cinemaMinClickHoldFrames == 0) {
+            sendMouseLeftButton(false, false);
             m_prevTriggerDown = false;
         }
 
-        // Wave 8: Right Thumbstick Vertical Scroll -> rate-controlled MOUSEEVENTF_WHEEL on CinemaFlat
-        const float scrollStickY = rightInput.thumbstick.y;
+        // Wave 8 / 10: Right Thumbstick in CinemaFlat -> Vertical = Wheel Scroll, Horizontal = LB/RB Tab & Class Switch
+        const float rCinemaX = rightInput.thumbstick.x;
+        const float rCinemaY = rightInput.thumbstick.y;
         const bool canScrollWindow =
-            xrFocused && m_hWnd && IsWindow(m_hWnd) && !IsIconic(m_hWnd) && (GetForegroundWindow() == m_hWnd);
-        if (canScrollWindow && std::fabs(scrollStickY) > 0.30f) {
-            const float sign = (scrollStickY > 0.0f) ? 1.0f : -1.0f;
-            const float mag = std::clamp((std::fabs(scrollStickY) - 0.30f) / 0.70f, 0.0f, 1.0f);
+            vrSessionRunning && m_hWnd && IsWindow(m_hWnd) && !IsIconic(m_hWnd) && (GetForegroundWindow() == m_hWnd);
+        if (canScrollWindow && std::fabs(rCinemaY) > 0.32f && std::fabs(rCinemaY) >= std::fabs(rCinemaX)) {
+            const float sign = (rCinemaY > 0.0f) ? 1.0f : -1.0f;
+            const float mag = std::clamp((std::fabs(rCinemaY) - 0.32f) / 0.68f, 0.0f, 1.0f);
             const float dtClamped = std::clamp(dtSeconds, 0.001f, 0.1f);
             const float notchesPerSec = 3.0f + 13.0f * mag * mag;
 
@@ -2404,55 +2801,102 @@ void VRGamePresenter::UpdateInteraction(
             m_prevCinemaWheelActive = false;
         }
 
-        // 菜单与多人部署界面导航（Wave 4.4 / Wave 8 单一权威：优先 VirtualXInputHook，其次 IKeyboard::vt[3]，最后 Win32 ScanCode）
+        // 菜单与多人部署界面导航（Wave 10：模拟轴严格清零防底噪锁死手柄模式 & 防双步跳格；左右握持键取消翻页防误触）
         input::VirtualGamepadFrameState cinemaPad{};
         cinemaPad.enabled = vrSessionRunning;
-        const XrVector2f compCinemaStick = input::VRInputMapper::ApplyBf1GamepadAntiDeadzone(
-            { leftInput.thumbstick.x, leftInput.thumbstick.y }, 0.225f);
-        cinemaPad.thumbLX = compCinemaStick.x;
-        cinemaPad.thumbLY = compCinemaStick.y;
-        cinemaPad.leftTrigger = std::clamp(leftInput.trigger, 0.0f, 1.0f);
-        // Keep rightTrigger strictly 0.0f while laser pointer is active so Right Trigger never double-fires XInput RT + Mouse Left Click
-        cinemaPad.rightTrigger = laserPoseValid ? 0.0f : std::clamp(rightInput.trigger, 0.0f, 1.0f);
+        cinemaPad.thumbLX = 0.0f;
+        cinemaPad.thumbLY = 0.0f;
+        cinemaPad.thumbRX = 0.0f;
+        cinemaPad.thumbRY = 0.0f;
+        cinemaPad.leftTrigger  = 0.0f;
+        cinemaPad.rightTrigger = 0.0f;
 
-        auto enqueueCinemaKey = [&](uint16_t vk) {
-            if (!xrFocused || !m_hWnd || !IsWindow(m_hWnd)) return;
-            if (GetForegroundWindow() != m_hWnd) {
+        auto ensureCinemaWindowFocus = [&]() {
+            if (vrSessionRunning && m_hWnd && IsWindow(m_hWnd) && !IsIconic(m_hWnd) && GetForegroundWindow() != m_hWnd) {
                 ReclaimGameWindowForeground(true);
             }
+        };
+
+        auto enqueueCinemaKey = [&](uint16_t vk) {
+            if (!vrSessionRunning || !m_hWnd || !IsWindow(m_hWnd)) return;
+            ensureCinemaWindowFocus();
             if (GetForegroundWindow() == m_hWnd) {
                 m_scanCodeQueue.Enqueue(vk);
             }
         };
 
-        bool stickUp    = (leftInput.thumbstick.y >  0.60f);
-        bool stickDown  = (leftInput.thumbstick.y < -0.60f);
-        bool stickLeft  = (leftInput.thumbstick.x < -0.60f);
-        bool stickRight = (leftInput.thumbstick.x >  0.60f);
+        auto emitCinemaDpadDir = [&](int dir) {
+            if (dir == 0) return;
+            ensureCinemaWindowFocus();
+            m_hasCinemaAnchoredLaserUv = false;
+            if (xinputPolled) {
+                switch (dir) {
+                case 1: xinput.QueueButtonPulse(input::kXInputBtnDpadUp,    4, 0.075f); break;
+                case 2: xinput.QueueButtonPulse(input::kXInputBtnDpadDown,  4, 0.075f); break;
+                case 3: xinput.QueueButtonPulse(input::kXInputBtnDpadLeft,  4, 0.075f); break;
+                case 4: xinput.QueueButtonPulse(input::kXInputBtnDpadRight, 4, 0.075f); break;
+                default: break;
+                }
+            } else {
+                switch (dir) {
+                case 1: enqueueCinemaKey(VK_UP);    break;
+                case 2: enqueueCinemaKey(VK_DOWN);  break;
+                case 3: enqueueCinemaKey(VK_LEFT);  break;
+                case 4: enqueueCinemaKey(VK_RIGHT); break;
+                default: break;
+                }
+            }
+        };
 
-        if (xinputPolled) {
-            if (stickUp    && !m_prevStickUp)    xinput.QueueButtonPulse(input::kXInputBtnDpadUp,    4, 0.075f);
-            if (stickDown  && !m_prevStickDown)  xinput.QueueButtonPulse(input::kXInputBtnDpadDown,  4, 0.075f);
-            if (stickLeft  && !m_prevStickLeft)  xinput.QueueButtonPulse(input::kXInputBtnDpadLeft,  4, 0.075f);
-            if (stickRight && !m_prevStickRight) xinput.QueueButtonPulse(input::kXInputBtnDpadRight, 4, 0.075f);
+        const int curStickDir = input::ClassifyDominantCardinalStick(
+            leftInput.thumbstick.x, leftInput.thumbstick.y, m_cinemaStickDir, 0.55f, 0.35f);
+        const float dtNav = std::clamp(dtSeconds, 0.001f, 0.1f);
+        if (curStickDir == 0) {
+            m_cinemaStickDir = 0;
+            m_cinemaStickRepeatTimerSec = 0.0f;
+        } else if (curStickDir != m_cinemaStickDir) {
+            m_cinemaStickDir = curStickDir;
+            m_cinemaStickRepeatTimerSec = 0.36f;
+            emitCinemaDpadDir(curStickDir);
         } else {
-            if (stickUp    && !m_prevStickUp)    enqueueCinemaKey(VK_UP);
-            if (stickDown  && !m_prevStickDown)  enqueueCinemaKey(VK_DOWN);
-            if (stickLeft  && !m_prevStickLeft)  enqueueCinemaKey(VK_LEFT);
-            if (stickRight && !m_prevStickRight) enqueueCinemaKey(VK_RIGHT);
+            m_cinemaStickRepeatTimerSec -= dtNav;
+            if (m_cinemaStickRepeatTimerSec <= 0.0f) {
+                m_cinemaStickRepeatTimerSec = 0.17f;
+                emitCinemaDpadDir(curStickDir);
+            }
         }
 
-        m_prevStickUp = stickUp;
-        m_prevStickDown = stickDown;
-        m_prevStickLeft = stickLeft;
-        m_prevStickRight = stickRight;
+        // Right Stick Horizontal -> LB / RB (Switch Top UI Tab / Soldier Class, replacing accidental Left/Right Grip)
+        if (m_cinemaTabStickDir != 0) {
+            if (std::fabs(rCinemaX) < 0.35f) {
+                m_cinemaTabStickDir = 0;
+            }
+        } else if (std::fabs(rCinemaX) > 0.62f && std::fabs(rCinemaX) > std::fabs(rCinemaY) * 1.25f) {
+            ensureCinemaWindowFocus();
+            m_hasCinemaAnchoredLaserUv = false;
+            if (rCinemaX < 0.0f) {
+                m_cinemaTabStickDir = -1;
+                if (xinputPolled)    xinput.QueueButtonPulse(input::kXInputBtnLeftShoulder, 4, 0.075f);
+                else if (ikbActive)  bridge.QueueInProcessKeyPulse(bf1::IdkKey::Q, 4, 0.075f);
+                else                 enqueueCinemaKey('Q');
+            } else {
+                m_cinemaTabStickDir = 1;
+                if (xinputPolled)    xinput.QueueButtonPulse(input::kXInputBtnRightShoulder, 4, 0.075f);
+                else if (ikbActive)  bridge.QueueInProcessKeyPulse(bf1::IdkKey::E, 4, 0.075f);
+                else                 enqueueCinemaKey('E');
+            }
+        }
 
         if (rightInput.primaryButton && !m_prevAButton) {
+            ensureCinemaWindowFocus();
+            m_hasCinemaAnchoredLaserUv = false;
             if (xinputPolled)    xinput.QueueButtonPulse(input::kXInputBtnA, 4, 0.075f);
             else if (ikbActive)  bridge.QueueInProcessKeyPulse(bf1::IdkKey::Enter, 4, 0.075f);
             else                 enqueueCinemaKey(VK_RETURN);
         }
         if (rightInput.secondaryButton && !m_prevBButton) {
+            ensureCinemaWindowFocus();
+            m_hasCinemaAnchoredLaserUv = false;
             if (xinputPolled)    xinput.QueueButtonPulse(input::kXInputBtnB, 4, 0.075f);
             else if (ikbActive)  bridge.QueueInProcessKeyPulse(bf1::IdkKey::Escape, 4, 0.075f);
             else                 enqueueCinemaKey(VK_ESCAPE);
@@ -2460,29 +2904,7 @@ void VRGamePresenter::UpdateInteraction(
         m_prevAButton = rightInput.primaryButton;
         m_prevBButton = rightInput.secondaryButton;
 
-        // Wave 8: Left Grip -> LB (previous Soldier Class / UI Tab; fallback 'Q' only when !xinputPolled)
-        const bool leftGripDown = m_prevCinemaLeftGrip
-            ? (leftInput.grip > 0.40f)
-            : (leftInput.grip >= 0.60f);
-        if (leftGripDown && !m_prevCinemaLeftGrip) {
-            if (xinputPolled)    xinput.QueueButtonPulse(input::kXInputBtnLeftShoulder, 4, 0.075f);
-            else if (ikbActive)  bridge.QueueInProcessKeyPulse(bf1::IdkKey::Q, 4, 0.075f);
-            else                 enqueueCinemaKey('Q');
-        }
-        m_prevCinemaLeftGrip = leftGripDown;
-
-        // Wave 8: Right Grip -> RB (next Soldier Class / UI Tab)
-        const bool rightGripDown = m_prevCinemaRightGrip
-            ? (rightInput.grip > 0.40f)
-            : (rightInput.grip >= 0.60f);
-        if (rightGripDown && !m_prevCinemaRightGrip) {
-            if (xinputPolled)    xinput.QueueButtonPulse(input::kXInputBtnRightShoulder, 4, 0.075f);
-            else if (ikbActive)  bridge.QueueInProcessKeyPulse(bf1::IdkKey::E, 4, 0.075f);
-            else                 enqueueCinemaKey('E');
-        }
-        m_prevCinemaRightGrip = rightGripDown;
-
-        // Wave 8: Left X short-press -> XInput X (Customize Loadout on Deploy Screen),
+        // Wave 8 / 10: Left X short-press -> XInput X (Customize Loadout on Deploy Screen),
         // strictly suppressed whenever Left Grip is held for ToggleDebugHud chord!
         const bool leftXNow = leftInput.primaryButton;
         if (leftXNow && !m_prevCinemaLeftX) {
@@ -2496,6 +2918,8 @@ void VRGamePresenter::UpdateInteraction(
         } else if (m_prevCinemaLeftX) {
             const bool debugHudToggled = m_lastInputOutput.HasAction(input::GameplayAction::ToggleDebugHud);
             if (!m_cinemaLeftXSuppressed && !debugHudToggled && m_cinemaLeftXHoldSec < 0.55f) {
+                ensureCinemaWindowFocus();
+                m_hasCinemaAnchoredLaserUv = false;
                 if (xinputPolled) {
                     xinput.QueueButtonPulse(input::kXInputBtnX, 4, 0.075f);
                 }
@@ -2506,6 +2930,8 @@ void VRGamePresenter::UpdateInteraction(
         m_prevCinemaLeftX = leftXNow;
 
         if (m_lastInputOutput.HasAction(input::GameplayAction::PauseMenu)) {
+            ensureCinemaWindowFocus();
+            m_hasCinemaAnchoredLaserUv = false;
             if (xinputPolled)    xinput.QueueButtonPulse(input::kXInputBtnStart, 4, 0.075f);
             else if (ikbActive)  bridge.QueueInProcessKeyPulse(bf1::IdkKey::Escape, 4, 0.075f);
             else                 enqueueCinemaKey(VK_ESCAPE);
@@ -2568,7 +2994,7 @@ void VRGamePresenter::UpdateInteraction(
         pad.thumbLX = compMove.x;
         pad.thumbLY = compMove.y;
 
-        if (!weaponState.inMountedWeapon && m_lastInputOutput.autoSprintHeld) {
+        if (!weaponState.inMountedWeapon && (m_lastInputOutput.autoSprintHeld || m_lastInputOutput.sniperBreathHoldActive)) {
             pad.heldButtons |= input::kXInputBtnLeftThumb;
         }
 
@@ -2640,7 +3066,7 @@ void VRGamePresenter::UpdateInteraction(
             bridge.SetInProcessKeyHold(bf1::IdkKey::S, false);
             bridge.SetInProcessKeyHold(bf1::IdkKey::A, false);
             bridge.SetInProcessKeyHold(bf1::IdkKey::D, false);
-            bridge.SetInProcessKeyHold(bf1::IdkKey::LeftShift, false);
+            bridge.SetInProcessKeyHold(bf1::IdkKey::LeftShift, !weaponState.inMountedWeapon && m_lastInputOutput.sniperBreathHoldActive);
             bridge.SetInProcessKeyHold(bf1::IdkKey::Space, false);
         } else if (ikbActive) {
             // Fallback #1 (zero Win32 SendInput): in-process IKeyboard::vt[3] continuous holds
@@ -2655,7 +3081,9 @@ void VRGamePresenter::UpdateInteraction(
             bridge.SetInProcessKeyHold(bf1::IdkKey::S, effMoveS);
             bridge.SetInProcessKeyHold(bf1::IdkKey::A, effMoveA);
             bridge.SetInProcessKeyHold(bf1::IdkKey::D, effMoveD);
-            bridge.SetInProcessKeyHold(bf1::IdkKey::LeftShift, !weaponState.inMountedWeapon && m_lastInputOutput.autoSprintHeld);
+            bridge.SetInProcessKeyHold(
+                bf1::IdkKey::LeftShift,
+                !weaponState.inMountedWeapon && (m_lastInputOutput.autoSprintHeld || m_lastInputOutput.sniperBreathHoldActive));
             bridge.SetInProcessKeyHold(bf1::IdkKey::Space,     !weaponState.inMountedWeapon && m_lastInputOutput.jumpVaultHeld);
         } else {
             // Fallback #2 (ONLY if neither BorderInputNode nor XInput nor IKeyboard is active):
@@ -3100,6 +3528,7 @@ void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
     hudData.ammoReserve         = weaponState.ammoReserve;
     hudData.isTwoHandedGripping = m_lastInputOutput.foregrip.isTwoHandedGripping;
     hudData.isOneHandedWeapon   = weaponState.isOneHandedWeapon;
+    hudData.isFirearmWeapon     = weaponState.isFirearmWeapon;
     hudData.isReloading         = weaponState.isReloadingOrForcedAnim;
     hudData.isCrouching         = m_lastInputOutput.crouchHeld;
     hudData.isProne             = m_lastInputOutput.proneHeld;
@@ -3144,6 +3573,66 @@ void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
     hudData.isMultiPelletShotgun          = weaponState.isMultiPelletShotgun;
     hudData.shotgunPelletConeRad          = weaponState.shotgunPelletConeRad;
     hudData.mountedHasRealOpticalMask     = weaponState.mountedHasRealOpticalMask;
+    hudData.inDeployedMortar              = weaponState.inDeployedMortar;
+    hudData.inMortarShellCamera           = weaponState.inMortarShellCamera;
+    hudData.mortarIrisFadeAlpha           = weaponState.mortarBlinkFadeAlpha;
+    hudData.opticalScopeEyeMask           = (activeViewMode == VRViewMode::DirectHMD) ? currentPass.opticalScopeEyeMask : 0u;
+    hudData.opticalScopeIsPeriscope       = currentPass.opticalScopeIsPeriscope;
+    hudData.opticalMagnification          = currentPass.opticalMagnification;
+
+    bool hasMortarFloatingMap = false;
+    XMMATRIX mortarMapToStage = XMMatrixIdentity();
+    XMFLOAT4 mortarMapUvScaleOffset = ComputeMortarMapUvScaleOffset(1920u, 1080u);
+    if (activeViewMode == VRViewMode::DirectHMD &&
+        weaponState.inDeployedMortar &&
+        !weaponState.inMortarShellCamera &&
+        weaponState.hasMortar1pAnchor &&
+        currentPass.hasStageToWorldMatrix &&
+        m_mortarMapVB)
+    {
+        XMVECTOR detMap{};
+        const XMMATRIX stageToWorldM = XMLoadFloat4x4(&currentPass.stageToWorldMatrix);
+        const XMMATRIX worldToStageM = XMMatrixInverse(&detMap, stageToWorldM);
+        if (std::fabs(XMVectorGetX(detMap)) > 1e-6f) {
+            const XMFLOAT2 targetFwdXZ(
+                -std::sin(weaponState.mortar1pBaseYawRad),
+                -std::cos(weaponState.mortar1pBaseYawRad));
+            if (!m_hasSmoothedMortarMapFwd) {
+                m_smoothedMortarMapFwdXZ = targetFwdXZ;
+                m_hasSmoothedMortarMapFwd = true;
+            } else {
+                const float alphaMap = 1.0f - std::exp(-12.0f * std::clamp(dtSeconds, 0.001f, 0.1f));
+                m_smoothedMortarMapFwdXZ.x += (targetFwdXZ.x - m_smoothedMortarMapFwdXZ.x) * alphaMap;
+                m_smoothedMortarMapFwdXZ.y += (targetFwdXZ.y - m_smoothedMortarMapFwdXZ.y) * alphaMap;
+                const float sLen = std::sqrt(
+                    m_smoothedMortarMapFwdXZ.x * m_smoothedMortarMapFwdXZ.x +
+                    m_smoothedMortarMapFwdXZ.y * m_smoothedMortarMapFwdXZ.y);
+                if (sLen > 1e-4f) {
+                    m_smoothedMortarMapFwdXZ.x /= sLen;
+                    m_smoothedMortarMapFwdXZ.y /= sLen;
+                }
+            }
+
+            const XMFLOAT2 fwdXZ = m_smoothedMortarMapFwdXZ;
+            const XMFLOAT3& eyeW = weaponState.mortar1pEyeWorldPos;
+
+            // Wave 11.2: Low-left slanted side tactical map (+0.485m fwd, -0.285m left, -0.420m down -> ~36.8 deg downward pitch,
+            // tilted upward 55 deg around local X toward the player's downward gaze, matching shell-impact viewing pitch)
+            const XMMATRIX boardToWorld = ComputeMortarMapBoardToWorld(eyeW, fwdXZ);
+            mortarMapToStage = boardToWorld * worldToStageM;
+
+            // Anchor Mortar HE/SMOKE ammo & reload plaque cleanly outside & above the outer top brass edge of the map disc
+            const XMVECTOR mortarHudLocal = XMVectorSet(0.0f, kMortarHudCardLocalOffsetY, kMortarHudCardLocalOffsetZ, 1.0f);
+            XMStoreFloat3(&hudData.mortarHudAnchorStagePos, XMVector4Transform(mortarHudLocal, mortarMapToStage));
+            hudData.hasMortarHudAnchor = true;
+
+            // Pixel-exact aspect-independent circular BFUI (1920x1080 virtual canvas) minimap inner cutout
+            mortarMapUvScaleOffset = ComputeMortarMapUvScaleOffset(m_screenWidth, m_screenHeight);
+            hasMortarFloatingMap = true;
+        }
+    } else {
+        m_hasSmoothedMortarMapFwd = false;
+    }
 
     if (currentPass.hasStageToWorldMatrix &&
         (weaponState.inMountedWeapon || weaponState.validWeapon))
@@ -3195,6 +3684,130 @@ void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
         }
     }
 
+    // Wave 11.1: Per-Eye Horizon Roll Lock + Large-Range Weapon/Gadget-Anchored Smooth Floating Eyepiece Center
+    XMFLOAT4 eyeScopeTransforms[2]{
+        XMFLOAT4(0.0f, 0.0f, 1.0f, 0.0f),
+        XMFLOAT4(0.0f, 0.0f, 1.0f, 0.0f)
+    };
+    {
+        bool hasWorldToStageOpt = false;
+        XMMATRIX worldToStageOpt = XMMatrixIdentity();
+        if (currentPass.hasOpticalCameraMatrices && currentPass.hasStageToWorldMatrix) {
+            XMVECTOR detOpt{};
+            const XMMATRIX stageToWorldOpt = XMLoadFloat4x4(&currentPass.stageToWorldMatrix);
+            worldToStageOpt = XMMatrixInverse(&detOpt, stageToWorldOpt);
+            hasWorldToStageOpt = (std::fabs(XMVectorGetX(detOpt)) > 1e-6f);
+        }
+
+        for (size_t i = 0; i < 2u; ++i) {
+            const bool thisEyeScoped =
+                (activeViewMode == VRViewMode::DirectHMD) &&
+                viewsLocated &&
+                (i < views.size()) &&
+                ((currentPass.opticalScopeEyeMask & static_cast<uint8_t>(1u << i)) != 0u);
+            if (!thisEyeScoped) {
+                m_hasSmoothedScopeCenter[i] = false;
+                m_smoothedScopeCenterTan[i] = XMFLOAT2(0.0f, 0.0f);
+                hudData.eyepieceCenterTan[i] = XMFLOAT2(0.0f, 0.0f);
+                hudData.eyepieceRollRad[i] = 0.0f;
+                continue;
+            }
+
+            const XMMATRIX eyeMat   = math::PoseToMatrix(views[i].pose);
+            const XMVECTOR eyeRight = XMVector3Normalize(XMVectorSetW(eyeMat.r[0], 0.0f));
+            const XMVECTOR eyeUp    = XMVector3Normalize(XMVectorSetW(eyeMat.r[1], 0.0f));
+            const XMVECTOR eyeFwd   = XMVectorNegate(XMVector3Normalize(XMVectorSetW(eyeMat.r[2], 0.0f)));
+            const XMVECTOR eyePos   = XMVectorSetW(eyeMat.r[3], 0.0f);
+
+            XMVECTOR optUp      = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+            XMVECTOR optFwd     = eyeFwd;
+            XMVECTOR optLensPos = eyePos;
+            if (hasWorldToStageOpt) {
+                const XMMATRIX optStage = XMLoadFloat4x4(&currentPass.opticalCameraWorldMat[i]) * worldToStageOpt;
+                const XMVECTOR candUp  = XMVectorSetW(optStage.r[1], 0.0f);
+                const XMVECTOR candFwd = XMVectorNegate(XMVectorSetW(optStage.r[2], 0.0f));
+                if (XMVectorGetX(XMVector3LengthSq(candUp)) > 1e-6f &&
+                    XMVectorGetX(XMVector3LengthSq(candFwd)) > 1e-6f)
+                {
+                    optUp      = XMVector3Normalize(candUp);
+                    optFwd     = XMVector3Normalize(candFwd);
+                    optLensPos = XMVectorSetW(optStage.r[3], 0.0f);
+                }
+            }
+
+            // Horizon Roll Lock: project horizon-leveled optical Up onto HMD eye (Right, Up) screen plane
+            const float uX = XMVectorGetX(XMVector3Dot(optUp, eyeRight));
+            const float uY = XMVectorGetX(XMVector3Dot(optUp, eyeUp));
+            const float uLen = std::sqrt(uX * uX + uY * uY);
+            const float cosRoll = (uLen > 1e-4f) ? (uY / uLen) : 1.0f;
+            const float sinRoll = (uLen > 1e-4f) ? (uX / uLen) : 0.0f;
+            const float rollRad = std::atan2(sinRoll, cosRoll);
+
+            // Weapon/Gadget-Anchored Large-Range Smooth Floating Eyepiece Center:
+            // Holding trigger while the rifle or periscope is lowered shifts the scope window down toward the bottom edge;
+            // raising the weapon/periscope to eye height smoothly centers the scope window in front of the eyes.
+            const XMVECTOR relPos    = XMVectorSubtract(optLensPos, eyePos);
+            const XMVECTOR latOffset = XMVectorSubtract(
+                relPos,
+                XMVectorScale(optFwd, XMVectorGetX(XMVector3Dot(relPos, optFwd))));
+            const float latScale     = currentPass.opticalScopeIsPeriscope ? 1.25f : 1.65f;
+            XMVECTOR targetRay       = XMVectorAdd(optFwd, XMVectorScale(latOffset, latScale));
+            targetRay = (XMVectorGetX(XMVector3LengthSq(targetRay)) > 1e-6f)
+                ? XMVector3Normalize(targetRay)
+                : eyeFwd;
+
+            const float zFwd = (std::max)(XMVectorGetX(XMVector3Dot(targetRay, eyeFwd)), 0.22f);
+            float rawTanX = XMVectorGetX(XMVector3Dot(targetRay, eyeRight)) / zFwd;
+            float rawTanY = XMVectorGetX(XMVector3Dot(targetRay, eyeUp))    / zFwd;
+
+            const float tL = std::tan(views[i].fov.angleLeft);
+            const float tR = std::tan(views[i].fov.angleRight);
+            const float tU = std::tan(views[i].fov.angleUp);
+            const float tD = std::tan(views[i].fov.angleDown);
+            const float tanEyeR = std::tan(std::clamp(
+                currentPass.opticalEyepieceHalfAngleRad,
+                kOpticalEyepieceMinHalfAngleRad,
+                kOpticalEyepieceMaxHalfAngleRad));
+            if (currentPass.opticalScopeIsPeriscope) {
+                // Symmetric stereo-vergence-safe floating clamp for dual-tube periscope:
+                // keeps both eyes strictly parallel while letting the binocular window drop toward the lower FOV edge
+                // when trigger is held with hands lowered, and center cleanly when raised to eye height!
+                const float symHalfX  = (std::min)(-tL, tR);
+                const float symHalfY  = (std::min)(-tD, tU);
+                const float maxFloatX = std::clamp(symHalfX - 0.22f * tanEyeR, 0.32f, 0.62f);
+                const float maxFloatY = std::clamp(symHalfY - 0.14f * tanEyeR, 0.48f, 0.80f);
+                rawTanX = std::clamp(rawTanX, -maxFloatX, maxFloatX);
+                rawTanY = std::clamp(rawTanY, -maxFloatY, maxFloatY);
+            } else {
+                const float minX = tL + 0.14f * tanEyeR;
+                const float maxX = tR - 0.14f * tanEyeR;
+                const float minY = tD + 0.14f * tanEyeR;
+                const float maxY = tU - 0.14f * tanEyeR;
+                if (minX < maxX) rawTanX = std::clamp(rawTanX, minX, maxX);
+                if (minY < maxY) rawTanY = std::clamp(rawTanY, minY, maxY);
+            }
+            if (!std::isfinite(rawTanX)) rawTanX = 0.0f;
+            if (!std::isfinite(rawTanY)) rawTanY = 0.0f;
+
+            if (!m_hasSmoothedScopeCenter[i]) {
+                m_smoothedScopeCenterTan[i] = XMFLOAT2(rawTanX, rawTanY);
+                m_hasSmoothedScopeCenter[i] = true;
+            } else {
+                const float alpha = 1.0f - std::exp(-22.0f * std::clamp(dtSeconds, 0.001f, 0.1f));
+                m_smoothedScopeCenterTan[i].x += (rawTanX - m_smoothedScopeCenterTan[i].x) * alpha;
+                m_smoothedScopeCenterTan[i].y += (rawTanY - m_smoothedScopeCenterTan[i].y) * alpha;
+            }
+
+            hudData.eyepieceCenterTan[i] = m_smoothedScopeCenterTan[i];
+            hudData.eyepieceRollRad[i]   = rollRad;
+            eyeScopeTransforms[i]        = XMFLOAT4(
+                m_smoothedScopeCenterTan[i].x,
+                m_smoothedScopeCenterTan[i].y,
+                cosRoll,
+                sinRoll);
+        }
+    }
+
     m_hudOverlay.BeginFrame(vrCtx, hudData);
 
     std::vector<ColorVertex> lineVerts;
@@ -3239,7 +3852,16 @@ void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
             vrCtx->OMSetRenderTargets(1, &rtv, dsv);
             vrCtx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
 
-            const float darkClear[4] = { 0.01f, 0.01f, 0.015f, 1.0f };
+            const bool thisEyeScoped =
+                (activeViewMode == VRViewMode::DirectHMD) &&
+                (i < 2u) &&
+                ((currentPass.opticalScopeEyeMask & static_cast<uint8_t>(1u << i)) != 0u);
+            const float darkClear[4] = {
+                thisEyeScoped ? 0.0f : 0.01f,
+                thisEyeScoped ? 0.0f : 0.01f,
+                thisEyeScoped ? 0.0f : 0.015f,
+                1.0f
+            };
             vrCtx->ClearRenderTargetView(rtv, darkClear);
             vrCtx->ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
 
@@ -3257,6 +3879,12 @@ void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
 
             ScreenConstantBufferData cbData{};
             cbData.uvScaleOffset = XMFLOAT4(1.0f, 1.0f, 0.0f, 0.0f);
+            cbData.eyeFovTangents = XMFLOAT4(
+                std::tan(views[i].fov.angleLeft),
+                std::tan(views[i].fov.angleRight),
+                std::tan(views[i].fov.angleUp),
+                std::tan(views[i].fov.angleDown));
+            cbData.scopeTransform = XMFLOAT4(0.0f, 0.0f, 1.0f, 0.0f);
 
             const bool useSrgbSrv = m_xrContext->IsSwapchainSRGB();
             ID3D11ShaderResourceView* copySrv  = (useSrgbSrv && copySrvSrgb)  ? copySrvSrgb  : copySrvUnorm;
@@ -3265,23 +3893,37 @@ void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
 
             if (activeViewMode == VRViewMode::DirectHMD) {
                 cbData.modelViewProjection = XMMatrixIdentity();
-                cbData.borderControl = XMFLOAT4(0.0f, 0.0f, 0.0f, 0.0f);
-                if (passKind == bf1::EnginePassKind::StereoSplitSBS) {
-                    cbData.uvScaleOffset = XMFLOAT4(0.5f, 1.0f, (i == 0) ? 0.0f : 0.5f, 0.0f);
-                } else if (passKind == bf1::EnginePassKind::StereoSplitTB) {
-                    cbData.uvScaleOffset = XMFLOAT4(1.0f, 0.5f, 0.0f, (i == 0) ? 0.0f : 0.5f);
-                } else if (useSeparateStereoTextures) {
-                    // 双遍同 Tick 真立体：按 OpenXR 物理非对称子视锥精确裁切，使左右眼 0 度光轴 100% 重合于无穷远平行视线
-                    cbData.uvScaleOffset = math::ComputeAsymmetricSubfrustumUvScaleOffset(views[i].fov);
-                } else if (passKind == bf1::EnginePassKind::Mono6DoF && views.size() >= 2) {
-                    XrFovf monoUnionFov{};
-                    monoUnionFov.angleLeft  = (std::min)(views[0].fov.angleLeft,  views[1].fov.angleLeft);
-                    monoUnionFov.angleRight = (std::max)(views[0].fov.angleRight, views[1].fov.angleRight);
-                    monoUnionFov.angleUp    = (std::max)(views[0].fov.angleUp,    views[1].fov.angleUp);
-                    monoUnionFov.angleDown  = (std::min)(views[0].fov.angleDown,  views[1].fov.angleDown);
-                    cbData.uvScaleOffset = math::ComputeSubfrustumUvScaleOffset(
-                        views[i].fov,
-                        math::MakeSymmetricEnvelopeFov(monoUnionFov));
+                if (thisEyeScoped) {
+                    const float tanEyepiece = std::tan(std::clamp(
+                        currentPass.opticalEyepieceHalfAngleRad,
+                        kOpticalEyepieceMinHalfAngleRad,
+                        kOpticalEyepieceMaxHalfAngleRad));
+                    cbData.uvScaleOffset = XMFLOAT4(1.0f, 1.0f, 0.0f, 0.0f);
+                    cbData.borderControl = XMFLOAT4(
+                        1.0f,
+                        tanEyepiece,
+                        currentPass.opticalScopeIsPeriscope ? 2.0f : 1.0f,
+                        currentPass.opticalMagnification);
+                    cbData.scopeTransform = eyeScopeTransforms[i];
+                } else {
+                    cbData.borderControl = XMFLOAT4(0.0f, 0.0f, 0.0f, 0.0f);
+                    if (passKind == bf1::EnginePassKind::StereoSplitSBS) {
+                        cbData.uvScaleOffset = XMFLOAT4(0.5f, 1.0f, (i == 0) ? 0.0f : 0.5f, 0.0f);
+                    } else if (passKind == bf1::EnginePassKind::StereoSplitTB) {
+                        cbData.uvScaleOffset = XMFLOAT4(1.0f, 0.5f, 0.0f, (i == 0) ? 0.0f : 0.5f);
+                    } else if (useSeparateStereoTextures) {
+                        // 双遍同 Tick 真立体：按 OpenXR 物理非对称子视锥精确裁切，使左右眼 0 度光轴 100% 重合于无穷远平行视线
+                        cbData.uvScaleOffset = math::ComputeAsymmetricSubfrustumUvScaleOffset(views[i].fov);
+                    } else if (passKind == bf1::EnginePassKind::Mono6DoF && views.size() >= 2) {
+                        XrFovf monoUnionFov{};
+                        monoUnionFov.angleLeft  = (std::min)(views[0].fov.angleLeft,  views[1].fov.angleLeft);
+                        monoUnionFov.angleRight = (std::max)(views[0].fov.angleRight, views[1].fov.angleRight);
+                        monoUnionFov.angleUp    = (std::max)(views[0].fov.angleUp,    views[1].fov.angleUp);
+                        monoUnionFov.angleDown  = (std::min)(views[0].fov.angleDown,  views[1].fov.angleDown);
+                        cbData.uvScaleOffset = math::ComputeSubfrustumUvScaleOffset(
+                            views[i].fov,
+                            math::MakeSymmetricEnvelopeFov(monoUnionFov));
+                    }
                 }
 
                 D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -3300,10 +3942,37 @@ void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
                 vrCtx->PSSetShaderResources(0, 1, &eyeSrv);
                 vrCtx->DrawIndexed(6, 0, 0);
 
-                // Overlay 3D Diegetic HUD, 3D Hit-Depth Reticle, Comfort Vignette & Head-in-Wall Fade
+                // Wave 11: Render 3D Stage-Space Floating Mortar Tactical Map Board (samples Eye-0 leftSrv for BOTH eyes -> zero binocular disparity!)
+                if (!thisEyeScoped && hasMortarFloatingMap) {
+                    ID3D11ShaderResourceView* mapSrv = (leftSrv != nullptr) ? leftSrv : copySrv;
+                    if (mapSrv != nullptr) {
+                        const XMMATRIX stageFromEye = math::PoseToMatrix(views[i].pose);
+                        XMVECTOR detEye{};
+                        const XMMATRIX viewStage  = XMMatrixInverse(&detEye, stageFromEye);
+                        const XMMATRIX projMatrix = math::CreateProjectionMatrixD3D11(views[i].fov, 0.05f, 500.0f, false);
+                        const XMMATRIX vpStage    = viewStage * projMatrix;
+
+                        ScreenConstantBufferData mapCb{};
+                        mapCb.modelViewProjection = mortarMapToStage * vpStage;
+                        mapCb.uvScaleOffset       = mortarMapUvScaleOffset;
+                        mapCb.borderControl       = XMFLOAT4(2.0f, 0.0f, 0.0f, 0.0f);
+                        mapCb.eyeFovTangents      = cbData.eyeFovTangents;
+                        mapCb.scopeTransform      = XMFLOAT4(0.0f, 0.0f, 1.0f, 0.0f);
+                        if (SUCCEEDED(vrCtx->Map(m_constantBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+                            *reinterpret_cast<ScreenConstantBufferData*>(mapped.pData) = mapCb;
+                            vrCtx->Unmap(m_constantBuffer.Get(), 0);
+                        }
+                        vrCtx->IASetVertexBuffers(0, 1, m_mortarMapVB.GetAddressOf(), &stride, &offset);
+                        vrCtx->IASetIndexBuffer(m_screenIB.Get(), DXGI_FORMAT_R16_UINT, 0);
+                        vrCtx->PSSetShaderResources(0, 1, &mapSrv);
+                        vrCtx->DrawIndexed(6, 0, 0);
+                    }
+                }
+
+                // Overlay 3D Diegetic HUD, 3D Hit-Depth Reticle, Comfort Vignette & Head-in-Wall / Mortar Blink Fade
                 ID3D11ShaderResourceView* nullSrvPre = nullptr;
                 vrCtx->PSSetShaderResources(0, 1, &nullSrvPre);
-                m_hudOverlay.RenderForEye(vrCtx, views[i], hudData);
+                m_hudOverlay.RenderForEye(vrCtx, i, views[i], hudData);
             } else {
                 // Wave 5.1: Borderless lazy-follow Cinema screen rendered directly in OpenXR Stage space
                 const XMMATRIX stageFromEye = math::PoseToMatrix(views[i].pose);
@@ -3348,7 +4017,7 @@ void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
                 if (hudData.showInHmdDebugPanel) {
                     ID3D11ShaderResourceView* nullSrvCin = nullptr;
                     vrCtx->PSSetShaderResources(0, 1, &nullSrvCin);
-                    m_hudOverlay.RenderForEye(vrCtx, views[i], hudData);
+                    m_hudOverlay.RenderForEye(vrCtx, i, views[i], hudData);
                 }
             }
 
@@ -3564,8 +4233,12 @@ void VRGamePresenter::ProcessOpenXrFrame(const AsyncXrFramePacket& pkt, bool onA
                 const float dy = centerHmdPose.position.y - m_hmdRecenterStagePos.y;
                 const float dz = centerHmdPose.position.z - m_hmdRecenterStagePos.z;
                 const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-                if (dist > 0.18f) {
-                    SnapStagePositionToHmdPreservingYaw(centerHmdPose, "gunner_leash_0.18m");
+                const float leashMeters =
+                    (pkt.weaponState.inDeployedMortar && !pkt.weaponState.inMortarShellCamera)
+                        ? 0.65f
+                        : 0.18f;
+                if (dist > leashMeters) {
+                    SnapStagePositionToHmdPreservingYaw(centerHmdPose, "gunner_leash");
                 }
             }
         }
@@ -4012,9 +4685,9 @@ bool VRGamePresenter::OnPresent(IDXGISwapChain* swapChain) {
             if (m_continuousCinemaFrames < 1000) {
                 ++m_continuousCinemaFrames;
             }
-            constexpr uint32_t kCinemaRestoreWindowFrames = 90;
-            if (m_hasSavedDesktopWindowRect && m_continuousCinemaFrames >= kCinemaRestoreWindowFrames) {
-                RestoreDesktopWindowRect("continuous_cinema_90_frames");
+            constexpr uint32_t kCinemaFitWindowFrames = 6;
+            if (m_continuousCinemaFrames >= kCinemaFitWindowFrames) {
+                SyncWindowToCinemaDesktopWorkArea(swapChain);
             }
         }
         EnsureGameWindowFocusedAndCursorLocked();
@@ -4197,8 +4870,17 @@ void VRGamePresenter::Shutdown() {
         m_sharedWorldPickupPreAlignHand = 0;
         m_sharedUnlockEngineMultithreading = true;
         m_sharedReuseLeftEyeSunShadows = true;
+        m_sharedOpticalScopeEyeMask = 0;
+        m_sharedOpticalScopeIsPeriscope = false;
+        m_sharedOpticalScopeIsElevatedPeriscope = false;
+        m_sharedOpticalMagnification = 1.0f;
     }
 
+    m_hasSmoothedMortarMapFwd = false;
+    m_hasSmoothedScopeCenter[0] = false;
+    m_hasSmoothedScopeCenter[1] = false;
+    m_smoothedScopeCenterTan[0] = XMFLOAT2(0.0f, 0.0f);
+    m_smoothedScopeCenterTan[1] = XMFLOAT2(0.0f, 0.0f);
     m_cinemaPoseInitialized = false;
     m_cinemaFollowLatched = false;
 
@@ -4261,6 +4943,7 @@ void VRGamePresenter::Shutdown() {
     m_screenIB.Reset();
     m_fullscreenVB.Reset();
     m_fullscreenIB.Reset();
+    m_mortarMapVB.Reset();
     m_colorVS.Reset();
     m_colorPS.Reset();
     m_colorLayout.Reset();

@@ -55,7 +55,9 @@ struct ScreenVertex {
 struct alignas(16) ScreenConstantBufferData {
     DirectX::XMMATRIX modelViewProjection;
     DirectX::XMFLOAT4 uvScaleOffset;
-    DirectX::XMFLOAT4 borderControl; // x = enableBorder (1.0 for Cinema, 0.0 for DirectHMD fullscreen blit)
+    DirectX::XMFLOAT4 borderControl;  // x: 0=normal blit, 1=optical eyecup+reticle, 2=3D Circular Mortar Map; y=tanEyepieceHalf; z=reticleStyle; w=mag
+    DirectX::XMFLOAT4 eyeFovTangents; // (tanLeft, tanRight, tanUp, tanDown) of current OpenXR eyeView.fov
+    DirectX::XMFLOAT4 scopeTransform; // (centerTanX, centerTanY, cosRoll, sinRoll) for horizon-locked weapon-anchored floating eyepiece
 };
 
 struct ColorVertex {
@@ -231,6 +233,68 @@ public:
         return true;
     }
 
+    static constexpr float kMortarMapHalfExtentMeters     = 0.25f;        // 0.50m diameter full 512x512 artillery tactical map board
+    static constexpr float kMortarMapForwardOffsetMeters  = 0.485f;
+    static constexpr float kMortarMapLeftOffsetMeters     = 0.285f;
+    static constexpr float kMortarMapDownOffsetMeters     = 0.420f;
+    static constexpr float kMortarMapTiltUpRadians        = -0.95993109f; // -55.0 deg around local +X (tilts +Z normal upward 55 deg toward face)
+    static constexpr float kMortarHudCardLocalOffsetY     = 0.335f;       // +8.5cm outside outer top brass rim (r = 0.250m)
+    static constexpr float kMortarHudCardLocalOffsetZ     = 0.020f;
+    static constexpr float kOpticalEyepieceMinHalfAngleRad = 0.20f;
+    static constexpr float kOpticalEyepieceMaxHalfAngleRad = 0.85f;
+
+    // Wave 11.3 纯函数：按 DICE 原生 MPSoldierHudWidget EBX 解包的迫击炮专属放大版大地图完整尺寸重新采样：
+    //   - 步兵常态小地图为 Vec2(256, 256)，而架设迫击炮/火炮时 DynamicDataContainer 自动将 MinimapWidget.Size 切换为 Vec2(512, 512)，
+    //     锚点 Anchor=(0.0, 1.0) 左下角、Offset=(50.0, -50.0)，即虚拟 1920x1080 画布下完整圆盘位于 [50..562] x [50..562]，
+    //     圆心严格在 (306.0, 306.0)、半径 256.0！
+    //   - 取外框直径 kVirtDiam = 544.0 (left=34.0, bottom=34.0)，令 PS 内圈铜框边界 (r = 0.948 -> 0.948 * 272 = 257.86 px)
+    //     100% 完整包裹整张 512x512 迫击炮火炮大地图、红点与街道底图（同时放开 16:9 下 mapDv=544/1080=0.5037 的上限至 0.85）！
+    static inline DirectX::XMFLOAT4 ComputeMortarMapUvScaleOffset(UINT screenWidth, UINT screenHeight) noexcept {
+        const float W = static_cast<float>((std::max)(screenWidth, 1u));
+        const float H = static_cast<float>((std::max)(screenHeight, 1u));
+        const float uiScale = (std::min)(W / 1920.0f, H / 1080.0f);
+        constexpr float kVirtDiam   = 544.0f;
+        constexpr float kVirtLeft   = 34.0f;
+        constexpr float kVirtBottom = 34.0f;
+        const float diamPx = kVirtDiam * uiScale;
+        const float leftPx = kVirtLeft * uiScale;
+        const float botPx  = kVirtBottom * uiScale;
+        const float mapDu  = std::clamp(diamPx / W, 0.08f, 0.85f);
+        const float mapDv  = std::clamp(diamPx / H, 0.08f, 0.85f);
+        const float mapU0  = std::clamp(leftPx / W, 0.0f, 1.0f - mapDu);
+        const float mapV0  = std::clamp(1.0f - (botPx + diamPx) / H, 0.0f, 1.0f - mapDv);
+        return DirectX::XMFLOAT4(mapDu, mapDv, mapU0, mapV0);
+    }
+
+    // Wave 11.2 纯函数：迫击炮跪姿左下方侧置斜面战术地图世界矩阵
+    //   - 相对 mortar1pEyeWorldPos 前方 +0.485m、左侧 -0.285m、下方 -0.420m（约 36.8° 舒适俯视俯角，与升空跟弹俯视角度一致）；
+    //   - 绕局部 X 轴朝脸仰起 55° 并水平朝向人眼，使盘面法线 (+Z) 正对玩家俯视视线 (dot > 0.94)。
+    static inline DirectX::XMMATRIX ComputeMortarMapBoardToWorld(
+        const DirectX::XMFLOAT3& eyeWorldPos,
+        const DirectX::XMFLOAT2& rawFwdXZ,
+        DirectX::XMFLOAT3* outBoardCenterWorld = nullptr) noexcept
+    {
+        const float fLen = std::sqrt(rawFwdXZ.x * rawFwdXZ.x + rawFwdXZ.y * rawFwdXZ.y);
+        const DirectX::XMFLOAT2 fwdXZ = (std::isfinite(fLen) && fLen > 1e-4f)
+            ? DirectX::XMFLOAT2(rawFwdXZ.x / fLen, rawFwdXZ.y / fLen)
+            : DirectX::XMFLOAT2(0.0f, -1.0f);
+        const DirectX::XMFLOAT2 rightXZ(-fwdXZ.y, fwdXZ.x); // cross((fwdX,0,fwdZ), (0,1,0)) = (-fwdZ, 0, fwdX)
+
+        const DirectX::XMFLOAT3 boardCenterW(
+            eyeWorldPos.x + fwdXZ.x * kMortarMapForwardOffsetMeters - rightXZ.x * kMortarMapLeftOffsetMeters,
+            eyeWorldPos.y - kMortarMapDownOffsetMeters,
+            eyeWorldPos.z + fwdXZ.y * kMortarMapForwardOffsetMeters - rightXZ.y * kMortarMapLeftOffsetMeters);
+        if (outBoardCenterWorld != nullptr) {
+            *outBoardCenterWorld = boardCenterW;
+        }
+        const float toEyeX = eyeWorldPos.x - boardCenterW.x;
+        const float toEyeZ = eyeWorldPos.z - boardCenterW.z;
+        const float boardYawW = std::atan2(toEyeX, toEyeZ);
+        return DirectX::XMMatrixRotationX(kMortarMapTiltUpRadians) *
+               DirectX::XMMatrixRotationY(boardYawW) *
+               DirectX::XMMatrixTranslation(boardCenterW.x, boardCenterW.y, boardCenterW.z);
+    }
+
     void OnResizeBuffersPre();
     void OnResizeBuffersPost(IDXGISwapChain* swapChain, UINT width, UINT height);
     void Shutdown();
@@ -257,6 +321,12 @@ private:
         bool hasValidPoses = false;
         DirectX::XMFLOAT4X4 stageToWorldMatrix = bf1::MakeIdentityFloat4x4();
         bool hasStageToWorldMatrix = false;
+        uint8_t opticalScopeEyeMask = 0;
+        float opticalEyepieceHalfAngleRad = bf1::kRifleScopeEyepieceHalfAngleRad;
+        float opticalMagnification = 1.0f;
+        bool opticalScopeIsPeriscope = false;
+        bool hasOpticalCameraMatrices = false;
+        DirectX::XMFLOAT4X4 opticalCameraWorldMat[2]{ bf1::MakeIdentityFloat4x4(), bf1::MakeIdentityFloat4x4() };
     };
 
     static constexpr uint32_t kAsyncSlots = 2;
@@ -337,6 +407,7 @@ private:
     DirectX::XMMATRIX GetCinemaScreenToStageMatrix() const noexcept;
     void UpdateDesiredVrResolutionFromOpenXR();
     void SyncWindowToSteamVrResolution(IDXGISwapChain* swapChain);
+    void SyncWindowToCinemaDesktopWorkArea(IDXGISwapChain* swapChain);
     void RestoreDesktopWindowRect(const char* reason);
     void EnsureVrWindowSubclassInstalled();
     void UninstallVrWindowSubclass();
@@ -453,6 +524,10 @@ private:
     UINT m_lastTriggeredVrHeight = 0;
     uint32_t m_resizeTriggerAttempts = 0;
     uint64_t m_lastResizeTriggerFrame = 0;
+    UINT m_lastTriggeredCinemaWidth = 0;
+    UINT m_lastTriggeredCinemaHeight = 0;
+    uint32_t m_cinemaResizeTriggerAttempts = 0;
+    uint64_t m_lastCinemaResizeTriggerFrame = 0;
     uint32_t m_continuousCinemaFrames = 0;
     bool m_loggedFullscreenAutoExit = false;
 
@@ -466,6 +541,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> m_screenIB;
     Microsoft::WRL::ComPtr<ID3D11Buffer> m_fullscreenVB;
     Microsoft::WRL::ComPtr<ID3D11Buffer> m_fullscreenIB;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> m_mortarMapVB;
     Microsoft::WRL::ComPtr<ID3D11Buffer> m_dynamicLinesVB;
     Microsoft::WRL::ComPtr<ID3D11Buffer> m_constantBuffer;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> m_samplerState;
@@ -557,6 +633,14 @@ private:
     uint8_t m_sharedWorldPickupPreAlignHand = 0; // 0=None, 1=Right, 2=Left
     bool m_sharedUnlockEngineMultithreading = true;
     bool m_sharedReuseLeftEyeSunShadows = true;
+    uint8_t m_sharedOpticalScopeEyeMask = 0;
+    bool m_sharedOpticalScopeIsPeriscope = false;
+    bool m_sharedOpticalScopeIsElevatedPeriscope = false;
+    float m_sharedOpticalMagnification = 1.0f;
+    bool m_hasSmoothedMortarMapFwd = false;
+    DirectX::XMFLOAT2 m_smoothedMortarMapFwdXZ{ 0.0f, -1.0f };
+    bool m_hasSmoothedScopeCenter[2]{ false, false };
+    DirectX::XMFLOAT2 m_smoothedScopeCenterTan[2]{ { 0.0f, 0.0f }, { 0.0f, 0.0f } };
 
     // Wave 5.1: Borderless Cinema screen smooth lazy-follow state (OpenXR Stage space)
     bool m_cinemaPoseInitialized = false;
@@ -588,9 +672,15 @@ private:
     bool m_prevStickRight = false;
     bool m_prevL3R3Chord = false;
 
-    // Wave 8: CinemaFlat laser click/scroll & multiplayer deploy virtual XInput edge states
+    // Wave 8 / 10: CinemaFlat laser click/scroll, anti-jitter focus guard & zero-misfire gamepad UI navigation states
     bool m_wasInCinemaMode = false;
     bool m_cinemaTriggerWaitRelease = false;
+    bool m_hasCinemaAnchoredLaserUv = false;
+    DirectX::XMFLOAT2 m_cinemaAnchoredLaserUv{ 0.5f, 0.5f };
+    uint32_t m_cinemaMinClickHoldFrames = 0;
+    int m_cinemaStickDir = 0;
+    float m_cinemaStickRepeatTimerSec = 0.0f;
+    int m_cinemaTabStickDir = 0;
     float m_cinemaWheelAccum = 0.0f;
     bool m_prevCinemaWheelActive = false;
     bool m_prevCinemaLeftGrip = false;

@@ -697,6 +697,8 @@ pub(crate) fn install_vr_mode_impl(
         });
     }
 
+    let _ = disarm_ea_igo_shared_memory_best_effort();
+
     let platform = detect_platform(game_dir);
 
     // 1. If game_dir is a normal directory (not Junction), remove accidental manual drop-ins and rename -> Battlefield 1_Vanilla
@@ -868,6 +870,50 @@ pub(crate) fn restore_vanilla_mode_impl(
     Ok("已恢复纯净官方原版，可安全进行在线联机。".to_string())
 }
 
+/// Disarm EA App / Origin In-Game Overlay shared configuration (`IGOSharedMemFileMap`)
+/// right before launching `bf1.exe` or `BF1OFFLINE.exe`.
+/// Zeroing bytes `[0..3]` (`enableIGO`, `enableIGOLog`, `enableIGODebugMenu`, `enableIGOAPI`)
+/// causes `IGO64.dll` DllMain to exit immediately ("IGO disabled for this process")
+/// without hooking DXGI/XInput/CreateProcess or infecting child `vrmonitor.exe` processes.
+pub fn disarm_ea_igo_shared_memory_best_effort() -> bool {
+    const FILE_MAP_READ_WRITE: u32 = 0x0004 | 0x0002;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenFileMappingA(dwDesiredAccess: u32, bInheritHandle: i32, lpName: *const u8) -> *mut core::ffi::c_void;
+        fn MapViewOfFile(
+            hFileMappingObject: *mut core::ffi::c_void,
+            dwDesiredAccess: u32,
+            dwFileOffsetHigh: u32,
+            dwFileOffsetLow: u32,
+            dwNumberOfBytesToMap: usize,
+        ) -> *mut u8;
+        fn UnmapViewOfFile(lpBaseAddress: *const core::ffi::c_void) -> i32;
+        fn CloseHandle(hObject: *mut core::ffi::c_void) -> i32;
+    }
+
+    unsafe {
+        let h_map = OpenFileMappingA(FILE_MAP_READ_WRITE, 0, b"IGOSharedMemFileMap\0".as_ptr());
+        if h_map.is_null() {
+            return false;
+        }
+        let mut changed = false;
+        let view = MapViewOfFile(h_map, FILE_MAP_READ_WRITE, 0, 0, 4);
+        if !view.is_null() {
+            for i in 0..4usize {
+                let p = view.add(i);
+                if core::ptr::read_volatile(p) != 0 {
+                    core::ptr::write_volatile(p, 0);
+                    changed = true;
+                }
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            let _ = UnmapViewOfFile(view as *const core::ffi::c_void);
+        }
+        let _ = CloseHandle(h_map);
+        changed
+    }
+}
+
 pub fn launch_vr_game_for_dir(
     game_dir: &Path,
     payload: Option<&PayloadPaths>,
@@ -896,6 +942,8 @@ pub fn launch_vr_game_for_dir(
     } else if let Some(p) = profsave_path {
         let _ = enforce_profsave_dx11(p)?;
     }
+
+    let _ = disarm_ea_igo_shared_memory_best_effort();
 
     let platform = detect_platform(game_dir);
     if platform == "Steam" {

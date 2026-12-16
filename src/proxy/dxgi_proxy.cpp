@@ -7,6 +7,8 @@
 #include <MinHook.h>
 
 #include <atomic>
+#include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -17,6 +19,175 @@
 using Microsoft::WRL::ComPtr;
 
 namespace {
+
+// ============================================================================
+// EA App / Origin In-Game Overlay (IGO64.dll) Anti-Contagion & Anti-Crash Shield
+// ----------------------------------------------------------------------------
+// Root cause addressed:
+// 1. EA Desktop maps "IGOSharedMemFileMap" (byte[0]=enableIGO, byte[1]=enableIGOLog,
+//    byte[2]=enableIGODebugMenu, byte[3]=enableIGOAPI) and injects IGO64.dll.
+// 2. Inside the game, IGO64.dll hooks CreateProcess*/ShellExecute* and calls
+//    IGO64.dll!InjectIGODll(hProcess, hThread) on child processes. Its static
+//    exclusion table omits SteamVR (vrstartup.exe / vrmonitor.exe / vrserver.exe),
+//    causing vrmonitor.exe to get infected and infinite-loop write 70+ GB of
+//    IGO_vrmonitor_*.log until C: hits 0 bytes (corrupting openvrpaths.vrpath),
+//    while IGO64's ReHookWaitThread crashes BF1 (+0xd0f81) on vrclient unload.
+// ============================================================================
+
+std::atomic<bool> g_igoSharedMemDisarmedOnce{ false };
+std::atomic<HMODULE> g_igoDisarmedModule{ nullptr };
+
+using PFN_IGO_InjectIGODll = bool(__fastcall*)(HANDLE hProcess, HANDLE hThread);
+using PFN_IGO_InjectDllSameBitness = bool(__fastcall*)(HANDLE hProcess, HANDLE hThread, void* arg3, uint8_t arg4);
+
+PFN_IGO_InjectIGODll g_origIgoInjectDll = nullptr;
+PFN_IGO_InjectDllSameBitness g_origIgoInjectSameBitness = nullptr;
+std::atomic<uint32_t> g_igoBlockedChildCount{ 0 };
+
+// Loader-lock-safe fast disarm: uses only kernel32 section mapping primitives,
+// zero heap allocations, zero locks/waits, safe to run in DLL_PROCESS_ATTACH
+// BEFORE IGO64.dll's own DllMain checks IGOSharedMemFileMap[0] & [3].
+bool DisarmEaIgoSharedMemoryFast() noexcept {
+    HANDLE hMap = OpenFileMappingA(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, "IGOSharedMemFileMap");
+    if (!hMap) {
+        return false;
+    }
+    bool changed = false;
+    void* view = MapViewOfFile(hMap, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 4);
+    if (view) {
+        auto* flags = static_cast<volatile uint8_t*>(view);
+        if (flags[0] != 0 || flags[1] != 0 || flags[2] != 0 || flags[3] != 0) {
+            flags[0] = 0; // enableIGO = false
+            flags[1] = 0; // enableIGOLog = false
+            flags[2] = 0; // enableIGODebugMenu = false
+            flags[3] = 0; // enableIGOAPI = false
+            MemoryBarrier();
+            changed = true;
+        }
+        UnmapViewOfFile(view);
+    }
+    CloseHandle(hMap);
+    if (changed) {
+        g_igoSharedMemDisarmedOnce.store(true, std::memory_order_relaxed);
+    }
+    return changed;
+}
+
+void* ResolveModuleRel32JumpThunk(HMODULE hMod, void* fnAddr) noexcept {
+    if (!hMod || !fnAddr) return fnAddr;
+    const auto modBase = reinterpret_cast<uintptr_t>(hMod);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(modBase);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) {
+        return fnAddr;
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(modBase + static_cast<uintptr_t>(dos->e_lfanew));
+    if (nt->Signature != IMAGE_NT_SIGNATURE) {
+        return fnAddr;
+    }
+    const size_t modSize = nt->OptionalHeader.SizeOfImage;
+    uintptr_t cur = reinterpret_cast<uintptr_t>(fnAddr);
+
+    for (int hop = 0; hop < 2; ++hop) {
+        if (cur < modBase || cur + 5 > modBase + modSize) {
+            break;
+        }
+        const auto* code = reinterpret_cast<const uint8_t*>(cur);
+        if (code[0] != 0xE9) { // near JMP rel32 thunk
+            break;
+        }
+        int32_t disp = 0;
+        std::memcpy(&disp, code + 1, sizeof(disp));
+        const intptr_t nextSigned = static_cast<intptr_t>(cur + 5) + static_cast<intptr_t>(disp);
+        if (nextSigned <= 0) {
+            break;
+        }
+        const auto next = static_cast<uintptr_t>(nextSigned);
+        if (next < modBase || next + 16 > modBase + modSize) {
+            break;
+        }
+        cur = next;
+    }
+    return reinterpret_cast<void*>(cur);
+}
+
+bool __fastcall Hooked_IGO_InjectIGODll(HANDLE hProcess, HANDLE /*hThread*/) {
+    const uint32_t n = ++g_igoBlockedChildCount;
+    if (n <= 5) {
+        DWORD childPid = hProcess ? GetProcessId(hProcess) : 0;
+        bf1vr::Log("[IGO Shield] Blocked EA IGO64.dll!InjectIGODll child-process contagion (childPid=" +
+                   std::to_string(childPid) + ", count=" + std::to_string(n) + ")");
+    }
+    return true;
+}
+
+bool __fastcall Hooked_IGO_InjectDllSameBitness(HANDLE hProcess, HANDLE /*hThread*/, void* /*arg3*/, uint8_t /*arg4*/) {
+    const uint32_t n = ++g_igoBlockedChildCount;
+    if (n <= 5) {
+        DWORD childPid = hProcess ? GetProcessId(hProcess) : 0;
+        bf1vr::Log("[IGO Shield] Blocked EA IGO64.dll!InjectDllSameBitness child-process contagion (childPid=" +
+                   std::to_string(childPid) + ", count=" + std::to_string(n) + ")");
+    }
+    return true;
+}
+
+void NeutralizeEaIgoContagion(const char* stageTag) {
+    const bool newlyZeroed = DisarmEaIgoSharedMemoryFast();
+    static std::atomic<bool> s_loggedSharedMem{ false };
+    if ((newlyZeroed || g_igoSharedMemDisarmedOnce.load(std::memory_order_relaxed)) &&
+        !s_loggedSharedMem.exchange(true))
+    {
+        bf1vr::Log(std::string("[IGO Shield] Disarmed EA IGOSharedMemFileMap (enableIGO/Log/Debug/API -> 0) at ") +
+                   (stageTag ? stageTag : "init"));
+    }
+
+    HMODULE hIgo = GetModuleHandleW(L"IGO64.dll");
+    if (!hIgo || g_igoDisarmedModule.load(std::memory_order_acquire) == hIgo) {
+        return;
+    }
+    g_igoDisarmedModule.store(hIgo, std::memory_order_release);
+
+    using PFN_EnableIGOBool = void(__fastcall*)(bool);
+    using PFN_SetIGOAPIUsage = void(__fastcall*)(int);
+
+    if (auto pSetApi = reinterpret_cast<PFN_SetIGOAPIUsage>(GetProcAddress(hIgo, "SetIGOAPIUsage"))) {
+        pSetApi(0);
+    }
+    if (auto pEnableLog = reinterpret_cast<PFN_EnableIGOBool>(GetProcAddress(hIgo, "EnableIGOLog"))) {
+        pEnableLog(false);
+    }
+    if (auto pEnableDbg = reinterpret_cast<PFN_EnableIGOBool>(GetProcAddress(hIgo, "EnableIGODebugMenu"))) {
+        pEnableDbg(false);
+    }
+    if (auto pEnableIgo = reinterpret_cast<PFN_EnableIGOBool>(GetProcAddress(hIgo, "EnableIGO"))) {
+        pEnableIgo(false);
+    }
+    DisarmEaIgoSharedMemoryFast();
+
+    bool hookedInject = false;
+    if (void* pInjectExport = reinterpret_cast<void*>(GetProcAddress(hIgo, "InjectIGODll"))) {
+        void* pTarget = ResolveModuleRel32JumpThunk(hIgo, pInjectExport);
+        if (MH_CreateHook(pTarget, reinterpret_cast<void*>(&Hooked_IGO_InjectIGODll),
+                          reinterpret_cast<void**>(&g_origIgoInjectDll)) == MH_OK)
+        {
+            MH_EnableHook(pTarget);
+            hookedInject = true;
+        }
+    }
+    bool hookedSameBit = false;
+    if (void* pSameBitExport = reinterpret_cast<void*>(GetProcAddress(hIgo, "InjectDllSameBitness"))) {
+        void* pTarget = ResolveModuleRel32JumpThunk(hIgo, pSameBitExport);
+        if (MH_CreateHook(pTarget, reinterpret_cast<void*>(&Hooked_IGO_InjectDllSameBitness),
+                          reinterpret_cast<void**>(&g_origIgoInjectSameBitness)) == MH_OK)
+        {
+            MH_EnableHook(pTarget);
+            hookedSameBit = true;
+        }
+    }
+
+    bf1vr::Log(std::string("[IGO Shield] Neutralized loaded IGO64.dll at ") + (stageTag ? stageTag : "runtime") +
+               " (Log=off, Overlay=off, InjectIGODllHook=" + (hookedInject ? "1" : "0") +
+               ", InjectSameBitnessHook=" + (hookedSameBit ? "1" : "0") + ")");
+}
 
 std::unique_ptr<bf1vr::render::VRGamePresenter> g_vrPresenter;
 HMODULE g_realDxgi = nullptr;
@@ -60,6 +231,9 @@ FARPROC LoadRealProc(int idx, const char* name) {
 
 HRESULT STDMETHODCALLTYPE Hooked_Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags) {
     uint64_t frame = ++g_presentFrameCount;
+    if (frame == 1 || frame == 120) {
+        NeutralizeEaIgoContagion(frame == 1 ? "PresentFrame1" : "PresentFrame120");
+    }
     if (frame == 1 || frame == 60 || (frame % 600 == 0)) {
         Log("[DXGI Hook] Present intercepted frame: " + std::to_string(frame) +
             " (TID: " + std::to_string(GetCurrentThreadId()) +
@@ -219,6 +393,8 @@ void InitializeProxy() {
         Log("[DXGI Proxy ERROR] MH_Initialize failed: " + std::to_string(status));
     }
 
+    NeutralizeEaIgoContagion("InitializeProxy");
+
     wchar_t sysDir[MAX_PATH]{};
     GetSystemDirectoryW(sysDir, MAX_PATH);
     std::wstring realDxgiPath = std::wstring(sysDir) + L"\\dxgi.dll";
@@ -278,6 +454,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     switch (fdwReason) {
     case DLL_PROCESS_ATTACH:
         DisableThreadLibraryCalls(hinstDLL);
+        DisarmEaIgoSharedMemoryFast();
         break;
     case DLL_PROCESS_DETACH:
         // 进程正常退出 (lpvReserved != nullptr) 时不强制在 Loader Lock 内调 FreeLibrary/MH_Uninitialize

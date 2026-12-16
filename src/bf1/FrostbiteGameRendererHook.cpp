@@ -143,9 +143,13 @@ struct ActiveTickStereoContext {
     int currentEyeSlot = 0;
     XrPosef currentEyePose{};
     XrFovf currentEyeFov{};
+    bool useCustomOpticalView[2]{ false, false };
+    DirectX::XMFLOAT4X4 customOpticalWorldMat[2]{ MakeIdentityFloat4x4(), MakeIdentityFloat4x4() };
 };
 ActiveTickStereoContext g_tickStereo{};
 DecoupledRigYawState g_decoupledRigYaw{};
+bool g_prevCustomOpticalActive[2]{ false, false };
+bool g_prevMortarShellCamHook = false;
 
 // Wave 4: 固定三脚架机枪中立眼位锚点（防止无阻尼机枪枪管大幅摆动时带动 VR 头部沿炮尾弧线侧滑致晕）
 bool g_stationarySeatAnchored = false;
@@ -218,10 +222,12 @@ float g_lastAppliedResolutionScale = 0.0f;
 uint32_t g_binkCooldownFrames = 0;
 uint32_t g_fpReadyStableFrames = 0;
 uint32_t g_leave3DCameraMissFrames = 0;
+uint32_t g_cursorUiVisibleFrames = 0;
 uint32_t g_lazySettingsProbeCooldown = 0;
 uint32_t g_lazyMulticoreRetryCount = 0;
 ActiveCameraKind g_lastStable3DCamKind = ActiveCameraKind::NoneOrMenu;
 bool g_loggedMovieHold = false;
+bool g_loggedCursorUiHold = false;
 bool g_loggedIgnoredHudBink = false;
 bool g_loggedShadowReuseGated = false;
 uint64_t g_stereoTicksRendered = 0;
@@ -611,15 +617,39 @@ void InjectSingleEyeIntoViewInfo(
     constexpr size_t kPrevOriginTailOff    = 0x10A0;
     constexpr size_t kFgFovOff             = 0x10B0;
 
-    const DirectX::XMMATRIX eyeWorld = ComposeEyeWorldForCurrentCamera(eyePose);
+    const bool isOpticalPass =
+        (cacheSlot == 0 || cacheSlot == 1) &&
+        g_tickStereo.useCustomOpticalView[cacheSlot];
+    if (cacheSlot == 0 || cacheSlot == 1) {
+        if (isOpticalPass != g_prevCustomOpticalActive[cacheSlot]) {
+            g_prevCustomOpticalActive[cacheSlot] = isOpticalPass;
+            g_hasPrevEyeView[cacheSlot] = false;
+        }
+    }
 
-    // 始终向寒霜注入覆盖单眼非对称视场角的对称包络视锥 [-Hx, +Hx] x [-Hy, +Hy]，
-    // 确保 WorldRenderModule::vtable[2] (+0x0BF46C7) 以 dirtyFlags |= 3 重算 [rsi+0x520] 后，
-    // 3D 世界、GBuffer、天空与后处理光轴 100% 居中一致，再由 VRGamePresenter 按真实非对称子视锥精确裁切提交。
-    const XrFovf symEyeFov = math::MakeSymmetricEnvelopeFov(eyeFov);
+    DirectX::XMMATRIX eyeWorld;
+    XrFovf symEyeFov;
+    if (isOpticalPass) {
+        eyeWorld = DirectX::XMLoadFloat4x4(&g_tickStereo.customOpticalWorldMat[cacheSlot]);
+        const float h = std::clamp(g_tickStereo.snap.opticalScopeRenderHalfFovRad, 0.015f, 0.75f);
+        symEyeFov = XrFovf{ -h, h, h, -h };
+    } else {
+        eyeWorld = ComposeEyeWorldForCurrentCamera(eyePose);
+        // 始终向寒霜注入覆盖单眼非对称视场角的对称包络视锥 [-Hx, +Hx] x [-Hy, +Hy]，
+        // 确保 WorldRenderModule::vtable[2] (+0x0BF46C7) 以 dirtyFlags |= 3 重算 [rsi+0x520] 后，
+        // 3D 世界、GBuffer、天空与后处理光轴 100% 居中一致，再由 VRGamePresenter 按真实非对称子视锥精确裁切提交。
+        symEyeFov = math::MakeSymmetricEnvelopeFov(eyeFov);
+    }
 
     FrostbiteRenderView::WriteEyeToRenderView(viewBytes, eyeWorld, symEyeFov);
-    std::memcpy(viewBytes + kCurTransformTailOff, viewBytes + FrostbiteRenderView::kOffTransform, 0x040);
+
+    // Wave 11.3: 在开镜眼 Pass (isOpticalPass == true) 将 1P 前景相机 (+0x0FD0/+0x0F90/+0x1060/+0x1020)
+    //   沿其前向 (-row2) 与上向 (+row1) 同步前移/上移 +25.0m（不动 3D 世界相机 +0x0040！），
+    //   令 100% 的 1P 枪身、水冷套筒、拉机柄与双臂落于前景近裁剪面后方被 GPU 硬件完整剔除，而另一只裸眼仍 100% 正常渲染！
+    DirectX::XMFLOAT4X4 curFgWorldF{};
+    std::memcpy(&curFgWorldF, viewBytes + FrostbiteRenderView::kOffTransform, sizeof(curFgWorldF));
+    curFgWorldF = FrostbiteWeaponBridge::ComputeOpticalForegroundCullCameraMatrix(curFgWorldF, isOpticalPass);
+    std::memcpy(viewBytes + kCurTransformTailOff, &curFgWorldF, sizeof(curFgWorldF));
 
     // 同步 1P 前景武器局部相机 (+0x0F90 fgLocal)，彻底消除 1P 枪模被锁死在旧单目视角的问题并恢复真双目视差
     DirectX::XMFLOAT4X4 curFgLocalF{};
@@ -628,7 +658,7 @@ void InjectSingleEyeIntoViewInfo(
     if (SafeReadMem(viewInfoVa + kCurOriginTailOff, &fgOrigin, sizeof(fgOrigin)) &&
         std::isfinite(fgOrigin.x) && std::isfinite(fgOrigin.y) && std::isfinite(fgOrigin.z))
     {
-        std::memcpy(&curFgLocalF, viewBytes + FrostbiteRenderView::kOffTransform, sizeof(curFgLocalF));
+        curFgLocalF = curFgWorldF;
         curFgLocalF._41 -= fgOrigin.x;
         curFgLocalF._42 -= fgOrigin.y;
         curFgLocalF._43 -= fgOrigin.z;
@@ -641,17 +671,20 @@ void InjectSingleEyeIntoViewInfo(
         CopyCameraMatricesToPrevView(
             viewBytes + FrostbiteRenderView::kPrevRenderViewOff,
             g_prevEyeView[cacheSlot].data());
+        DirectX::XMFLOAT4X4 prevFgWorldF{};
         std::memcpy(
-            viewBytes + kPrevTransformTailOff,
+            &prevFgWorldF,
             g_prevEyeView[cacheSlot].data() + FrostbiteRenderView::kOffTransform,
-            0x040);
+            sizeof(prevFgWorldF));
+        prevFgWorldF = FrostbiteWeaponBridge::ComputeOpticalForegroundCullCameraMatrix(prevFgWorldF, isOpticalPass);
+        std::memcpy(viewBytes + kPrevTransformTailOff, &prevFgWorldF, sizeof(prevFgWorldF));
 
         DirectX::XMFLOAT4X4 prevFgLocalF{};
         DirectX::XMFLOAT3 prevFgOrigin{};
         if (SafeReadMem(viewInfoVa + kPrevOriginTailOff, &prevFgOrigin, sizeof(prevFgOrigin)) &&
             std::isfinite(prevFgOrigin.x) && std::isfinite(prevFgOrigin.y) && std::isfinite(prevFgOrigin.z))
         {
-            std::memcpy(&prevFgLocalF, g_prevEyeView[cacheSlot].data() + FrostbiteRenderView::kOffTransform, sizeof(prevFgLocalF));
+            prevFgLocalF = prevFgWorldF;
             prevFgLocalF._41 -= prevFgOrigin.x;
             prevFgLocalF._42 -= prevFgOrigin.y;
             prevFgLocalF._43 -= prevFgOrigin.z;
@@ -664,10 +697,7 @@ void InjectSingleEyeIntoViewInfo(
         CopyCameraMatricesToPrevView(
             viewBytes + FrostbiteRenderView::kPrevRenderViewOff,
             viewBytes);
-        std::memcpy(
-            viewBytes + kPrevTransformTailOff,
-            viewBytes + FrostbiteRenderView::kOffTransform,
-            0x040);
+        std::memcpy(viewBytes + kPrevTransformTailOff, &curFgWorldF, sizeof(curFgWorldF));
         if (hasCurFgLocal) {
             std::memcpy(viewBytes + kPrevLocalTailOff, &curFgLocalF, sizeof(curFgLocalF));
         }
@@ -868,8 +898,23 @@ StereoReadinessResult EvaluateRealtime3DStereoReady(void* thisPtr, bool hasIncom
     }
     const bool binkMoviePlaying = (g_binkCooldownFrames > 0);
 
+    // Detect interactive 2D UI overlays (ESC Pause Menu, Multiplayer Deploy Map, Loadout Customize, End-of-Round UI)
+    // via Win32 cursor visibility with a 2-frame rising / falling debounce so Pause & Deploy menus always enter CinemaFlat.
+    const bool win32CursorVisible = FrostbiteWeaponBridge::IsWin32MouseCursorVisible();
+    if (win32CursorVisible) {
+        if (g_cursorUiVisibleFrames < 6) {
+            ++g_cursorUiVisibleFrames;
+        }
+    } else if (g_cursorUiVisibleFrames > 0) {
+        --g_cursorUiVisibleFrames;
+    }
+    const bool cursorMenuOverlayActive = (g_cursorUiVisibleFrames >= 2);
+    if (!cursorMenuOverlayActive) {
+        g_loggedCursorUiHold = false;
+    }
+
     // 45-frame leave-3D hysteresis: prevent 1-frame camera transitions from dropping DirectHMD
-    // (instant hold to CinemaFlat still applies whenever Bink pre-rendered video is active).
+    // (instant hold to CinemaFlat applies whenever Bink pre-rendered video or an interactive cursor UI menu is active).
     if (binkPulseThisFrame || binkMoviePlaying) {
         g_fpReadyStableFrames = 0;
         g_leave3DCameraMissFrames = 0;
@@ -886,6 +931,23 @@ StereoReadinessResult EvaluateRealtime3DStereoReady(void* thisPtr, bool hasIncom
                 << ") -> Holding CinemaFlat mode.";
             bf1vr::Log(oss.str());
         }
+    } else if (cursorMenuOverlayActive) {
+        if (raw3DCam && worldRenderEnabled && g_fpReadyStableFrames > (kEngageDebounceFrames - 4)) {
+            g_fpReadyStableFrames = kEngageDebounceFrames - 4;
+        } else if (!raw3DCam || !worldRenderEnabled) {
+            g_fpReadyStableFrames = 0;
+        }
+        g_leave3DCameraMissFrames = 0;
+        g_lastStable3DCamKind = ActiveCameraKind::NoneOrMenu;
+        if (raw3DCam && !g_loggedCursorUiHold) {
+            g_loggedCursorUiHold = true;
+            std::ostringstream oss;
+            oss << "[GameRendererHook] Interactive cursor UI overlay active over 3D camera ("
+                << CameraKindToString(res.cameraKind)
+                << ") -> Engaging CinemaFlat laser/menu mode.";
+            bf1vr::Log(oss.str());
+        }
+        res.cameraKind = ActiveCameraKind::NoneOrMenu;
     } else if (raw3DCam && !worldRenderEnabled) {
         g_fpReadyStableFrames = 0;
         g_leave3DCameraMissFrames = 0;
@@ -916,8 +978,9 @@ StereoReadinessResult EvaluateRealtime3DStereoReady(void* thisPtr, bool hasIncom
             }
         }
     } else {
-        // raw3DCam == false (NoneOrMenu) and no Bink movie: apply 45-frame leave hysteresis if already engaged
-        if (g_fpReadyStableFrames >= kEngageDebounceFrames &&
+        // raw3DCam == false (NoneOrMenu) and no Bink movie: apply 45-frame leave hysteresis ONLY when cursor is hidden
+        if (!win32CursorVisible &&
+            g_fpReadyStableFrames >= kEngageDebounceFrames &&
             g_lastStable3DCamKind != ActiveCameraKind::NoneOrMenu &&
             worldRenderEnabled &&
             hasIncomingViews &&
@@ -1006,6 +1069,8 @@ void __fastcall Hooked_GameRenderer_PrepareViews(
     g_tickStereo.active = false;
     g_tickStereo.latchedThisTick = false;
     g_tickStereo.snap = StereoTickSnapshot{};
+    g_tickStereo.useCustomOpticalView[0] = false;
+    g_tickStereo.useCustomOpticalView[1] = false;
 
     const bool hasIncomingViews = (viewCount >= 1) && (viewInfos != nullptr);
     const StereoReadinessResult readiness = EvaluateRealtime3DStereoReady(thisPtr, hasIncomingViews);
@@ -1042,6 +1107,9 @@ void __fastcall Hooked_GameRenderer_PrepareViews(
         SetWorldRenderStereoOverrides(false, false);
         g_hasPrevEyeView[0] = false;
         g_hasPrevEyeView[1] = false;
+        g_prevCustomOpticalActive[0] = false;
+        g_prevCustomOpticalActive[1] = false;
+        g_prevMortarShellCamHook = false;
         g_decoupledRigYaw.Reset();
         g_stationarySeatAnchored = false;
 
@@ -1075,24 +1143,39 @@ void __fastcall Hooked_GameRenderer_PrepareViews(
     g_tickStereo.active = true;
     g_tickStereo.snap = tickSnap;
     g_tickStereo.snap.cameraKind = readiness.cameraKind;
-    g_tickStereo.snap.requiresComfortVignette = FrostbiteWeaponBridge::RequiresComfortVignette(readiness.cameraKind);
+    g_tickStereo.snap.requiresComfortVignette =
+        FrostbiteWeaponBridge::RequiresComfortVignette(readiness.cameraKind) ||
+        (prevWbState.inDeployedMortar && prevWbState.inMortarShellCamera);
     g_tickStereo.snap.liveLocalEyeHeightMeters = liveLocalEyeHeight;
-    g_tickStereo.basePos = ResolveMountedCameraBasePos(
-        readiness.cameraKind,
-        incomingEyePos,
-        prevWbState.inMountedWeapon,
-        prevWbState.isStationaryMount,
-        prevWbState.isMountedWeaponDamped,
-        prevWbState.hasMountHullTransform,
-        prevWbState.mountAnchorWorldPos);
-    g_tickStereo.baseYaw = g_decoupledRigYaw.UpdateForCamera(
-        readiness.cameraKind,
-        prevWbState.localSoldierPtr,
-        tickSnap.recenterEpoch,
-        incomingYaw,
-        prevWbState.inMountedWeapon,
-        prevWbState.hasMountHullTransform,
-        prevWbState.mountHullYawRad);
+    if (prevWbState.inDeployedMortar) {
+        if (prevWbState.inMortarShellCamera) {
+            g_tickStereo.basePos = incomingEyePos;
+            g_tickStereo.baseYaw = incomingYaw;
+        } else if (prevWbState.hasMortar1pAnchor) {
+            g_tickStereo.basePos = prevWbState.mortar1pEyeWorldPos;
+            g_tickStereo.baseYaw = prevWbState.mortar1pBaseYawRad;
+        } else {
+            g_tickStereo.basePos = incomingEyePos;
+            g_tickStereo.baseYaw = incomingYaw;
+        }
+    } else {
+        g_tickStereo.basePos = ResolveMountedCameraBasePos(
+            readiness.cameraKind,
+            incomingEyePos,
+            prevWbState.inMountedWeapon,
+            prevWbState.isStationaryMount,
+            prevWbState.isMountedWeaponDamped,
+            prevWbState.hasMountHullTransform,
+            prevWbState.mountAnchorWorldPos);
+        g_tickStereo.baseYaw = g_decoupledRigYaw.UpdateForCamera(
+            readiness.cameraKind,
+            prevWbState.localSoldierPtr,
+            tickSnap.recenterEpoch,
+            incomingYaw,
+            prevWbState.inMountedWeapon,
+            prevWbState.hasMountHullTransform,
+            prevWbState.mountHullYawRad);
+    }
     g_tickStereo.baseFullTransform = baseTrans;
     g_tickStereo.currentEyeSlot = 0;
 
@@ -1148,6 +1231,9 @@ void __fastcall Hooked_GameRenderer_PrepareViews(
         wbIn.grenadeQuickThrowTriggered = tickSnap.grenadeQuickThrowTriggered;
         wbIn.worldPickupHoldActive    = tickSnap.worldPickupHoldActive;
         wbIn.worldPickupPreAlignHand  = tickSnap.worldPickupPreAlignHand;
+        wbIn.infantryOpticalScopeActive = (tickSnap.opticalScopeEyeMask != 0u);
+        wbIn.elevatedPeriscopeActive  = (tickSnap.opticalScopeEyeMask == 3u) && tickSnap.opticalScopeIsElevatedPeriscope;
+        wbIn.elevatedPeriscopeLiftMeters = tickSnap.elevatedPeriscopeLiftMeters;
         wbIn.liveLocalEyeHeightMeters = liveLocalEyeHeight;
         wbIn.soldierBaseWorldPos      = DirectX::XMFLOAT3(
             baseTrans._41,
@@ -1176,32 +1262,129 @@ void __fastcall Hooked_GameRenderer_PrepareViews(
             wbIn.hasPrecomputedTwoHandedMatrix = true;
         }
 
+        // 在 OnSimulationOrRenderTick 之前先重置全前景隐藏标志，防止上一帧残留在非开镜帧生效
+        FrostbiteWeaponBridge::Instance().SetHideAll1pForegroundForCurrentPass(false);
         WeaponBridgeState wbOut{};
         FrostbiteWeaponBridge::Instance().OnSimulationOrRenderTick(wbIn, wbOut);
 
-        // Wave 4 同帧零延迟地平线锁定：若本帧刚刚识别/更新了炮座基底，在构建双眼视图前即刻同步 baseYaw 与中立眼位！
-        if (wbOut.inMountedWeapon && wbOut.hasMountHullTransform) {
-            g_tickStereo.basePos = ResolveMountedCameraBasePos(
-                readiness.cameraKind,
-                incomingEyePos,
-                wbOut.inMountedWeapon,
-                wbOut.isStationaryMount,
-                wbOut.isMountedWeaponDamped,
-                wbOut.hasMountHullTransform,
-                wbOut.mountAnchorWorldPos);
-            g_tickStereo.baseYaw = g_decoupledRigYaw.UpdateForCamera(
-                readiness.cameraKind,
-                wbOut.localSoldierPtr,
-                tickSnap.recenterEpoch,
-                incomingYaw,
-                wbOut.inMountedWeapon,
-                wbOut.hasMountHullTransform,
-                wbOut.mountHullYawRad);
+        // Wave 11: 支援兵迫击炮同帧零延迟切回第一人称跪姿眼位 / 空中炮弹 3D 防晕跟随镜头
+        if (wbOut.inDeployedMortar) {
+            if (wbOut.inMortarShellCamera != g_prevMortarShellCamHook) {
+                g_prevMortarShellCamHook = wbOut.inMortarShellCamera;
+                g_hasPrevEyeView[0] = false;
+                g_hasPrevEyeView[1] = false;
+            }
+            if (wbOut.inMortarShellCamera) {
+                g_tickStereo.basePos = incomingEyePos;
+                g_tickStereo.baseYaw = incomingYaw;
+                g_tickStereo.snap.requiresComfortVignette = true;
+            } else if (wbOut.hasMortar1pAnchor) {
+                g_tickStereo.basePos = wbOut.mortar1pEyeWorldPos;
+                g_tickStereo.baseYaw = wbOut.mortar1pBaseYawRad;
+                g_tickStereo.snap.requiresComfortVignette = FrostbiteWeaponBridge::RequiresComfortVignette(readiness.cameraKind);
+            }
+        } else {
+            g_prevMortarShellCamHook = false;
+            // Wave 4 同帧零延迟地平线锁定：若本帧刚刚识别/更新了炮座基底，在构建双眼视图前即刻同步 baseYaw 与中立眼位！
+            if (wbOut.inMountedWeapon && wbOut.hasMountHullTransform) {
+                g_tickStereo.basePos = ResolveMountedCameraBasePos(
+                    readiness.cameraKind,
+                    incomingEyePos,
+                    wbOut.inMountedWeapon,
+                    wbOut.isStationaryMount,
+                    wbOut.isMountedWeaponDamped,
+                    wbOut.hasMountHullTransform,
+                    wbOut.mountAnchorWorldPos);
+                g_tickStereo.baseYaw = g_decoupledRigYaw.UpdateForCamera(
+                    readiness.cameraKind,
+                    wbOut.localSoldierPtr,
+                    tickSnap.recenterEpoch,
+                    incomingYaw,
+                    wbOut.inMountedWeapon,
+                    wbOut.hasMountHullTransform,
+                    wbOut.mountHullYawRad);
+            }
+        }
+
+        // Wave 11: 步兵单眼高倍光学狙击镜 (Pass aimingEye) / 双眼战壕潜望镜与望远镜 (Pass 0 + Pass 1) 窄视锥物镜构建
+        g_tickStereo.useCustomOpticalView[0] = false;
+        g_tickStereo.useCustomOpticalView[1] = false;
+        g_tickStereo.snap.hasOpticalCameraMatrices = false;
+        if (readiness.cameraKind == ActiveCameraKind::InfantryFirstPerson &&
+            tickSnap.activeMode == VRStereoMode::StereoDualPass &&
+            !wbOut.isReloadingOrForcedAnim &&
+            wbOut.validWeapon &&
+            tickSnap.opticalScopeEyeMask != 0u)
+        {
+            if ((tickSnap.opticalScopeEyeMask == 1u || tickSnap.opticalScopeEyeMask == 2u) &&
+                wbOut.hasMagnifiedRifleScope)
+            {
+                const float rifleEyeHalf = std::clamp(kRifleScopeEyepieceHalfAngleRad, 0.20f, 0.85f);
+                const int aimEye = (tickSnap.opticalScopeEyeMask == 1u) ? 0 : 1;
+                const XMFLOAT3 barrelFwd = wbOut.muzzleDirectionWorld;
+                const float fwdAdvance = wbOut.barrelBlockedByWall ? 0.0f : 0.08f;
+                const XMFLOAT3 lensPos(
+                    wbOut.muzzleOriginWorld.x + barrelFwd.x * fwdAdvance,
+                    wbOut.muzzleOriginWorld.y + barrelFwd.y * fwdAdvance,
+                    wbOut.muzzleOriginWorld.z + barrelFwd.z * fwdAdvance);
+                g_tickStereo.useCustomOpticalView[aimEye] = true;
+                g_tickStereo.customOpticalWorldMat[aimEye] =
+                    FrostbiteWeaponBridge::BuildHorizonLeveledOpticalCameraMatrix(lensPos, barrelFwd, 0.0f);
+                g_tickStereo.snap.opticalCameraWorldMat[aimEye] = g_tickStereo.customOpticalWorldMat[aimEye];
+                g_tickStereo.snap.hasOpticalCameraMatrices = true;
+                g_tickStereo.snap.opticalMagnification = wbOut.opticalMagnification;
+                g_tickStereo.snap.opticalEyepieceHalfAngleRad = rifleEyeHalf;
+                g_tickStereo.snap.opticalScopeRenderHalfFovRad =
+                    FrostbiteWeaponBridge::ComputeOpticalScopeRenderHalfAngleRad(rifleEyeHalf, wbOut.opticalMagnification);
+                g_tickStereo.snap.opticalScopeIsPeriscope = false;
+                g_tickStereo.snap.opticalScopeIsElevatedPeriscope = false;
+            } else if (tickSnap.opticalScopeEyeMask == 3u && wbOut.isTrenchPeriscopeOrBinoculars) {
+                const float periscopeEyeHalf = std::clamp(kPeriscopeEyepieceHalfAngleRad, 0.20f, 0.85f);
+                const XMFLOAT3 periFwd = wbOut.muzzleDirectionWorld;
+                const XMFLOAT3 prismCenter = wbOut.muzzleOriginWorld;
+                // 3D 渲染物镜保持在顶部潜望棱镜 (+0.38m 越墙观测)，而 HMD 浮动目镜锚点对齐握把上方 ~0.16m 的物理下目镜筒，
+                // 确保自然握姿下大视场双筒目镜窗口居中正对玩家双眼，不被顶部棱镜高度差推向画面上沿
+                const float eyepieceDropFromPrism = wbOut.isElevatedTrenchPeriscope
+                    ? (std::max)(0.0f, std::clamp(tickSnap.elevatedPeriscopeLiftMeters, 0.0f, 0.65f) - 0.16f)
+                    : 0.0f;
+                const XMFLOAT3 eyepieceCenter(
+                    prismCenter.x,
+                    prismCenter.y - eyepieceDropFromPrism,
+                    prismCenter.z);
+                g_tickStereo.useCustomOpticalView[0] = true;
+                g_tickStereo.useCustomOpticalView[1] = true;
+                g_tickStereo.customOpticalWorldMat[0] =
+                    FrostbiteWeaponBridge::BuildHorizonLeveledOpticalCameraMatrix(prismCenter, periFwd, -0.032f);
+                g_tickStereo.customOpticalWorldMat[1] =
+                    FrostbiteWeaponBridge::BuildHorizonLeveledOpticalCameraMatrix(prismCenter, periFwd, +0.032f);
+                g_tickStereo.snap.opticalCameraWorldMat[0] =
+                    FrostbiteWeaponBridge::BuildHorizonLeveledOpticalCameraMatrix(eyepieceCenter, periFwd, -0.032f);
+                g_tickStereo.snap.opticalCameraWorldMat[1] =
+                    FrostbiteWeaponBridge::BuildHorizonLeveledOpticalCameraMatrix(eyepieceCenter, periFwd, +0.032f);
+                g_tickStereo.snap.hasOpticalCameraMatrices = true;
+                g_tickStereo.snap.opticalMagnification = wbOut.opticalMagnification;
+                g_tickStereo.snap.opticalEyepieceHalfAngleRad = periscopeEyeHalf;
+                g_tickStereo.snap.opticalScopeRenderHalfFovRad =
+                    FrostbiteWeaponBridge::ComputeOpticalScopeRenderHalfAngleRad(periscopeEyeHalf, wbOut.opticalMagnification);
+                g_tickStereo.snap.opticalScopeIsPeriscope = true;
+                g_tickStereo.snap.opticalScopeIsElevatedPeriscope = wbOut.isElevatedTrenchPeriscope;
+            } else {
+                g_tickStereo.snap.opticalScopeEyeMask = 0u;
+            }
+        } else {
+            g_tickStereo.snap.opticalScopeEyeMask = 0u;
         }
 
         // 记录本帧最终 Stage -> World 刚体变换，供 TID_Dx 逆变换世界空间 3D 准星与固定武器瞄具侧 HUD 锚点
         DirectX::XMStoreFloat4x4(&g_tickStereo.snap.stageToWorldMatrix, ComposeRigToWorldForTick());
         g_tickStereo.snap.hasStageToWorldMatrix = true;
+    }
+
+    // Wave 11.3: 按 Pass 0 是否为开镜眼设置全 1P 前景骨骼收束状态，并在 WorldRenderModule::vtable[2] 运行前同步刷新骨架
+    const bool hide1pEye0 = g_tickStereo.useCustomOpticalView[0];
+    FrostbiteWeaponBridge::Instance().SetHideAll1pForegroundForCurrentPass(hide1pEye0);
+    if (hide1pEye0) {
+        FrostbiteWeaponBridge::Instance().RefreshPostAntSkeletonBeforeRender(true);
     }
 
     // 在 WorldRenderModule::vtable[2] 运行前直接向 m_views[0] 注入 Pass 0 (左眼 / 单遍中心眼) 6DoF 与对称包络视锥
@@ -1278,6 +1461,7 @@ void __fastcall Hooked_GameRenderer_Render(
     if (!g_tickStereo.active || !g_tickStereo.snap.hasValidPoses ||
         g_tickStereo.snap.activeMode == VRStereoMode::CinemaFlat)
     {
+        FrostbiteWeaponBridge::Instance().SetHideAll1pForegroundForCurrentPass(false);
         StereoTickSnapshot cinemaSnap = g_tickStereo.snap;
         if (!g_tickStereo.latchedThisTick) {
             ctrl->LatchStereoTickOnMainThread(ActiveCameraKind::NoneOrMenu, false, 1.56f, cinemaSnap);
@@ -1300,6 +1484,7 @@ void __fastcall Hooked_GameRenderer_Render(
             tl_inInternalPrepareOrRender = true;
         }
         ~ScopedStereoRenderGuard() {
+            FrostbiteWeaponBridge::Instance().SetHideAll1pForegroundForCurrentPass(false);
             tl_inInternalPrepareOrRender = false;
             g_tickStereo.active = false;
             g_tickStereo.latchedThisTick = false;
@@ -1318,8 +1503,9 @@ void __fastcall Hooked_GameRenderer_Render(
         g_tickStereo.currentEyePose = g_tickStereo.snap.monoCenterView.pose;
         g_tickStereo.currentEyeFov  = math::MakeSymmetricEnvelopeFov(g_tickStereo.snap.monoCenterView.fov);
 
+        FrostbiteWeaponBridge::Instance().SetHideAll1pForegroundForCurrentPass(g_tickStereo.useCustomOpticalView[0]);
         if (refreshSkeletonRender) {
-            FrostbiteWeaponBridge::Instance().RefreshPostAntSkeletonBeforeRender();
+            FrostbiteWeaponBridge::Instance().RefreshPostAntSkeletonBeforeRender(true);
         }
         ctrl->EnqueueSubmittedEnginePass(EnginePassKind::Mono6DoF, g_tickStereo.snap);
         const float savedDt = MarkRenderDispatchSentinel(thisPtr);
@@ -1346,8 +1532,9 @@ void __fastcall Hooked_GameRenderer_Render(
     g_tickStereo.currentEyePose = g_tickStereo.snap.views[0].pose;
     g_tickStereo.currentEyeFov  = math::MakeSymmetricEnvelopeFov(g_tickStereo.snap.views[0].fov);
 
+    FrostbiteWeaponBridge::Instance().SetHideAll1pForegroundForCurrentPass(g_tickStereo.useCustomOpticalView[0]);
     if (refreshSkeletonRender) {
-        FrostbiteWeaponBridge::Instance().RefreshPostAntSkeletonBeforeRender();
+        FrostbiteWeaponBridge::Instance().RefreshPostAntSkeletonBeforeRender(true);
     }
     ctrl->EnqueueSubmittedEnginePass(EnginePassKind::StereoLeft, g_tickStereo.snap);
     const float savedDt0 = MarkRenderDispatchSentinel(thisPtr);
@@ -1382,8 +1569,9 @@ void __fastcall Hooked_GameRenderer_Render(
     g_tickStereo.currentEyePose = g_tickStereo.snap.views[1].pose;
     g_tickStereo.currentEyeFov  = math::MakeSymmetricEnvelopeFov(g_tickStereo.snap.views[1].fov);
 
+    FrostbiteWeaponBridge::Instance().SetHideAll1pForegroundForCurrentPass(g_tickStereo.useCustomOpticalView[1]);
     if (refreshSkeletonRender) {
-        FrostbiteWeaponBridge::Instance().RefreshPostAntSkeletonBeforeRender();
+        FrostbiteWeaponBridge::Instance().RefreshPostAntSkeletonBeforeRender(true);
     }
     const int64_t tEye1PrepStart = NowQpc();
     PrepareEngineModulesForEye(
@@ -1397,7 +1585,7 @@ void __fastcall Hooked_GameRenderer_Render(
     const double eye1PrepMs = QpcDeltaMs(tEye1PrepStart, NowQpc());
 
     if (refreshSkeletonRender) {
-        FrostbiteWeaponBridge::Instance().RefreshPostAntSkeletonBeforeRender();
+        FrostbiteWeaponBridge::Instance().RefreshPostAntSkeletonBeforeRender(true);
     }
     ctrl->EnqueueSubmittedEnginePass(EnginePassKind::StereoRight, g_tickStereo.snap);
     const float savedDt1 = MarkRenderDispatchSentinel(thisPtr);
@@ -1564,10 +1752,12 @@ void FrostbiteGameRendererHook::Uninstall() {
     g_binkCooldownFrames = 0;
     g_fpReadyStableFrames = 0;
     g_leave3DCameraMissFrames = 0;
+    g_cursorUiVisibleFrames = 0;
     g_lazySettingsProbeCooldown = 0;
     g_lazyMulticoreRetryCount = 0;
     g_lastStable3DCamKind = ActiveCameraKind::NoneOrMenu;
     g_loggedMovieHold = false;
+    g_loggedCursorUiHold = false;
     g_loggedIgnoredHudBink = false;
     g_loggedShadowReuseGated = false;
     g_perfLastRenderEndQpc = 0;

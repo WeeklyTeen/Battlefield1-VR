@@ -27,6 +27,9 @@ enum class EnginePassKind : uint8_t {
     StereoSplitTB  = 5, // 同仿真 Tick 引擎原生单遍双视图真立体 (上下分屏)
 };
 
+inline constexpr float kRifleScopeEyepieceHalfAngleRad = 0.39f; // 步枪/机枪单眼管状倍镜目镜表观半角 (~22.3° 半角 = 44.7° 视场直径)
+inline constexpr float kPeriscopeEyepieceHalfAngleRad  = 0.72f; // 战壕潜望镜/望远镜双筒大视场表观半角 (~41.3° 半角 = 82.5° 视场宽度，仅画面外缘保留黑边)
+
 struct StereoTickSnapshot {
     VRStereoMode activeMode = VRStereoMode::CinemaFlat;
     ActiveCameraKind cameraKind = ActiveCameraKind::NoneOrMenu;
@@ -84,6 +87,17 @@ struct StereoTickSnapshot {
     // Wave 9: 100% 视觉无损多线程与同帧阴影复用开关（由 bf1vr.ini 热重载透传）
     bool unlockEngineMultithreading = true;
     bool reuseLeftEyeSunShadows = true;
+
+    // Wave 11 / 11.2: 单眼高倍光学狙击镜 (bit0=左眼, bit1=右眼) 与双眼战壕潜望镜/望远镜 (3=双眼) 窄视锥渲染与地平线锁定浮动目镜参数
+    uint8_t opticalScopeEyeMask = 0;            // 0=None, 1=Left Eye, 2=Right Eye, 3=Both Eyes (Periscope/Binoculars)
+    float opticalScopeRenderHalfFovRad = 0.08f; // Frostbite 对称渲染半角: atan(tan(eyepieceHalf) / magnification)
+    float opticalEyepieceHalfAngleRad = kRifleScopeEyepieceHalfAngleRad; // HMD 目镜表观半视场角（步枪 0.39 rad，潜望镜 0.72 rad）
+    float opticalMagnification = 1.0f;
+    bool opticalScopeIsPeriscope = false;
+    bool opticalScopeIsElevatedPeriscope = false;
+    float elevatedPeriscopeLiftMeters = 0.38f;
+    bool hasOpticalCameraMatrices = false;
+    DirectX::XMFLOAT4X4 opticalCameraWorldMat[2]{ MakeIdentityFloat4x4(), MakeIdentityFloat4x4() };
 };
 
 /**

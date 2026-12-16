@@ -3,7 +3,9 @@
 #include <tlhelp32.h>
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <vector>
@@ -173,11 +175,133 @@ std::wstring GetEnvVarWide(const wchar_t* name) {
     return val;
 }
 
+bool DirectoryExistsWide(const std::wstring& path) {
+    if (path.empty()) return false;
+    DWORD attr = GetFileAttributesW(path.c_str());
+    return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+}
+
+std::wstring ParentDirWide(const std::wstring& path) {
+    const size_t pos = path.find_last_of(L"\\/");
+    return (pos == std::wstring::npos) ? std::wstring{} : path.substr(0, pos);
+}
+
+void DisarmEaIgoSharedMemoryBeforeXrSpawn() noexcept {
+    HANDLE hMap = OpenFileMappingA(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, "IGOSharedMemFileMap");
+    if (!hMap) return;
+    if (void* view = MapViewOfFile(hMap, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 4)) {
+        auto* flags = static_cast<volatile uint8_t*>(view);
+        flags[0] = 0;
+        flags[1] = 0;
+        flags[2] = 0;
+        flags[3] = 0;
+        MemoryBarrier();
+        UnmapViewOfFile(view);
+    }
+    CloseHandle(hMap);
+}
+
+bool RunVrPathRegCommand(const std::wstring& vrpathRegExe, const std::wstring& args) {
+    std::wstring cmdLine = L"\"" + vrpathRegExe + L"\" " + args;
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(vrpathRegExe.c_str(), cmdLine.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+    {
+        return false;
+    }
+    WaitForSingleObject(pi.hProcess, 4000);
+    DWORD exitCode = 1;
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return exitCode == 0;
+}
+
+// 守护 %LOCALAPPDATA%\openvr\openvrpaths.vrpath：若因磁盘写满等故障被截断为 0 字节或丢失 "runtime" 字段，
+// SteamVR vrclient_x64.dll 会在 OpenXR Loader 协商阶段直接报 error -2 / XR_ERROR_RUNTIME_UNAVAILABLE (-51)。
+// 此处在加载运行时前只读校验，发现损坏时自动通过 vrpathreg.exe 无窗重建核心路径与常见串流外部驱动。
+void EnsureOpenVrPathRegistryHealthy() {
+    const std::wstring localAppData = GetEnvVarWide(L"LOCALAPPDATA");
+    if (localAppData.empty()) return;
+
+    const std::wstring vrpathFile = localAppData + L"\\openvr\\openvrpaths.vrpath";
+    bool needsRepair = false;
+
+    if (FileExistsWide(vrpathFile)) {
+        std::ifstream ifs(vrpathFile, std::ios::binary);
+        std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        if (content.size() < 16 || content.find("\"runtime\"") == std::string::npos) {
+            needsRepair = true;
+            bf1vr::Log("[OpenXR WARNING] Detected corrupted/truncated openvrpaths.vrpath (" +
+                       std::to_string(content.size()) + " bytes): " + WideToUtf8(vrpathFile));
+        }
+    } else {
+        const std::wstring steamXr = FindSteamXrManifestPath();
+        if (!steamXr.empty()) {
+            needsRepair = true;
+            bf1vr::Log("[OpenXR WARNING] openvrpaths.vrpath is missing while SteamVR is installed: " +
+                       WideToUtf8(vrpathFile));
+        }
+    }
+
+    if (!needsRepair) {
+        return;
+    }
+
+    const std::wstring steamXrJson = FindSteamXrManifestPath();
+    if (steamXrJson.empty()) return;
+
+    const std::wstring steamVrRoot = ParentDirWide(steamXrJson);
+    const std::wstring vrpathRegExe = steamVrRoot + L"\\bin\\win64\\vrpathreg.exe";
+    if (!FileExistsWide(vrpathRegExe)) {
+        bf1vr::Log("[OpenXR ERROR] Cannot self-heal openvrpaths.vrpath: vrpathreg.exe not found at " +
+                   WideToUtf8(vrpathRegExe));
+        return;
+    }
+
+    // Derive Steam root (...\Steam\steamapps\common\SteamVR -> ...\Steam)
+    const std::wstring commonDir = ParentDirWide(steamVrRoot);
+    const std::wstring steamappsDir = ParentDirWide(commonDir);
+    const std::wstring steamRoot = ParentDirWide(steamappsDir);
+
+    DeleteFileW(vrpathFile.c_str());
+    bool ok = RunVrPathRegCommand(vrpathRegExe, L"setruntime \"" + steamVrRoot + L"\"");
+    if (!steamRoot.empty() && DirectoryExistsWide(steamRoot + L"\\config")) {
+        RunVrPathRegCommand(vrpathRegExe, L"setconfig \"" + steamRoot + L"\\config\"");
+    }
+    if (!steamRoot.empty() && DirectoryExistsWide(steamRoot + L"\\logs")) {
+        RunVrPathRegCommand(vrpathRegExe, L"setlog \"" + steamRoot + L"\\logs\"");
+    }
+
+    const std::wstring appData = GetEnvVarWide(L"APPDATA");
+    std::vector<std::wstring> candidateDrivers = {
+        L"C:\\Program Files\\PICO Connect TMP\\openvr_driver",
+        L"C:\\Program Files\\PICO Connect\\openvr_driver",
+        L"C:\\Program Files\\Virtual Desktop Streamer\\OpenVRDriver"
+    };
+    if (!appData.empty()) {
+        candidateDrivers.push_back(appData + L"\\PaperTracker\\PaperTracker\\steamvr_driver");
+    }
+    for (const auto& drv : candidateDrivers) {
+        if (DirectoryExistsWide(drv)) {
+            RunVrPathRegCommand(vrpathRegExe, L"adddriver \"" + drv + L"\"");
+        }
+    }
+
+    bf1vr::Log(std::string("[OpenXR] Self-heal of openvrpaths.vrpath ") +
+               (ok ? "succeeded via vrpathreg.exe." : "attempted (check vrpathreg output)."));
+}
+
 // 若检测到 SteamVR (vrserver / vrcompositor) 正在运行，但注册表默认 OpenXR Runtime 指向其他运行时
 // （例如 PICO Connect 直连 picostreaming-openxr.json 会强杀正在运行的 SteamVR 抢占串流通道），
 // 则在调用任何 xr* Loader 函数之前自动通过 XR_RUNTIME_JSON 路由至 SteamVR OpenXR (steamxr_win64.json)。
 void ConfigureRuntimeSelectionForActiveCompositor() {
     static bool s_autoOverrodeRuntimeEnv = false;
+
+    DisarmEaIgoSharedMemoryBeforeXrSpawn();
+    EnsureOpenVrPathRegistryHealthy();
 
     const std::wstring currentEnv = GetEnvVarWide(L"XR_RUNTIME_JSON");
     if (!currentEnv.empty() && !s_autoOverrodeRuntimeEnv) {
@@ -242,9 +366,22 @@ XrContext::~XrContext() {
 
 bool XrContext::CheckExtensionSupported(const char* extensionName) {
     uint32_t extensionCount = 0;
-    xrEnumerateInstanceExtensionProperties(nullptr, 0, &extensionCount, nullptr);
+    XrResult res = xrEnumerateInstanceExtensionProperties(nullptr, 0, &extensionCount, nullptr);
+    if (XR_FAILED(res)) {
+        bf1vr::Log(std::string("[OpenXR ERROR] xrEnumerateInstanceExtensionProperties(count) failed with code: ") +
+                   std::to_string(res));
+        return false;
+    }
+    if (extensionCount == 0) {
+        return false;
+    }
     std::vector<XrExtensionProperties> extensions(extensionCount, { XR_TYPE_EXTENSION_PROPERTIES });
-    xrEnumerateInstanceExtensionProperties(nullptr, extensionCount, &extensionCount, extensions.data());
+    res = xrEnumerateInstanceExtensionProperties(nullptr, extensionCount, &extensionCount, extensions.data());
+    if (XR_FAILED(res)) {
+        bf1vr::Log(std::string("[OpenXR ERROR] xrEnumerateInstanceExtensionProperties(list) failed with code: ") +
+                   std::to_string(res));
+        return false;
+    }
 
     for (const auto& ext : extensions) {
         if (std::strcmp(ext.extensionName, extensionName) == 0) {

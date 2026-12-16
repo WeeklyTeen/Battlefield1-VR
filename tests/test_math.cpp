@@ -8,9 +8,12 @@
 #include "../src/module/VRConfig.hpp"
 #include "../src/render/VRGamePresenter.hpp"
 #include "../src/xr/XrActions.hpp"
+#include <d3dcompiler.h>
 #include <xinput.h>
 #include <algorithm>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <cassert>
 #include <cmath>
 #include <string>
@@ -3706,6 +3709,988 @@ static void TestWave9PerformanceConfigAndThreadBudget() {
     std::cout << "[PASS] TestWave9PerformanceConfigAndThreadBudget" << std::endl;
 }
 
+static void TestWave10ChestGadgetAndCinemaUiPolish() {
+    const VRConfig cfg{};
+    const XrPosef hmd{ YawQuat(0.0f), { 0.0f, 1.65f, 0.0f } };
+
+    // 1. Sternum-flush chest placement (controller pressed flat against chest under HMD lenses: fwd = -0.05m)
+    {
+        const XrVector3f sternumRightChest = BodyLocalToWorld(hmd, +0.14f, -0.26f, -0.05f);
+        assert(VRInputMapper::ClassifyRightGripBodyZone(hmd, sternumRightChest) == BodyZone::Chest);
+        const XrVector3f sternumLeftChest = BodyLocalToWorld(hmd, -0.14f, -0.32f, -0.04f);
+        assert(VRInputMapper::ClassifyRightGripBodyZone(hmd, sternumLeftChest) == BodyZone::Chest);
+        // Right shoulder behind clavicle stays RightShoulder
+        const XrVector3f shoulder = BodyLocalToWorld(hmd, +0.24f, -0.05f, -0.18f);
+        assert(VRInputMapper::ClassifyRightGripBodyZone(hmd, shoulder) == BodyZone::RightShoulder);
+    }
+
+    // 2. Natural human order-of-input: Squeeze Right Grip FIRST at chest (stick=0 -> arms grenade),
+    //    hold for several frames, THEN push Right Stick Up/Down -> equips Gadget 1/2 AND cancels grenade pull-away!
+    {
+        VRInputMapper mapper;
+        VRInputFrameInput in{};
+        in.deltaTimeSeconds = 0.011f;
+        in.hmdPose = hmd;
+        in.hmdPoseValid = true;
+        in.rightHandPose.isActive = true;
+        in.rightHandPose.isPoseValid = true;
+        in.rightHandPose.pose = XrPosef{ { 0.0f, 0.0f, 0.0f, 1.0f }, BodyLocalToWorld(hmd, +0.10f, -0.28f, -0.03f) };
+
+        // Frame 1: Squeeze Right Grip first while thumbstick is neutral
+        in.rightInput.grip = 0.90f;
+        in.rightInput.thumbstick = XrVector2f{ 0.0f, 0.0f };
+        auto f1 = mapper.Update(in, cfg);
+        assert(f1.currentRightHandZone == BodyZone::Chest);
+        assert(f1.chestGrenadeArmed == true);
+        assert(!f1.HasAction(GameplayAction::EquipGadget1));
+
+        // Frames 2..4: Still holding Right Grip at chest with neutral stick
+        for (int i = 0; i < 3; ++i) {
+            auto holdOut = mapper.Update(in, cfg);
+            assert(holdOut.chestGrenadeArmed == true);
+            assert(!holdOut.HasAction(GameplayAction::EquipGadget1));
+        }
+
+        // Frame 5: Push Right Stick UP (even slightly diagonal x=+0.72, y=+0.78) while holding Right Grip
+        in.rightInput.thumbstick = XrVector2f{ +0.72f, +0.78f };
+        auto f5 = mapper.Update(in, cfg);
+        assert(f5.HasAction(GameplayAction::EquipGadget1));
+        assert(f5.chestGrenadeArmed == false); // Grenade pull-away canceled immediately!
+        assert(FloatNear(f5.snapTurnDeltaDegrees, 0.0f, 1e-5f)); // Diagonal chest gadget push suppresses Snap Turn!
+        assert(!f5.HasAction(GameplayAction::SpotTarget));
+
+        // Frame 6: Keep stick held UP -> must NOT double-fire EquipGadget1 (single-toggle gadgets stay equipped!)
+        auto f6 = mapper.Update(in, cfg);
+        assert(!f6.HasAction(GameplayAction::EquipGadget1));
+
+        // Frame 7: Pull right hand 0.40m away from chest while still holding Grip -> must NOT throw grenade!
+        in.rightInput.thumbstick = XrVector2f{ 0.0f, 0.0f };
+        in.rightHandPose.pose.position = BodyLocalToWorld(hmd, +0.10f, -0.28f, +0.40f);
+        auto f7 = mapper.Update(in, cfg);
+        assert(!f7.HasAction(GameplayAction::EquipOrThrowGrenade));
+
+        // Release Grip
+        in.rightInput.grip = 0.0f;
+        mapper.Update(in, cfg);
+
+        // Repeat for Gadget 2 (Grip first -> push Right Stick DOWN)
+        in.rightHandPose.pose.position = BodyLocalToWorld(hmd, +0.08f, -0.30f, +0.05f);
+        in.rightInput.grip = 0.90f;
+        auto g1 = mapper.Update(in, cfg);
+        assert(g1.chestGrenadeArmed == true);
+
+        in.rightInput.thumbstick = XrVector2f{ -0.70f, -0.82f };
+        auto g2 = mapper.Update(in, cfg);
+        assert(g2.HasAction(GameplayAction::EquipGadget2));
+        assert(g2.chestGrenadeArmed == false);
+        assert(FloatNear(g2.snapTurnDeltaDegrees, 0.0f, 1e-5f));
+
+        in.rightHandPose.pose.position = BodyLocalToWorld(hmd, +0.08f, -0.30f, +0.45f);
+        auto g3 = mapper.Update(in, cfg);
+        assert(!g3.HasAction(GameplayAction::EquipOrThrowGrenade));
+    }
+
+    // 3. Forgiving early-grip & pre-grip Spot suppression at Chest + AT Rocket Gun bipod secondary-use
+    {
+        VRInputMapper mapper;
+        VRInputFrameInput in{};
+        in.deltaTimeSeconds = 0.011f;
+        in.hmdPose = hmd;
+        in.hmdPoseValid = true;
+        in.rightHandPose.isActive = true;
+        in.rightHandPose.isPoseValid = true;
+
+        // Hand in Chest pushing stick Up BEFORE grip -> must NOT misfire SpotTarget ('Q')
+        in.rightHandPose.pose = XrPosef{ { 0.0f, 0.0f, 0.0f, 1.0f }, BodyLocalToWorld(hmd, 0.0f, -0.28f, +0.12f) };
+        in.rightInput.grip = 0.0f;
+        in.rightInput.thumbstick = XrVector2f{ 0.0f, +0.85f };
+        auto preGrip = mapper.Update(in, cfg);
+        assert(preGrip.currentRightHandZone == BodyZone::Chest);
+        assert(!preGrip.HasAction(GameplayAction::SpotTarget));
+
+        // Reset stick & test non-firearm two-handed gadget (AT Rocket Gun: isFirearmEquipped=false, isOneHandedWeapon=false)
+        in.rightInput.thumbstick = XrVector2f{ 0.0f, 0.0f };
+        in.isFirearmEquipped = false;
+        in.isOneHandedWeapon = false;
+        in.leftInput.trigger = 0.85f;
+        auto atAim = mapper.Update(in, cfg);
+        assert(atAim.engineSecondaryUseHeld == true);  // Deploys AT Rocket bipod / detonates Dynamite
+        assert(atAim.virtualGunstockActive == true);   // Smooths two-handed gadget aim
+    }
+
+    // 4. CinemaFlat 150%-DPI work-area window fitting, anti-jitter laser focus guard & dominant-axis D-Pad classifier
+    {
+        // 4K 3840x2160 preferred window on a 150%-DPI 2556x1388 available work area -> fits strictly inside at 16:9 even pixels
+        const FittedClientSize fit4k = ComputeFittedCinemaClientSize(2556, 1388, 3840, 2160);
+        assert(fit4k.width <= 2556 && fit4k.height <= 1388);
+        assert((fit4k.width & 1) == 0 && (fit4k.height & 1) == 0);
+        assert(FloatNear(static_cast<float>(fit4k.width) / static_cast<float>(fit4k.height), 16.0f / 9.0f, 0.01f));
+
+        // 1920x1080 window that already fits inside 2556x1388 -> preserved 1:1
+        const FittedClientSize fit1080 = ComputeFittedCinemaClientSize(2556, 1388, 1920, 1080);
+        assert(fit1080.width == 1920 && fit1080.height == 1080);
+
+        // 1:1 square SteamVR target (4232x4232) rejected as desktop aspect -> fitted cleanly to 16:9 widescreen
+        const FittedClientSize fitSquare = ComputeFittedCinemaClientSize(2556, 1388, 4232, 4232);
+        assert(fitSquare.width <= 2556 && fitSquare.height <= 1388);
+        assert(FloatNear(static_cast<float>(fitSquare.width) / static_cast<float>(fitSquare.height), 16.0f / 9.0f, 0.01f));
+
+        // Anti-jitter laser gate
+        assert(!ShouldUpdateLaserMouseCursor(false, 0.5f, 0.5f, 0.5f, 0.5f, false));
+        assert(!ShouldUpdateLaserMouseCursor(true, 0.500f, 0.500f, 0.502f, 0.501f, false, 0.0038f));
+        assert(ShouldUpdateLaserMouseCursor(true, 0.500f, 0.500f, 0.510f, 0.500f, false, 0.0038f));
+        assert(ShouldUpdateLaserMouseCursor(false, 0.5f, 0.5f, 0.5f, 0.5f, true)); // Trigger click always wakes
+
+        // Dominant cardinal stick classifier (prevents diagonal Up+Right double-stepping)
+        assert(ClassifyDominantCardinalStick(0.10f, 0.12f, 0) == 0);
+        assert(ClassifyDominantCardinalStick(0.62f, 0.75f, 0) == 1);  // Dominant Up
+        assert(ClassifyDominantCardinalStick(0.30f, 0.42f, 1) == 1);  // Hysteresis holds Up above 0.35
+        assert(ClassifyDominantCardinalStick(0.30f, 0.30f, 1) == 0);  // Releases below 0.35
+        assert(ClassifyDominantCardinalStick(-0.78f, 0.60f, 0) == 3); // Dominant Left
+    }
+
+    std::cout << "[PASS] TestWave10ChestGadgetAndCinemaUiPolish" << std::endl;
+}
+
+static void TestWave11Mortar1pSingleEyeSniperScopeAndTrenchPeriscope() {
+    using namespace bf1vr;
+    using bf1::FrostbiteWeaponBridge;
+
+    // 1. Support Mortar Metadata, 1st-Person Kneeling Anchor & Shell-Follow Blink Black-Fade State Machine
+    {
+        assert(FrostbiteWeaponBridge::IsDeployedMortarMetadata(
+            "Gameplay/Gadgets/Support/Mortar/Mortar_Deployed_HE", "", "Mortar HE"));
+        assert(FrostbiteWeaponBridge::IsDeployedMortarMetadata(
+            "Gameplay/Gadgets/Support/Mortar/Mortar_Deployed_Air", "", "Smoke"));
+        assert(!FrostbiteWeaponBridge::IsDeployedMortarMetadata(
+            "Gameplay/Vehicles/Stationary/HMG_Vickers", "ID_P_VNAME_VICKERS", "HMG"));
+
+        // Yaw = 0 -> forward is (0, 0, -1), backward is (0, 0, +1) -> kneeling eye at (10, 5 + 0.96, 20 + 0.52)
+        const DirectX::XMFLOAT3 basePos(10.0f, 5.0f, 20.0f);
+        const DirectX::XMFLOAT3 eye1p = FrostbiteWeaponBridge::ComputeMortar1pKneelingEyePos(basePos, 0.0f);
+        assert(FloatNear(eye1p.x, 10.0f, 1e-4f));
+        assert(FloatNear(eye1p.y, 5.96f, 1e-4f));
+        assert(FloatNear(eye1p.z, 20.52f, 1e-4f));
+
+        FrostbiteWeaponBridge::MortarRuntimeState ms{};
+        const DirectX::XMFLOAT3 groundCam(10.0f, 6.45f, 22.10f);
+
+        // Enter mortar on ground -> latched, not in shell cam, blinkFadeAlpha == 0
+        FrostbiteWeaponBridge::StepMortarShellCameraAndBlinkState(
+            ms, 0x21C07B8350ULL, true, false, groundCam, basePos, 0.25f, 0.011f);
+        assert(ms.latchedAnchor == true);
+        assert(ms.inShellCamera == false);
+        assert(FloatNear(ms.blinkFadeAlpha, 0.0f, 1e-5f));
+
+        // Traverse mortar azimuth on ground (cam moves slightly along 0.5m arc) -> stays in 1P ground mode
+        FrostbiteWeaponBridge::StepMortarShellCameraAndBlinkState(
+            ms, 0x21C07B8350ULL, true, false, DirectX::XMFLOAT3(10.45f, 6.48f, 22.02f), basePos, 0.25f, 0.011f);
+        assert(ms.inShellCamera == false);
+
+        // Fire shell -> StaticCamera jumps high along parabolic shell arc -> triggers instant 1.0 blink black-fade
+        FrostbiteWeaponBridge::StepMortarShellCameraAndBlinkState(
+            ms, 0x21C07B8350ULL, true, true, DirectX::XMFLOAT3(10.0f, 14.50f, 15.0f), basePos, 0.25f, 0.011f);
+        assert(ms.inShellCamera == true);
+        assert(FloatNear(ms.blinkFadeAlpha, 1.0f, 1e-5f));
+
+        // During mid-flight (0.50s later), blink fade has smoothly opened back to 0.0 for clear 3D shell tracking
+        for (int i = 0; i < 40; ++i) {
+            FrostbiteWeaponBridge::StepMortarShellCameraAndBlinkState(
+                ms, 0x21C07B8350ULL, true, false, DirectX::XMFLOAT3(10.0f, 38.0f, -20.0f), basePos, 0.25f, 0.015f);
+        }
+        assert(ms.inShellCamera == true);
+        assert(FloatNear(ms.blinkFadeAlpha, 0.0f, 1e-4f));
+
+        // Shell impacts & BF1 pulses 1-tick VeniceFPSCamera (!inDeployedMortar) before returning to ground StaticCamera:
+        // Grace window preserves latched mortar anchor AND triggers instant 1.0 return blink fade!
+        FrostbiteWeaponBridge::StepMortarShellCameraAndBlinkState(
+            ms, 0, false, false, DirectX::XMFLOAT3{}, DirectX::XMFLOAT3{}, 0.0f, 0.011f);
+        assert(ms.latchedAnchor == true);
+        assert(ms.inShellCamera == false);
+        assert(FloatNear(ms.blinkFadeAlpha, 1.0f, 1e-5f));
+
+        FrostbiteWeaponBridge::StepMortarShellCameraAndBlinkState(
+            ms, 0x21C07B8350ULL, true, false, groundCam, basePos, 0.25f, 0.011f);
+        assert(ms.latchedAnchor == true);
+        assert(ms.inShellCamera == false);
+        assert(FloatNear(ms.baseYawRad, 0.25f, 1e-5f));
+    }
+
+    // 2. Infantry Weapon Optics Classification & True Retinal Angular Magnification Formula
+    {
+        // 2a. Iron Sights (SightType=3) & 1.5x Lens/Optical Reflex (SightType=4) MUST stay on 1:1 physical iron sights
+        const auto iron = FrostbiteWeaponBridge::ClassifyInfantryWeaponOptics(
+            true, false, false, 20, 5, "U_SMLE_MkIII", "SMLE MKIII",
+            3 /*IronSights*/, 44.0f, false, false, false, false, 0.0f);
+        assert(!iron.hasMagnifiedRifleScope && !iron.isTrenchPeriscopeOrBinoculars);
+
+        const auto reflex = FrostbiteWeaponBridge::ClassifyInfantryWeaponOptics(
+            true, false, false, 18, 32, "U_MP18_Optical", "MP 18 Optical",
+            4 /*ShortRange*/, 38.0f, false, false, false, false, 0.0f);
+        assert(!reflex.hasMagnifiedRifleScope && !reflex.isTrenchPeriscopeOrBinoculars);
+
+        // 2b. Scout Marksman (SightType=5, FOV=14.8266 -> 4.0x) & Sniper (SightType=6, FOV=7.4455 -> 8.0x)
+        const auto marksman = FrostbiteWeaponBridge::ClassifyInfantryWeaponOptics(
+            true, false, false, 20, 5, "U_Gew98_Marksman", "Gewehr 98 Marksman",
+            5 /*MediumRange*/, 14.8266f, true, false, false, false, 0.0f);
+        assert(marksman.hasMagnifiedRifleScope && !marksman.isTrenchPeriscopeOrBinoculars);
+        assert(FloatNear(marksman.magnification, 4.0f, 1e-2f));
+
+        const auto sniper = FrostbiteWeaponBridge::ClassifyInfantryWeaponOptics(
+            true, false, false, 20, 5, "U_Gew98_Sniper", "Gewehr 98 Sniper",
+            6 /*LongRange*/, 7.4455f, true, true, false, false, 0.0f);
+        assert(sniper.hasMagnifiedRifleScope && !sniper.isTrenchPeriscopeOrBinoculars);
+        assert(FloatNear(sniper.magnification, 8.0f, 1e-2f));
+
+        // 2c. Trench Periscope (elevated +0.38m prism) vs Binoculars
+        const auto peri = FrostbiteWeaponBridge::ClassifyInfantryWeaponOptics(
+            false, false, false, 28, 0, "U_TrenchPeriscope", "Trench Periscope",
+            6, 11.8888f, false, true, true, true, 500.0f);
+        assert(!peri.hasMagnifiedRifleScope);
+        assert(peri.isTrenchPeriscopeOrBinoculars && peri.isElevatedTrenchPeriscope);
+        assert(FloatNear(peri.magnification, 5.0f, 1e-2f));
+
+        const auto binoc = FrostbiteWeaponBridge::ClassifyInfantryWeaponOptics(
+            false, false, false, 28, 0, "U_Binoculars", "Binoculars",
+            6, 11.8888f, false, true, false, true, 500.0f);
+        assert(binoc.isTrenchPeriscopeOrBinoculars && !binoc.isElevatedTrenchPeriscope);
+
+        // 2d. Verify exact optical angular magnification identity: tan(eyepieceHalf) / tan(renderHalf) == M
+        constexpr float kEyepieceHalf = 0.32f;
+        const float renderHalf8x = FrostbiteWeaponBridge::ComputeOpticalScopeRenderHalfAngleRad(kEyepieceHalf, 8.0f);
+        assert(FloatNear(std::tan(kEyepieceHalf) / std::tan(renderHalf8x), 8.0f, 1e-4f));
+
+        // 2e. Horizon-leveled optical camera matrix must have zero roll (Right.y == 0)
+        const DirectX::XMFLOAT4X4 lensMat = FrostbiteWeaponBridge::BuildHorizonLeveledOpticalCameraMatrix(
+            DirectX::XMFLOAT3(1.0f, 2.0f, 3.0f),
+            DirectX::XMFLOAT3(0.0f, 0.25f, -0.9682458f),
+            0.0f);
+        assert(FloatNear(lensMat._12, 0.0f, 1e-5f)); // Right.y == 0 (strictly level horizon!)
+    }
+
+    // 3. VRInputMapper Single-Eye Sniper Dominant-Eye Selection & Dual-Channel Trench Periscope Spotting
+    {
+        VRConfig cfg{};
+        // Note: BuildBaseRightWeaponPose applies -45 deg pitch around local +X so physical PICO/Touch grip points level;
+        // feed +45 deg around +X so the resulting effective barrel points dead-level along (0, 0, -1).
+        const float half45 = 0.39269908f; // 22.5 deg
+        const XrQuaternionf levelGripRot{ std::sin(half45), 0.0f, 0.0f, std::cos(half45) };
+
+        const XrPosef hmd{ { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 1.65f, 0.0f } };
+        const XrVector3f leftEyePos{ -0.032f, 1.65f, 0.0f };
+        const XrVector3f rightEyePos{ +0.032f, 1.65f, 0.0f };
+
+        // 3a. Sniper rifle 2-Handed + Left Trigger -> EyeMask == 2 (Right Eye ONLY!), BreathHold == true;
+        //     1-Handed + Left Trigger OR 2-Handed WITHOUT Left Trigger -> EyeMask == 0!
+        {
+            VRInputMapper mapper;
+            VRInputFrameInput in{};
+            in.deltaTimeSeconds = 0.011f;
+            in.hmdPose = hmd;
+            in.hmdPoseValid = true;
+            in.hasStereoEyePoses = true;
+            in.leftEyeStagePos = leftEyePos;
+            in.rightEyeStagePos = rightEyePos;
+            in.hasMagnifiedRifleScope = true;
+            in.opticalMagnification = 8.0f;
+            in.isFirearmEquipped = true;
+            in.allowTwoHandedForegrip = true;
+            in.rightHandPose = { true, true, XrPosef{ levelGripRot, XrVector3f{ +0.032f, 1.595f, -0.18f } } };
+            in.rightAimPose  = in.rightHandPose;
+            in.leftHandPose  = { true, true, XrPosef{ levelGripRot, XrVector3f{ +0.032f, 1.595f, -0.46f } } };
+
+            // 1H + Left Trigger (Left Grip NOT held): EyeMask stays 0!
+            in.leftInput.trigger = 0.90f;
+            in.leftInput.grip    = 0.0f;
+            auto o1hLt = mapper.Update(in, cfg);
+            assert(o1hLt.foregrip.isTwoHandedGripping == false);
+            assert(o1hLt.infantryOpticalEyeMask == 0u);
+
+            // 2H WITHOUT Left Trigger: EyeMask stays 0 (no proximity auto-trigger)!
+            in.leftInput.grip    = 0.90f;
+            in.leftInput.trigger = 0.0f;
+            auto o2hNoLt = mapper.Update(in, cfg);
+            assert(o2hNoLt.foregrip.isTwoHandedGripping == true);
+            assert(o2hNoLt.infantryOpticalEyeMask == 0u);
+
+            // Hold 2H + Left Trigger while aligned to Right Eye -> EyeMask == 2 (Right Eye scoped, Left Eye 1:1 open!)
+            in.leftInput.trigger = 0.90f;
+            auto oRightEye = mapper.Update(in, cfg);
+            assert(oRightEye.infantryOpticalEyeMask == 2u);
+            assert(oRightEye.dominantAimingEyeIndex == 1u);
+            assert(oRightEye.sniperBreathHoldActive == true);
+            assert(oRightEye.engineSecondaryUseHeld == false);
+
+            // Move 2H rifle across to Left Eye (-0.032m X) -> switches cleanly to EyeMask == 1 (Left Eye scoped, Right Eye 1:1 open!)
+            in.rightHandPose.pose.position.x = -0.032f;
+            in.rightAimPose.pose.position.x  = -0.032f;
+            in.leftHandPose.pose.position.x  = -0.032f;
+            auto oLeftEye = mapper.Update(in, cfg);
+            assert(oLeftEye.infantryOpticalEyeMask == 1u);
+            assert(oLeftEye.dominantAimingEyeIndex == 0u);
+
+            // Release Left Trigger -> exits scope immediately back to dual-eye 1:1!
+            in.leftInput.trigger = 0.0f;
+            auto oRelLt = mapper.Update(in, cfg);
+            assert(oRelLt.infantryOpticalEyeMask == 0u);
+        }
+
+        // 3b. Trench Periscope: NEVER auto-activates on proximity; activates ONLY when Left Trigger OR Right Trigger held;
+        //     Right Trigger / Left Trigger / Right Stick Up emit GameplayAction::SpotTarget!
+        {
+            VRInputMapper mapper;
+            VRInputFrameInput in{};
+            in.deltaTimeSeconds = 0.05f;
+            in.hmdPose = hmd;
+            in.hmdPoseValid = true;
+            in.isTrenchPeriscopeOrBinoculars = true;
+            in.isElevatedTrenchPeriscope = true;
+            in.isFirearmEquipped = false;
+            in.opticalMagnification = 6.0f;
+            // Raised in front of face (dist ~0.22m), NO trigger pressed -> MUST stay 0u!
+            in.rightHandPose = { true, true, XrPosef{ levelGripRot, XrVector3f{ 0.0f, 1.60f, -0.21f } } };
+            in.rightAimPose  = in.rightHandPose;
+
+            auto oRaisedNoTrig = mapper.Update(in, cfg);
+            assert(oRaisedNoTrig.infantryOpticalEyeMask == 0u);
+
+            // Pull Right Trigger -> opens dual-tube periscope (3u) AND emits SpotTarget!
+            in.rightInput.trigger = 0.90f;
+            auto oTrigSpot = mapper.Update(in, cfg);
+            assert(oTrigSpot.infantryOpticalEyeMask == 3u);
+            assert(oTrigSpot.HasAction(GameplayAction::SpotTarget));
+
+            // Release Right Trigger -> closes dual-tube periscope (0u); push Right Stick Up -> emits SpotTarget!
+            in.rightInput.trigger = 0.0f;
+            auto oReleased = mapper.Update(in, cfg);
+            assert(oReleased.infantryOpticalEyeMask == 0u);
+            in.rightInput.thumbstick.y = 0.85f;
+            auto oStickSpot = mapper.Update(in, cfg);
+            assert(oStickSpot.HasAction(GameplayAction::SpotTarget));
+        }
+    }
+
+    std::cout << "[PASS] TestWave11Mortar1pSingleEyeSniperScopeAndTrenchPeriscope" << std::endl;
+}
+
+static void TestWave11_1MortarOrbitAllClassOpticsFlareExclusionAndFloatingPeriscope() {
+    using namespace bf1vr;
+    using bf1::FrostbiteWeaponBridge;
+
+    // 1. Mortar 360-degree ground orbit MUST NOT false-trigger 3rd-person shell camera AND MUST orbit 1P yaw & eye pos live!
+    {
+        FrostbiteWeaponBridge::MortarRuntimeState ms{};
+        const DirectX::XMFLOAT3 basePos(100.0f, 20.0f, -50.0f);
+        constexpr float kOrbitRadius = 2.75f; // BF1 vanilla ground mortar 3P camera orbit radius
+        constexpr float kGroundCamH  = 1.52f;
+
+        // Sweep full 360 degrees (-pi .. +pi) around mortar base!
+        // At 180 degrees, horizontal distance from initialGroundCamPos reaches 2 * 2.75m = 5.50m (> old buggy 2.40m threshold!).
+        for (int step = 0; step <= 36; ++step) {
+            const float yaw = -3.14159265f + (6.28318530f * static_cast<float>(step) / 36.0f);
+            const DirectX::XMFLOAT3 camPos(
+                basePos.x + std::sin(yaw) * kOrbitRadius,
+                basePos.y + kGroundCamH,
+                basePos.z + std::cos(yaw) * kOrbitRadius);
+            FrostbiteWeaponBridge::StepMortarShellCameraAndBlinkState(
+                ms, 0x20BE32B540ULL, true, false, camPos, basePos, yaw, 0.011f, false);
+            assert(ms.inShellCamera == false);
+            assert(FloatNear(ms.baseYawRad, yaw, 1e-5f));
+
+            const DirectX::XMFLOAT3 eye1p = FrostbiteWeaponBridge::ComputeMortar1pKneelingEyePos(basePos, ms.baseYawRad);
+            assert(FloatNear(eye1p.x, basePos.x + std::sin(yaw) * 0.52f, 1e-4f));
+            assert(FloatNear(eye1p.y, basePos.y + 0.96f, 1e-4f));
+            assert(FloatNear(eye1p.z, basePos.z + std::cos(yaw) * 0.52f, 1e-4f));
+        }
+
+        // Firing a shell and climbing to aerial apex (dby = +5.2m) transitions cleanly into shell camera + iris blink
+        FrostbiteWeaponBridge::StepMortarShellCameraAndBlinkState(
+            ms, 0x20BE32B540ULL, true, true,
+            DirectX::XMFLOAT3(basePos.x, basePos.y + 5.20f, basePos.z - 6.0f),
+            basePos, 0.50f, 0.011f, false);
+        assert(ms.inShellCamera == true);
+        assert(FloatNear(ms.blinkFadeAlpha, 1.0f, 1e-5f));
+    }
+
+    // 2. All-Class Tube Scopes vs Scout Iron-Sight Rifles vs Medic Optical vs Scout Flare Gun Exclusion
+    {
+        // 2a. Scout iron-sight bolt-action rifle (SightType=0 on base SWD, EnableBreathControl=true, real BF1 iron-sight fov=45.2 / 29.18 deg, UseWeaponMeshZoom1p=true)
+        //     MUST NOT trigger single-eye scope!
+        const auto scoutIronNoSuffix = FrostbiteWeaponBridge::ClassifyInfantryWeaponOptics(
+            true, false, false, 20, 5, "Weapons/SMLE/U_SMLE", "SMLE MKIII",
+            0, 45.2f, /*enableBreathControl=*/true, /*fadeToBlack=*/false, false, false, 0.0f, /*useWeaponMeshZoom1p=*/true);
+        assert(!scoutIronNoSuffix.hasMagnifiedRifleScope && !scoutIronNoSuffix.isTrenchPeriscopeOrBinoculars);
+
+        const auto scoutIron2xNoSuffix = FrostbiteWeaponBridge::ClassifyInfantryWeaponOptics(
+            true, false, false, 20, 5, "Weapons/SMLE/U_SMLE", "SMLE MKIII",
+            0, 29.18f, /*enableBreathControl=*/true, /*fadeToBlack=*/false, false, false, 0.0f, /*useWeaponMeshZoom1p=*/true);
+        assert(!scoutIron2xNoSuffix.hasMagnifiedRifleScope && !scoutIron2xNoSuffix.isTrenchPeriscopeOrBinoculars);
+
+        const auto scoutInfantry = FrostbiteWeaponBridge::ClassifyInfantryWeaponOptics(
+            true, false, false, 20, 5, "Weapons/SMLE/U_SMLE_Infantry", "SMLE MKIII",
+            3, 29.18f, true, false, false, false, 0.0f, true);
+        assert(!scoutInfantry.hasMagnifiedRifleScope);
+
+        // 2b. Medic Marksman / Sniper & Support Telescopic / Suppressive MUST trigger single-eye tube scope at exact BF1 magnification!
+        const auto medicSniper = FrostbiteWeaponBridge::ClassifyInfantryWeaponOptics(
+            true, false, false, 21, 10, "Weapons/Mondragon/U_Mondragon_Sniper", "Mondragon",
+            6 /*LongRange*/, 14.8266f /*4.0x*/, true, true, false, false, 0.0f, false);
+        assert(medicSniper.hasMagnifiedRifleScope);
+        assert(FloatNear(medicSniper.magnification, 4.0f, 1e-2f));
+
+        const auto medicOptical = FrostbiteWeaponBridge::ClassifyInfantryWeaponOptics(
+            true, false, false, 21, 10, "Weapons/Mondragon/U_Mondragon_Optical", "Mondragon",
+            4 /*ShortRange*/, 29.18f /*2.0x*/, false, false, false, false, 0.0f, true);
+        assert(!medicOptical.hasMagnifiedRifleScope); // Optical reflex lens stays bare-eye 1:1!
+
+        const auto supportTelescopic = FrostbiteWeaponBridge::ClassifyInfantryWeaponOptics(
+            true, false, false, 19, 30, "Weapons/BenetMercie/U_BenetMercie_Telescopic", "M1909 Benet-Mercie",
+            5 /*MediumRange*/, 16.923f /*3.5x*/, true, true, false, false, 0.0f, false);
+        assert(supportTelescopic.hasMagnifiedRifleScope);
+        assert(FloatNear(supportTelescopic.magnification, 3.5f, 2e-2f));
+
+        const auto sniper10x = FrostbiteWeaponBridge::ClassifyInfantryWeaponOptics(
+            true, false, false, 20, 5, "Weapons/M1903/U_M1903_Sniper", "M1903",
+            6 /*LongRange*/, 5.9592f /*10.0x*/, true, true, false, false, 0.0f, false);
+        assert(sniper10x.hasMagnifiedRifleScope);
+        assert(FloatNear(sniper10x.magnification, 10.0f, 2e-2f));
+
+        // 2c. Scout Flare Gun (even with empty name or "U_FlareGun_Spot", non-firearm gadget, maxRangeMeterDist=100, fov=30)
+        //     MUST NEVER be classified as Trench Periscope or Binoculars!
+        const auto flareNamed = FrostbiteWeaponBridge::ClassifyInfantryWeaponOptics(
+            false, true, false, 28, 1, "Weapons/Gadgets/FlareGun/U_FlareGun_Spot", "FlareGun",
+            0, 30.0f, false, false, false, true, 100.0f, true);
+        assert(!flareNamed.isTrenchPeriscopeOrBinoculars && !flareNamed.hasMagnifiedRifleScope);
+
+        const auto flareUnnamedFallback = FrostbiteWeaponBridge::ClassifyInfantryWeaponOptics(
+            false, false, false, 28, 0, "", "",
+            0, 30.0f, false, false, /*allowPeekOverCover=*/false, /*useDetailedRangeQuery=*/true, 100.0f, true);
+        assert(!flareUnnamedFallback.isTrenchPeriscopeOrBinoculars && !flareUnnamedFallback.hasMagnifiedRifleScope);
+    }
+
+    // 3. Trench Periscope Upright Hand Angle & Side-by-Side Two-Hand Foregrip Suppression
+    {
+        VRConfig cfg{};
+        VRInputMapper mapper;
+        VRInputFrameInput in{};
+        in.deltaTimeSeconds = 0.016f;
+        in.hmdPose = XrPosef{ { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 1.65f, 0.0f } };
+        in.hmdPoseValid = true;
+        in.isTrenchPeriscopeOrBinoculars = true;
+        in.isElevatedTrenchPeriscope = true;
+        in.isFirearmEquipped = false;
+        in.allowTwoHandedForegrip = true; // caller may leave true; mapper must suppress rifle foregrip for periscope!
+        in.opticalMagnification = 5.0f;
+
+        // Natural pistol/handgun grip (+45 deg around +X with 0.0 deg extra pitch on top of -45 deg barrel pitch)
+        // produces dead-level horizontal forward (0, 0, -1) on periscope, keeping masts vertical & wrist untwisted!
+        const float half45 = 0.39269908f; // 22.5 deg
+        const XrQuaternionf naturalGripRot{ std::sin(half45), 0.0f, 0.0f, std::cos(half45) };
+        in.rightHandPose = { true, true, XrPosef{ naturalGripRot, XrVector3f{ +0.06f, 1.48f, -0.22f } } };
+        in.rightAimPose  = in.rightHandPose;
+        // Side-by-side left hand holding left handle of periscope with Left Grip pressed:
+        in.leftHandPose  = { true, true, XrPosef{ naturalGripRot, XrVector3f{ -0.06f, 1.48f, -0.22f } } };
+        in.leftInput.grip = 0.90f;
+
+        auto outNoTrig = mapper.Update(in, cfg);
+        assert(outNoTrig.infantryOpticalEyeMask == 0u); // Wave 11.3: zero proximity auto-open without trigger!
+        assert(outNoTrig.foregrip.isTwoHandedGripping == false);
+        in.leftInput.trigger = 0.90f;
+        auto out = mapper.Update(in, cfg);
+        assert(out.infantryOpticalEyeMask == 3u);
+        assert(out.foregrip.isTwoHandedGripping == false); // MUST NOT snap side-by-side hands into 90-deg sideways rifle foregrip!
+        // Verify effective right weapon forward points horizontally forward (-Z), NOT pitched into sky or ground!
+        const DirectX::XMMATRIX m = math::PoseToMatrix(out.effectiveRightWeaponPose);
+        DirectX::XMFLOAT4X4 mf{};
+        DirectX::XMStoreFloat4x4(&mf, m);
+        const float fwdY = -mf._32;
+        const float fwdZ = -mf._33;
+        assert(std::fabs(fwdY) < 0.02f && fwdZ < -0.995f);
+    }
+
+    std::cout << "[PASS] TestWave11_1MortarOrbitAllClassOpticsFlareExclusionAndFloatingPeriscope" << std::endl;
+}
+
+static std::string LoadSourceFileRelative(const char* relFromRoot) {
+    static const char* kPrefixes[] = { "", "../", "../../", "../../../", "../../../../" };
+    for (const char* pfx : kPrefixes) {
+        std::ifstream ifs(std::string(pfx) + relFromRoot, std::ios::binary);
+        if (ifs.is_open()) {
+            std::ostringstream oss;
+            oss << ifs.rdbuf();
+            return oss.str();
+        }
+    }
+    return {};
+}
+
+static std::string ExtractRawHlslSymbol(const std::string& cppSrc, const char* symbolName) {
+    const std::string key = std::string(symbolName) + " = R\"(";
+    const size_t pos = cppSrc.find(key);
+    if (pos == std::string::npos) return {};
+    const size_t start = pos + key.size();
+    const size_t end = cppSrc.find(")\";", start);
+    if (end == std::string::npos) return {};
+    return cppSrc.substr(start, end - start);
+}
+
+static void VerifyStrictHlslCompile(
+    const std::string& hlslSrc,
+    const char* debugName,
+    const char* entryPoint,
+    const char* targetProfile)
+{
+    assert(!hlslSrc.empty());
+    Microsoft::WRL::ComPtr<ID3DBlob> codeBlob;
+    Microsoft::WRL::ComPtr<ID3DBlob> errBlob;
+    const UINT flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
+    const HRESULT hr = D3DCompile(
+        hlslSrc.data(),
+        hlslSrc.size(),
+        debugName,
+        nullptr,
+        nullptr,
+        entryPoint,
+        targetProfile,
+        flags,
+        0,
+        &codeBlob,
+        &errBlob);
+    if (FAILED(hr)) {
+        if (errBlob && errBlob->GetBufferPointer()) {
+            std::cerr << "[HLSL FAIL] " << debugName << ":" << entryPoint
+                      << " -> " << static_cast<const char*>(errBlob->GetBufferPointer()) << std::endl;
+        }
+    }
+    assert(hr == S_OK);
+    assert(errBlob == nullptr || errBlob->GetBufferSize() == 0);
+    assert(codeBlob != nullptr && codeBlob->GetBufferSize() > 0);
+    std::cout << "  [HLSL OK] " << debugName << "::" << entryPoint << " (" << targetProfile
+              << ") hr=0x0 (" << codeBlob->GetBufferSize() << " B)" << std::endl;
+}
+
+static void TestWave11_2AllClassOpticsEdgePeriscopeLowLeftMortarMapAndStrictShaders() {
+    using namespace bf1vr;
+    using bf1::FrostbiteWeaponBridge;
+
+    // 1. All-Class Tube-Scope Classification (Frostbite internal _Wep_Scope / _Wep_Suppression / _Telescopic /
+    //    _Marksman / _Sniper / _Patrol / <=22.8 deg physical FOV) vs Bare-Eye Exclusions vs Trench Periscope
+    {
+        // 1a. Real live-telemetry Frostbite unlock paths where base SightType=0 and FOV comes from WeaponZoomLevelModifier
+        const auto m1917Suppressive = FrostbiteWeaponBridge::ClassifyInfantryWeaponOptics(
+            true, false, false, 19, 250,
+            "Xpack3/Gameplay/Weapons/BrowningM1917/U_BrowningM1917_Wep_Suppression", "M1917 MG",
+            0, 10.0f, false, false, false, false, 0.0f, true);
+        assert(m1917Suppressive.hasMagnifiedRifleScope && !m1917Suppressive.isTrenchPeriscopeOrBinoculars);
+        assert(FloatNear(m1917Suppressive.magnification, FrostbiteWeaponBridge::ComputeFrostbiteTangentMagnification(10.0f), 1e-3f));
+
+        const auto howellSniper = FrostbiteWeaponBridge::ClassifyInfantryWeaponOptics(
+            true, false, false, 21, 21,
+            "XPack4/Gameplay/Weapons/BSAHowellM1916/U_BSAHowellM1916_Wep_Scope", "Howell Automatic",
+            0, 11.5f, false, false, false, false, 0.0f, true);
+        assert(howellSniper.hasMagnifiedRifleScope && !howellSniper.isTrenchPeriscopeOrBinoculars);
+        assert(FloatNear(howellSniper.magnification, FrostbiteWeaponBridge::ComputeFrostbiteTangentMagnification(11.5f), 1e-3f));
+
+        const auto mosinMarksman = FrostbiteWeaponBridge::ClassifyInfantryWeaponOptics(
+            true, false, false, 20, 5,
+            "XPack2/Gameplay/Weapons/MosinNagant1891/U_MosinNagant1891_Wep_Scope", "Mosin-Nagant M91",
+            0, 8.0f, false, false, false, false, 0.0f, true);
+        assert(mosinMarksman.hasMagnifiedRifleScope && !mosinMarksman.isTrenchPeriscopeOrBinoculars);
+        assert(FloatNear(mosinMarksman.magnification, FrostbiteWeaponBridge::ComputeFrostbiteTangentMagnification(8.0f), 1e-3f));
+
+        const auto patrolCarbineScope = FrostbiteWeaponBridge::ClassifyInfantryWeaponOptics(
+            true, false, false, 20, 6,
+            "XPack3/Gameplay/Weapons/Carcano1891/U_Carcano1891_Patrol", "Carcano M91",
+            0, 16.92f, false, false, false, false, 0.0f, true);
+        assert(patrolCarbineScope.hasMagnifiedRifleScope);
+
+        const auto telescopicLmg = FrostbiteWeaponBridge::ClassifyInfantryWeaponOptics(
+            true, false, false, 19, 47,
+            "Gameplay/Weapons/LewisGun/U_LewisGun_Telescopic", "Lewis Gun",
+            0, 16.92f, false, false, false, false, 0.0f, true);
+        assert(telescopicLmg.hasMagnifiedRifleScope);
+
+        // Physical FOV <= 22.8 deg rule even when unlock name carries no suffix and SightType==0
+        const auto lowFovTubeScope = FrostbiteWeaponBridge::ClassifyInfantryWeaponOptics(
+            true, false, false, 21, 10,
+            "Gameplay/Weapons/Custom/U_SelfLoadingRifle", "SLR",
+            0, 22.5f, false, false, false, false, 0.0f, true);
+        assert(lowFovTubeScope.hasMagnifiedRifleScope);
+
+        // 1b. Bare-eye iron / reflex / carbine / lens / shotgun / slug / pistol / flare exclusions
+        const char* bareEyeAssets[] = {
+            "Gameplay/Weapons/SMLE/U_SMLE_Infantry",
+            "Gameplay/Weapons/CeiRigotti/U_CeiRigotti_Factory",
+            "Gameplay/Weapons/Mondragon/U_Mondragon_Optical",
+            "Gameplay/Weapons/M1907/U_M1907_Lens",
+            "Gameplay/Weapons/SMLE/U_SMLE_Carbine",
+            "Gameplay/Weapons/Model10/U_Model10_Slug",
+        };
+        for (const char* asset : bareEyeAssets) {
+            // Even at 2.5x Optical minimum FOV (23.53 deg) or Slug (22.0 deg), nameForcesIronOrReflex keeps 1:1 bare-eye aim!
+            const auto c = FrostbiteWeaponBridge::ClassifyInfantryWeaponOptics(
+                true, false, false, 18, 10, asset, "BareEyeWeapon",
+                0, 22.0f, false, false, false, false, 0.0f, true);
+            assert(!c.hasMagnifiedRifleScope && !c.isTrenchPeriscopeOrBinoculars);
+        }
+
+        // Multi-pellet buckshot shotgun never enters rifle scope even if synthetic FOV <= 22.8
+        const auto buckshot = FrostbiteWeaponBridge::ClassifyInfantryWeaponOptics(
+            true, false, /*isMultiPelletShotgun=*/true, 17, 6,
+            "Gameplay/Weapons/Model10/U_Model10", "Model 10-A",
+            0, 20.0f, false, false, false, false, 0.0f, true);
+        assert(!buckshot.hasMagnifiedRifleScope && !buckshot.isTrenchPeriscopeOrBinoculars);
+
+        // Parabellum LMG iron sights (fov=45.2), M1911 1H pistol (fov=45.2), Flare Gun (fov=42.0)
+        const auto parabellumIron = FrostbiteWeaponBridge::ClassifyInfantryWeaponOptics(
+            true, false, false, 19, 100,
+            "XPack2/Gameplay/Weapons/ParabellumLMG/U_ParabellumLMG", "Parabellum MG14/17",
+            0, 45.2f, false, false, false, false, 0.0f, true);
+        assert(!parabellumIron.hasMagnifiedRifleScope && !parabellumIron.isTrenchPeriscopeOrBinoculars);
+
+        const auto m1911 = FrostbiteWeaponBridge::ClassifyInfantryWeaponOptics(
+            true, /*isOneHandedWeapon=*/true, false, 16, 8,
+            "Gameplay/Weapons/M1911/U_M1911", "M1911",
+            0, 45.2f, false, false, false, false, 0.0f, true);
+        assert(!m1911.hasMagnifiedRifleScope && !m1911.isTrenchPeriscopeOrBinoculars);
+
+        const auto flareGun = FrostbiteWeaponBridge::ClassifyInfantryWeaponOptics(
+            false, true, false, 28, 1,
+            "Gameplay/Gadgets/FlareGun/U_FlareGun", "Flare Gun - Spot",
+            0, 42.0f, false, false, false, true, 100.0f, true);
+        assert(!flareGun.hasMagnifiedRifleScope && !flareGun.isTrenchPeriscopeOrBinoculars);
+
+        // 1c. Trench Periscope (U_TrPeriscope, fov=17.0 deg -> ~3.48x)
+        const auto trPeriscope = FrostbiteWeaponBridge::ClassifyInfantryWeaponOptics(
+            false, true, false, 28, 0,
+            "Gameplay/Gadgets/TrenchPeriscope/U_TrPeriscope", "Trench Periscope",
+            0, 17.0f, false, true, true, true, 500.0f, false);
+        assert(trPeriscope.isTrenchPeriscopeOrBinoculars && trPeriscope.isElevatedTrenchPeriscope);
+        assert(!trPeriscope.hasMagnifiedRifleScope);
+        assert(FloatNear(trPeriscope.magnification, FrostbiteWeaponBridge::ComputeFrostbiteTangentMagnification(17.0f), 1e-3f));
+
+        // 1d. Wave 11.3 Pure Trigger-Gated 2-Handed Scoped Rifle/LMG Activation:
+        //     2H raised to eye WITHOUT Left Trigger stays 0u; pressing Left Trigger while 2H engages 2u; releasing Left Grip or Left Trigger exits!
+        {
+            VRConfig cfg{};
+            VRInputMapper mapper;
+            const float half45 = 0.39269908f;
+            const XrQuaternionf levelGripRot{ std::sin(half45), 0.0f, 0.0f, std::cos(half45) };
+
+            VRInputFrameInput in{};
+            in.deltaTimeSeconds = 0.011f;
+            in.hmdPose = XrPosef{ { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 1.65f, 0.0f } };
+            in.hmdPoseValid = true;
+            in.hasStereoEyePoses = true;
+            in.leftEyeStagePos  = XrVector3f{ -0.032f, 1.65f, 0.0f };
+            in.rightEyeStagePos = XrVector3f{ +0.032f, 1.65f, 0.0f };
+            in.hasMagnifiedRifleScope = true;
+            in.opticalMagnification = 5.0f;
+            in.isFirearmEquipped = true;
+            in.allowTwoHandedForegrip = true;
+            in.rightHandPose = { true, true, XrPosef{ levelGripRot, XrVector3f{ +0.032f, 1.562f, -0.20f } } };
+            in.rightAimPose  = in.rightHandPose;
+            in.leftHandPose  = { true, true, XrPosef{ levelGripRot, XrVector3f{ +0.032f, 1.562f, -0.48f } } };
+            in.leftInput.grip = 0.90f;    // Holding foregrip 2-handed
+            in.leftInput.trigger = 0.0f;  // Left Trigger NOT pressed
+
+            auto o2hNoTrigger = mapper.Update(in, cfg);
+            assert(o2hNoTrigger.foregrip.isTwoHandedGripping == true);
+            assert(o2hNoTrigger.infantryOpticalEyeMask == 0u);
+
+            in.leftInput.trigger = 0.90f; // Press Left Trigger while 2H gripping -> engages Right Eye scope!
+            auto o2hTrigger = mapper.Update(in, cfg);
+            assert(o2hTrigger.infantryOpticalEyeMask == 2u);
+
+            // Releasing Left Grip while keeping Left Trigger held exits scope immediately (1H cannot open weapon scope!)
+            in.leftInput.grip = 0.0f;
+            auto o1hTrigger = mapper.Update(in, cfg);
+            assert(o1hTrigger.foregrip.isTwoHandedGripping == false);
+            assert(o1hTrigger.infantryOpticalEyeMask == 0u);
+        }
+    }
+
+    // 2. Wide Edge-Framed Periscope Eyepiece (0.72 rad) -> Exact Magnification Preservation & Natural Pistol Grip
+    {
+        assert(bf1::kPeriscopeEyepieceHalfAngleRad >= render::VRGamePresenter::kOpticalEyepieceMinHalfAngleRad);
+        assert(bf1::kPeriscopeEyepieceHalfAngleRad <= render::VRGamePresenter::kOpticalEyepieceMaxHalfAngleRad);
+        assert(bf1::kRifleScopeEyepieceHalfAngleRad >= render::VRGamePresenter::kOpticalEyepieceMinHalfAngleRad);
+        assert(bf1::kRifleScopeEyepieceHalfAngleRad <= render::VRGamePresenter::kOpticalEyepieceMaxHalfAngleRad);
+        assert(bf1::kPeriscopeEyepieceHalfAngleRad > 0.65f); // Wide edge-framed dual-tube binocular window
+
+        const float mags[] = { 2.5f, 3.48f, 4.0f, 5.0f, 6.0f, 8.0f, 10.0f };
+        for (float M : mags) {
+            const float renderHalfPeri = FrostbiteWeaponBridge::ComputeOpticalScopeRenderHalfAngleRad(
+                bf1::kPeriscopeEyepieceHalfAngleRad, M);
+            // Must fit inside FrostbiteGameRendererHook::InjectSingleEyeIntoViewInfo's [0.015, 0.75] safety clamp!
+            assert(renderHalfPeri >= 0.015f && renderHalfPeri <= 0.75f);
+            // Exact retinal angular magnification identity: tan(eyepieceHalf) / tan(renderHalf) == M
+            assert(FloatNear(std::tan(bf1::kPeriscopeEyepieceHalfAngleRad) / std::tan(renderHalfPeri), M, 1e-4f));
+
+            const float renderHalfRifle = FrostbiteWeaponBridge::ComputeOpticalScopeRenderHalfAngleRad(
+                bf1::kRifleScopeEyepieceHalfAngleRad, M);
+            assert(renderHalfRifle >= 0.015f && renderHalfRifle <= 0.75f);
+            assert(FloatNear(std::tan(bf1::kRifleScopeEyepieceHalfAngleRad) / std::tan(renderHalfRifle), M, 1e-4f));
+        }
+
+        // Dual-tube binocular figure-8 aperture (centers at +/-0.21, radius 0.79 -> max |e.x| == 1.00)
+        // mapped via scopeUv = 0.5 +/- 0.5 * e stays strictly inside [0.0, 1.0] with zero saturate() smearing!
+        constexpr float kBarrelCx = 0.21f;
+        constexpr float kBarrelR  = 0.79f;
+        const float maxEx = kBarrelCx + kBarrelR;
+        assert(FloatNear(maxEx, 1.0f, 1e-6f));
+        const float minScopeU = 0.5f - 0.5f * maxEx;
+        const float maxScopeU = 0.5f + 0.5f * maxEx;
+        assert(minScopeU >= -1e-6f && maxScopeU <= 1.0f + 1e-6f);
+
+        // Periscope NEVER activates without trigger (whether in front of face or behind RightShoulder),
+        // and activates cleanly on EITHER Left Trigger OR Right Trigger!
+        VRConfig cfg{};
+        VRInputMapper mapper;
+        const float half45 = 0.39269908f;
+        const XrQuaternionf naturalGripRot{ std::sin(half45), 0.0f, 0.0f, std::cos(half45) };
+        VRInputFrameInput in{};
+        in.deltaTimeSeconds = 0.016f;
+        in.hmdPose = XrPosef{ { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 1.65f, 0.0f } };
+        in.hmdPoseValid = true;
+        in.isTrenchPeriscopeOrBinoculars = true;
+        in.isElevatedTrenchPeriscope = true;
+        in.isFirearmEquipped = false;
+        in.rightHandPose = { true, true, XrPosef{ naturalGripRot, XrVector3f{ +0.04f, 1.41f, -0.24f } } };
+        in.rightAimPose  = in.rightHandPose;
+        assert(mapper.Update(in, cfg).infantryOpticalEyeMask == 0u);
+
+        in.leftInput.trigger = 0.90f;
+        assert(mapper.Update(in, cfg).infantryOpticalEyeMask == 3u);
+        in.leftInput.trigger = 0.0f;
+        assert(mapper.Update(in, cfg).infantryOpticalEyeMask == 0u);
+
+        in.rightInput.trigger = 0.90f;
+        assert(mapper.Update(in, cfg).infantryOpticalEyeMask == 3u);
+        in.rightInput.trigger = 0.0f;
+        assert(mapper.Update(in, cfg).infantryOpticalEyeMask == 0u);
+    }
+
+    // 3. Low-Left Slanted Mortar Tactical Map Placement, Exact Inner Circular UV Bounds & Outer-Top HUD Separation
+    {
+        using render::VRGamePresenter;
+        using render::VRHudOverlay;
+
+        const float testYaws[] = { 0.0f, 1.15f, -2.30f };
+        for (float yaw : testYaws) {
+            const DirectX::XMFLOAT3 eyeW(12.0f, 6.00f, -18.0f);
+            const DirectX::XMFLOAT2 fwdXZ(-std::sin(yaw), -std::cos(yaw));
+            const DirectX::XMFLOAT2 rightXZ(-fwdXZ.y, fwdXZ.x);
+
+            DirectX::XMFLOAT3 boardCenterW{};
+            const DirectX::XMMATRIX boardToWorld = VRGamePresenter::ComputeMortarMapBoardToWorld(eyeW, fwdXZ, &boardCenterW);
+
+            // Verify low-left placement relative to mortar kneeling eye: forward > 0.40m, left (< 0 along rightXZ), down ~0.42m
+            const float dx = boardCenterW.x - eyeW.x;
+            const float dy = boardCenterW.y - eyeW.y;
+            const float dz = boardCenterW.z - eyeW.z;
+            const float projFwd   = dx * fwdXZ.x + dz * fwdXZ.y;
+            const float projRight = dx * rightXZ.x + dz * rightXZ.y;
+            const float horizDist = std::sqrt(dx * dx + dz * dz);
+            const float downPitchDeg = std::atan2(-dy, horizDist) * (180.0f / 3.14159265f);
+
+            assert(FloatNear(projFwd, VRGamePresenter::kMortarMapForwardOffsetMeters, 1e-4f));
+            assert(FloatNear(projRight, -VRGamePresenter::kMortarMapLeftOffsetMeters, 1e-4f)); // Strictly on LEFT side!
+            assert(FloatNear(dy, -VRGamePresenter::kMortarMapDownOffsetMeters, 1e-4f));
+            assert(downPitchDeg >= 35.0f && downPitchDeg <= 40.0f); // ~36.8 deg comfortable downward gaze!
+
+            // Verify tilted disc normal (+Z local) faces upward and squarely toward the player's eye (dot > 0.94)
+            const DirectX::XMVECTOR normalW = DirectX::XMVector3Normalize(
+                DirectX::XMVector4Transform(DirectX::XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f), boardToWorld));
+            const DirectX::XMVECTOR toEyeDir = DirectX::XMVector3Normalize(
+                DirectX::XMVectorSet(eyeW.x - boardCenterW.x, eyeW.y - boardCenterW.y, eyeW.z - boardCenterW.z, 0.0f));
+            const float facingDot = DirectX::XMVectorGetX(DirectX::XMVector3Dot(normalW, toEyeDir));
+            assert(DirectX::XMVectorGetY(normalW) > 0.78f); // sin(55 deg) = 0.81915
+            assert(facingDot > 0.94f);
+
+            // Verify HE / SMOKE HUD card anchor sits strictly outside & above the 0.220m outer top brass rim
+            assert(VRGamePresenter::kMortarHudCardLocalOffsetY >= VRGamePresenter::kMortarMapHalfExtentMeters + 0.080f);
+            const DirectX::XMVECTOR topRimW = DirectX::XMVector4Transform(
+                DirectX::XMVectorSet(0.0f, VRGamePresenter::kMortarMapHalfExtentMeters, 0.0f, 1.0f), boardToWorld);
+            const DirectX::XMVECTOR hudCardW = DirectX::XMVector4Transform(
+                DirectX::XMVectorSet(0.0f, VRGamePresenter::kMortarHudCardLocalOffsetY, VRGamePresenter::kMortarHudCardLocalOffsetZ, 1.0f),
+                boardToWorld);
+            assert(DirectX::XMVectorGetY(hudCardW) > DirectX::XMVectorGetY(topRimW) + 0.04f);
+        }
+
+        // Verify Mortar Map UV cutout at 1920x1080 (16:9) and 4232x4232 (1:1 SteamVR per-eye)
+        const UINT testRes[][2] = { { 1920u, 1080u }, { 2560u, 1440u }, { 4232u, 4232u } };
+        for (const auto& wh : testRes) {
+            const DirectX::XMFLOAT4 uv = VRGamePresenter::ComputeMortarMapUvScaleOffset(wh[0], wh[1]);
+            assert(uv.x > 0.08f && uv.y > 0.08f);
+            assert(uv.z >= 0.0f && uv.w >= 0.0f);
+            assert(uv.z + uv.x <= 1.0f + 1e-6f);
+            assert(uv.w + uv.y <= 1.0f + 1e-6f);
+            // Square pixel cutout so circular minimap has 1:1 aspect ratio even on 4232x4232 1:1 targets
+            assert(FloatNear(uv.x * static_cast<float>(wh[0]), uv.y * static_cast<float>(wh[1]), 1e-2f));
+        }
+
+        // Verify enlarged aerial mortar shell-cam view radius (0.265 / 0.365) & lowered periscope rangefinder Y
+        assert(FloatNear(VRHudOverlay::kMortarShellCamInnerRadius, 0.265f, 1e-5f));
+        assert(FloatNear(VRHudOverlay::kMortarShellCamOuterRadius, 0.365f, 1e-5f));
+        assert(VRHudOverlay::kPeriscopeRangefinderCenterTanY <= -0.24f && VRHudOverlay::kPeriscopeRangefinderCenterTanY >= -0.32f);
+    }
+
+    // 4. Runtime D3DCompile Verification (D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3)
+    //    across every HLSL shader in VRGamePresenter.cpp and VRHudOverlay.cpp
+    {
+        const std::string presenterSrc = LoadSourceFileRelative("src/render/VRGamePresenter.cpp");
+        const std::string hudSrc       = LoadSourceFileRelative("src/render/VRHudOverlay.cpp");
+        assert(!presenterSrc.empty() && !hudSrc.empty());
+
+        const std::string screenHlsl   = ExtractRawHlslSymbol(presenterSrc, "g_screenShaderHLSL");
+        const std::string colorHlsl    = ExtractRawHlslSymbol(presenterSrc, "g_colorShaderHLSL");
+        const std::string hud3dHlsl    = ExtractRawHlslSymbol(hudSrc,       "g_hud3DShaderHLSL");
+        const std::string vignetteHlsl = ExtractRawHlslSymbol(hudSrc,       "g_vignetteShaderHLSL");
+
+        VerifyStrictHlslCompile(screenHlsl,   "VRGamePresenter::g_screenShaderHLSL",   "VSMain", "vs_5_0");
+        VerifyStrictHlslCompile(screenHlsl,   "VRGamePresenter::g_screenShaderHLSL",   "PSMain", "ps_5_0");
+        VerifyStrictHlslCompile(colorHlsl,    "VRGamePresenter::g_colorShaderHLSL",    "VSMain", "vs_5_0");
+        VerifyStrictHlslCompile(colorHlsl,    "VRGamePresenter::g_colorShaderHLSL",    "PSMain", "ps_5_0");
+        VerifyStrictHlslCompile(hud3dHlsl,    "VRHudOverlay::g_hud3DShaderHLSL",       "VSMain", "vs_5_0");
+        VerifyStrictHlslCompile(hud3dHlsl,    "VRHudOverlay::g_hud3DShaderHLSL",       "PSMain", "ps_5_0");
+        VerifyStrictHlslCompile(vignetteHlsl, "VRHudOverlay::g_vignetteShaderHLSL",    "VSMain", "vs_5_0");
+        VerifyStrictHlslCompile(vignetteHlsl, "VRHudOverlay::g_vignetteShaderHLSL",    "PSMain", "ps_5_0");
+    }
+
+    std::cout << "[PASS] TestWave11_2AllClassOpticsEdgePeriscopeLowLeftMortarMapAndStrictShaders" << std::endl;
+}
+
+static void TestWave11_3FullMortarMapTriggerOpticsForegroundCullAndPeriscopeYaw180() {
+    using namespace bf1vr;
+    using bf1::FrostbiteWeaponBridge;
+    using render::VRGamePresenter;
+
+    // 1. Exact DICE MPSoldierHudWidget 512x512 Mortar Minimap UV Cutout ([50..562] x [50..562], center=(306, 306), radius=256)
+    {
+        const UINT testRes[][2] = { { 1920u, 1080u }, { 2560u, 1440u }, { 4232u, 4232u } };
+        for (const auto& wh : testRes) {
+            const float W = static_cast<float>(wh[0]);
+            const float H = static_cast<float>(wh[1]);
+            const float uiScale = (std::min)(W / 1920.0f, H / 1080.0f);
+            const DirectX::XMFLOAT4 uv = VRGamePresenter::ComputeMortarMapUvScaleOffset(wh[0], wh[1]);
+
+            // Center rawUv=(0.5, 0.5) MUST land dead-on virtual BFUI pixel (306.0, 306.0) from bottom-left!
+            const float centerU = uv.z + 0.5f * uv.x;
+            const float centerV = uv.w + 0.5f * uv.y;
+            const float centerVirtX = (centerU * W) / uiScale;
+            const float centerVirtBottomY = ((1.0f - centerV) * H) / uiScale;
+            assert(FloatNear(centerVirtX, 306.0f, 1e-2f));
+            assert(FloatNear(centerVirtBottomY, 306.0f, 1e-2f));
+
+            // Inner brass bezel r = 0.948 MUST span >= 512.0 virtual px (>= 256.0 radius) in BOTH X and Y
+            // (verifies 1920x1080 mapDv = 544/1080 = 0.5037 is NOT squashed by any 0.48 clamp!)
+            const float innerSpanVirtX = (0.948f * uv.x * W) / uiScale;
+            const float innerSpanVirtY = (0.948f * uv.y * H) / uiScale;
+            assert(FloatNear(innerSpanVirtX, innerSpanVirtY, 1e-2f));
+            assert(innerSpanVirtX >= 512.0f && innerSpanVirtX <= 520.0f);
+        }
+
+        // Enlarged 0.50m diameter board + outer-top HUD card separation (+8.5cm clear of rim)
+        assert(FloatNear(VRGamePresenter::kMortarMapHalfExtentMeters, 0.25f, 1e-5f));
+        assert(FloatNear(VRGamePresenter::kMortarHudCardLocalOffsetY - VRGamePresenter::kMortarMapHalfExtentMeters, 0.085f, 1e-4f));
+    }
+
+    // 2. U_TrPeriscope 180-Degree Local +Y Visual Matrix Flip (det == +1, +Y vertical preserved, eyepieces face player)
+    {
+        // Standard Frostbite firearm matrix facing North (-Z in OpenXR -> row2=(0,0,-1), row0=(-1,0,0), row1=(0,1,0))
+        DirectX::XMFLOAT4X4 fbFirearm{};
+        fbFirearm._11 = -1.0f; fbFirearm._12 = 0.0f; fbFirearm._13 =  0.0f; fbFirearm._14 = 0.0f;
+        fbFirearm._21 =  0.0f; fbFirearm._22 = 1.0f; fbFirearm._23 =  0.0f; fbFirearm._24 = 0.0f;
+        fbFirearm._31 =  0.0f; fbFirearm._32 = 0.0f; fbFirearm._33 = -1.0f; fbFirearm._34 = 0.0f;
+        fbFirearm._41 =  1.2f; fbFirearm._42 = 1.5f; fbFirearm._43 = -0.3f; fbFirearm._44 = 0.0f;
+
+        const DirectX::XMFLOAT4X4 fbPeri = FrostbiteWeaponBridge::FlipFrostbiteWeaponMatrixYaw180(fbFirearm);
+        // row0 and row2 flip 180 deg around +Y; row1 (+Up) and row3 (translation) stay identical!
+        assert(FloatNear(fbPeri._11, +1.0f, 1e-6f) && FloatNear(fbPeri._12, 0.0f, 1e-6f) && FloatNear(fbPeri._13, 0.0f, 1e-6f));
+        assert(FloatNear(fbPeri._21,  0.0f, 1e-6f) && FloatNear(fbPeri._22, 1.0f, 1e-6f) && FloatNear(fbPeri._23, 0.0f, 1e-6f));
+        assert(FloatNear(fbPeri._31,  0.0f, 1e-6f) && FloatNear(fbPeri._32, 0.0f, 1e-6f) && FloatNear(fbPeri._33, +1.0f, 1e-6f));
+        assert(FloatNear(fbPeri._41,  1.2f, 1e-6f) && FloatNear(fbPeri._42, 1.5f, 1e-6f) && FloatNear(fbPeri._43, -0.3f, 1e-6f));
+
+        // Right-handed orthonormal determinant det(3x3) == +1.0 (zero mirror inversion on 1P sleeve/glove normals!)
+        const float det =
+            fbPeri._11 * (fbPeri._22 * fbPeri._33 - fbPeri._23 * fbPeri._32) -
+            fbPeri._12 * (fbPeri._21 * fbPeri._33 - fbPeri._23 * fbPeri._31) +
+            fbPeri._13 * (fbPeri._21 * fbPeri._32 - fbPeri._22 * fbPeri._31);
+        assert(FloatNear(det, 1.0f, 1e-5f));
+    }
+
+    // 3. Pure Trigger-Gated Scope & Lowered-Weapon Hold + True ZoomLevelData::FieldOfView Magnifications + Pass 1P Hide Toggle
+    {
+        VRConfig cfg{};
+        VRInputMapper mapper;
+        const float half45 = 0.39269908f;
+        const XrQuaternionf levelGripRot{ std::sin(half45), 0.0f, 0.0f, std::cos(half45) };
+
+        VRInputFrameInput in{};
+        in.deltaTimeSeconds = 0.011f;
+        in.hmdPose = XrPosef{ { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 1.65f, 0.0f } };
+        in.hmdPoseValid = true;
+        in.hasStereoEyePoses = true;
+        in.leftEyeStagePos  = XrVector3f{ -0.032f, 1.65f, 0.0f };
+        in.rightEyeStagePos = XrVector3f{ +0.032f, 1.65f, 0.0f };
+        in.hasMagnifiedRifleScope = true;
+        in.opticalMagnification = 4.0f;
+        in.isFirearmEquipped = true;
+        in.allowTwoHandedForegrip = true;
+
+        // Holding 2H + Left Trigger while rifle is lowered at chest/hip (y = 1.15m, -0.50m below eye)
+        // MUST STILL enter scoped state (so VRGamePresenter shifts the floating scope window toward the bottom edge until raised to eye height!)
+        in.rightHandPose = { true, true, XrPosef{ levelGripRot, XrVector3f{ +0.06f, 1.15f, -0.25f } } };
+        in.rightAimPose  = in.rightHandPose;
+        in.leftHandPose  = { true, true, XrPosef{ levelGripRot, XrVector3f{ +0.06f, 1.15f, -0.53f } } };
+        in.leftInput.grip    = 0.90f;
+        in.leftInput.trigger = 0.90f;
+        auto oLowered2hLt = mapper.Update(in, cfg);
+        assert(oLowered2hLt.foregrip.isTwoHandedGripping == true);
+        assert(oLowered2hLt.infantryOpticalEyeMask == 2u);
+
+        // True ZoomLevelData::FieldOfView magnifications (M1917 Suppressive 16.86 deg -> 3.5x, Mosin Marksman 14.83 deg -> 4.0x, Huot Optical -> bare-eye)
+        assert(FloatNear(FrostbiteWeaponBridge::ComputeFrostbiteTangentMagnification(16.86f), 3.51f, 0.03f));
+        assert(FloatNear(FrostbiteWeaponBridge::ComputeFrostbiteTangentMagnification(14.83f), 4.00f, 0.03f));
+        const auto huotOptical = FrostbiteWeaponBridge::ClassifyInfantryWeaponOptics(
+            true, false, false, 19, 26,
+            "XPack1/Gameplay/Weapons/HuotAutoRifle/U_HuotAutoRifle_Wep_Range", "Huot Automatic",
+            0, 29.18f, false, false, false, false, 0.0f, true);
+        assert(!huotOptical.hasMagnifiedRifleScope && !huotOptical.isTrenchPeriscopeOrBinoculars);
+
+        // Per-eye 1P foreground camera cull matrix & PickClosestAimingEyeForScope
+        const DirectX::XMFLOAT4X4 optCam = FrostbiteWeaponBridge::BuildHorizonLeveledOpticalCameraMatrix(
+            DirectX::XMFLOAT3(0.0f, 1.65f, 0.0f),
+            DirectX::XMFLOAT3(0.0f, 0.0f, -1.0f),
+            0.0f);
+        const DirectX::XMFLOAT4X4 bareFg   = FrostbiteWeaponBridge::ComputeOpticalForegroundCullCameraMatrix(optCam, false);
+        const DirectX::XMFLOAT4X4 scopedFg = FrostbiteWeaponBridge::ComputeOpticalForegroundCullCameraMatrix(optCam, true);
+        // Bare eye pass keeps foreground camera untouched at (0, 1.65, 0)
+        assert(FloatNear(bareFg._41, 0.0f, 1e-6f) && FloatNear(bareFg._42, 1.65f, 1e-6f) && FloatNear(bareFg._43, 0.0f, 1e-6f));
+        // Scoped eye pass moves foreground camera +25m forward (-Z) and +25m up (+Y), placing a 1P gun mesh at z=-0.25m
+        // +24.75m BEHIND the foreground camera (dot(gunPos - fgPos, fgFwd) = -24.75m < 0 -> 100% clipped by z_near!)
+        assert(FloatNear(scopedFg._42, 1.65f + 25.0f, 1e-4f) && FloatNear(scopedFg._43, -25.0f, 1e-4f));
+        const float gunForwardDepthFromScopedFg = (-0.25f - scopedFg._43) * (-scopedFg._33); // (-0.25 - (-25)) * (-1) = -24.75m
+        assert(gunForwardDepthFromScopedFg < -20.0f);
+
+        assert(FrostbiteWeaponBridge::PickClosestAimingEyeForScope(
+            DirectX::XMFLOAT3(-0.032f, 1.65f, 0.0f),
+            DirectX::XMFLOAT3(+0.032f, 1.65f, 0.0f),
+            DirectX::XMFLOAT3(-0.030f, 1.20f, -0.30f),
+            DirectX::XMFLOAT3(0.0f, 0.0f, -1.0f),
+            DirectX::XMFLOAT3(0.0f, 1.0f, 0.0f)) == 0u);
+        assert(FrostbiteWeaponBridge::PickClosestAimingEyeForScope(
+            DirectX::XMFLOAT3(-0.032f, 1.65f, 0.0f),
+            DirectX::XMFLOAT3(+0.032f, 1.65f, 0.0f),
+            DirectX::XMFLOAT3(+0.030f, 1.20f, -0.30f),
+            DirectX::XMFLOAT3(0.0f, 0.0f, -1.0f),
+            DirectX::XMFLOAT3(0.0f, 1.0f, 0.0f)) == 1u);
+    }
+
+    std::cout << "[PASS] TestWave11_3FullMortarMapTriggerOpticsForegroundCullAndPeriscopeYaw180" << std::endl;
+}
+
 int main() {
     std::cout << "=== Running BF1VR Math, Input, IK & Telemetry Unit Tests ===" << std::endl;
     TestIdentityPose();
@@ -3743,6 +4728,11 @@ int main() {
     TestWave6SteamVrExactResolutionCursorClipAndZeroLatencyTankSlot();
     TestWave8CinemaLaserRayQuadIntersection();
     TestWave9PerformanceConfigAndThreadBudget();
-    std::cout << "=== All 35 Unit Tests Passed! ===" << std::endl;
+    TestWave10ChestGadgetAndCinemaUiPolish();
+    TestWave11Mortar1pSingleEyeSniperScopeAndTrenchPeriscope();
+    TestWave11_1MortarOrbitAllClassOpticsFlareExclusionAndFloatingPeriscope();
+    TestWave11_2AllClassOpticsEdgePeriscopeLowLeftMortarMapAndStrictShaders();
+    TestWave11_3FullMortarMapTriggerOpticsForegroundCullAndPeriscopeYaw180();
+    std::cout << "=== All 40 Unit Tests Passed! ===" << std::endl;
     return 0;
 }

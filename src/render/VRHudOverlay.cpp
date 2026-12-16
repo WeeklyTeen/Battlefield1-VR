@@ -79,7 +79,7 @@ float4 PSMain(PS_INPUT input) : SV_TARGET
 {
     float2 delta = input.uv - Center.xy;
     float dist = length(delta);
-    float outerR = max(Params.y + 0.01f, Params.z);
+    float outerR = max(Params.y + 0.003f, Params.z);
     float vig = smoothstep(Params.y, outerR, dist) * saturate(Params.x);
     float alpha = saturate(max(vig, saturate(Params.w)));
     return float4(0.0f, 0.0f, 0.0f, alpha);
@@ -576,15 +576,30 @@ void VRHudOverlay::BuildFloatingDebugPanel(const HudOverlayFrameData& data) {
 }
 
 void VRHudOverlay::BuildMountedWeaponHud(const HudOverlayFrameData& data) {
-    // Mode A: 3D Weapon Sight-Side HUD anchored directly at mountedSightStagePos, billboarded toward HMD.
-    // Mode B: HMD Lower-Right VR Sweet-Spot HUD (+0.20m right, -0.15m down, -1.05m forward, scale 1.25x).
-    const bool isSweetSpotMode = !(data.mountedWeaponVisible && data.hasMountedSightAnchor);
+    // Mode M (Support Mortar): 3D Stage-Space anchor outside & above the outer top brass edge of the low-left mortar map
+    //                          (never overlaps the circular tactical map disc!).
+    // Mode A (Mounted Turret): 3D Weapon Sight-Side HUD anchored directly at mountedSightStagePos, billboarded toward HMD.
+    // Mode B (Vehicle Cannon): HMD Lower-Right VR Sweet-Spot HUD (+0.20m right, -0.15m down, -1.05m forward, scale 1.25x).
+    const bool useMortarOuterTopAnchor =
+        data.inDeployedMortar &&
+        data.hasMortarHudAnchor &&
+        std::isfinite(data.mortarHudAnchorStagePos.x) &&
+        std::isfinite(data.mortarHudAnchorStagePos.y) &&
+        std::isfinite(data.mortarHudAnchorStagePos.z);
+    const bool useMountedSightAnchor =
+        !data.inDeployedMortar &&
+        data.mountedWeaponVisible &&
+        data.hasMountedSightAnchor;
+    const bool isSweetSpotMode = !useMortarOuterTopAnchor && !useMountedSightAnchor;
     XMMATRIX panelToStage = XMMatrixIdentity();
     if (!isSweetSpotMode) {
+        const XMFLOAT3& stageAnchor = useMortarOuterTopAnchor
+            ? data.mortarHudAnchorStagePos
+            : data.mountedSightStagePos;
         const XMVECTOR anchorPos = XMVectorSet(
-            data.mountedSightStagePos.x,
-            data.mountedSightStagePos.y,
-            data.mountedSightStagePos.z,
+            stageAnchor.x,
+            stageAnchor.y,
+            stageAnchor.z,
             0.0f);
         const XMVECTOR hmdPos = XMVectorSet(
             data.hmdStagePose.position.x,
@@ -607,8 +622,19 @@ void VRHudOverlay::BuildMountedWeaponHud(const HudOverlayFrameData& data) {
             XMVectorSetW(upAxis,    0.0f),
             XMVectorSetW(toEye,     0.0f),
             XMVectorSetW(anchorPos, 1.0f));
-        const float distScale = std::clamp(eyeDist / 0.55f, 0.72f, 1.85f);
+        const float distScale = useMortarOuterTopAnchor
+            ? std::clamp(eyeDist / 0.65f, 0.85f, 1.35f)
+            : std::clamp(eyeDist / 0.55f, 0.72f, 1.85f);
         panelToStage = XMMatrixScaling(distScale, distScale, 1.0f) * billboard;
+    } else if (data.inDeployedMortar) {
+        // Fallback during 1-frame mortar anchor warm-up: keep high-left above any low-left map gaze
+        const XMMATRIX hmdToStage = math::PoseToMatrix(data.hmdStagePose);
+        panelToStage =
+            XMMatrixScaling(1.15f, 1.15f, 1.15f) *
+            XMMatrixRotationX(0.06f) *
+            XMMatrixRotationY(0.18f) *
+            XMMatrixTranslation(-0.26f, -0.06f, -0.95f) *
+            hmdToStage;
     } else {
         const XMMATRIX hmdToStage = math::PoseToMatrix(data.hmdStagePose);
         panelToStage =
@@ -1069,6 +1095,8 @@ void VRHudOverlay::BuildLeftWristHud(const HudOverlayFrameData& data) {
 
 void VRHudOverlay::BuildGunSideHud(const HudOverlayFrameData& data) {
     if (!data.rightHandTracked && !data.hasWeaponStagePose) return;
+    // Skip floating [0] magazine card on non-firearm 0-ammo gadgets (e.g. Trench Periscope / Binoculars / Melee)
+    if (!data.isFirearmWeapon && data.ammoMagCapacity <= 0 && data.ammoInMag <= 0) return;
 
     const XrPosef basePose = data.hasWeaponStagePose ? data.weaponStagePose : data.rightHandStagePose;
     const XMMATRIX weaponToStage = math::PoseToMatrix(basePose);
@@ -1141,7 +1169,9 @@ void VRHudOverlay::BuildGunSideHud(const HudOverlayFrameData& data) {
 
 void VRHudOverlay::BuildDynamic3DReticle(const HudOverlayFrameData& data) {
     // Wave 5.1: Never hide our 3D reticle on mounted/tank zoom (vanilla 2D crosshairs are hidden!)
-    if (!data.enableDynamic3DReticle) {
+    // Wave 11: Suppress 500m direct-fire white circle on Support Mortar (curved artillery uses 3D Tactical Map)
+    //          and while looking through Magnified Sniper Scope / Trench Periscope optical eyepieces.
+    if (!data.enableDynamic3DReticle || data.inDeployedMortar || data.inMortarShellCamera || data.opticalScopeEyeMask != 0u) {
         return;
     }
 
@@ -1271,6 +1301,57 @@ void VRHudOverlay::BuildDynamic3DReticle(const HudOverlayFrameData& data) {
     }
 }
 
+void VRHudOverlay::BuildCollimatedPeriscopeRangefinderHud(const HudOverlayFrameData& data) {
+    if (!data.isDirectHmdMode || !data.opticalScopeIsPeriscope || data.opticalScopeEyeMask == 0u) {
+        return;
+    }
+
+    // Collimated reference plane at z = -1.0f, centerY = -0.280f so RenderForEye's
+    // RotZ(-roll) * Translate(cTan.x, cTan.y, 0) * projMat shifts tangent (x/-z, y/-z) 1:1
+    // and seats the compact "4X | 142 M" badge neatly near the lower rim of the enlarged binocular view.
+    const XMMATRIX panelToEye = XMMatrixTranslation(0.0f, kPeriscopeRangefinderCenterTanY, -1.0f);
+    const float hw = 0.076f;
+    const float hh = 0.022f;
+
+    const XMFLOAT4 bgCol(0.03f, 0.04f, 0.035f, 0.56f);
+    const XMFLOAT4 borderCol(0.76f, 0.64f, 0.34f, 0.78f);
+    const XMFLOAT4 textCol(0.96f, 0.92f, 0.80f, 0.96f);
+    const XMFLOAT4 dimCol(0.68f, 0.66f, 0.58f, 0.86f);
+
+    AppendPanelQuad(panelToEye, -hw, -hh, hw, hh, 0.0f, bgCol);
+    AppendPanelBorder(panelToEye, -hw, -hh, hw, hh, 0.0020f, 0.0f, borderCol);
+
+    // Left badge: Optical magnification (e.g. "6X")
+    const int32_t magInt = std::clamp(static_cast<int32_t>(std::lround(data.opticalMagnification)), 2, 12);
+    AppendSevenSegNumber(
+        panelToEye, magInt, 1,
+        -hw + 0.034f, -0.0100f,
+        0.0110f, 0.0200f, 0.0032f, 0.0022f, 0.0f,
+        dimCol);
+    AppendMiniText(panelToEye, "X", -0.0385f, -0.0080f, 0.0032f, 0.0f, borderCol);
+
+    // Thin WWI brass vertical divider ("|")
+    AppendPanelQuad(panelToEye, -0.0145f, -0.0125f, -0.0130f, 0.0125f, 0.0f, borderCol);
+
+    // Right readout: Live 500m physics-raycast distance in meters ("142 M" or "--- M" on sky)
+    const bool validRange = data.hasReticleHit && std::isfinite(data.reticleHitDistance) && data.reticleHitDistance < 495.0f;
+    if (validRange) {
+        const int32_t meters = std::clamp(static_cast<int32_t>(std::lround(data.reticleHitDistance)), 1, 999);
+        AppendSevenSegNumber(
+            panelToEye, meters, 1,
+            hw - 0.0250f, -0.0118f,
+            0.0130f, 0.0235f, 0.0036f, 0.0025f, 0.0f,
+            textCol);
+    } else {
+        AppendSevenSegText(
+            panelToEye, "---",
+            hw - 0.0250f, -0.0118f,
+            0.0130f, 0.0235f, 0.0036f, 0.0025f, 0.0f,
+            dimCol);
+    }
+    AppendMiniText(panelToEye, "M", hw - 0.0190f, -0.0088f, 0.0035f, 0.0f, borderCol);
+}
+
 void VRHudOverlay::BeginFrame(ID3D11DeviceContext* context, const HudOverlayFrameData& data) {
     if (!m_initialized || !context) return;
 
@@ -1300,11 +1381,16 @@ void VRHudOverlay::BeginFrame(ID3D11DeviceContext* context, const HudOverlayFram
 
     m_triVerts.clear();
     m_vertexCount = 0;
+    m_stageVertexCount = 0;
+    m_eyepieceVertexStart = 0;
+    m_eyepieceVertexCount = 0;
 
     if (data.isDirectHmdMode && data.isMountedWeapon) {
-        // Wave 4: Suppress infantry Left-Wrist & Gun-Side HUD while mounted; show BF1-styled
-        // Sight-Side / VR Sweet-Spot Overheat or Shell HUD + clamped barrel 3D reticle + optional floating Debug Card
-        BuildMountedWeaponHud(data);
+        // Wave 4 / 11: Suppress infantry Left-Wrist & Gun-Side HUD while mounted; show BF1-styled
+        // Sight-Side / VR Sweet-Spot Overheat or Shell HUD (suppressed during aerial mortar shell flight)
+        if (!data.inMortarShellCamera) {
+            BuildMountedWeaponHud(data);
+        }
         BuildDynamic3DReticle(data);
         if (data.showInHmdDebugPanel) {
             BuildFloatingDebugPanel(data);
@@ -1319,32 +1405,72 @@ void VRHudOverlay::BeginFrame(ID3D11DeviceContext* context, const HudOverlayFram
         BuildLeftWristHud(data);
     }
 
+    m_stageVertexCount = (std::min)(static_cast<UINT>(m_triVerts.size()), m_vertexCapacity);
+    m_eyepieceVertexStart = m_stageVertexCount;
+    if (data.isDirectHmdMode && data.opticalScopeIsPeriscope && data.opticalScopeEyeMask != 0u) {
+        BuildCollimatedPeriscopeRangefinderHud(data);
+    }
+    const UINT totalUploaded = (std::min)(static_cast<UINT>(m_triVerts.size()), m_vertexCapacity);
+    m_eyepieceVertexCount = (totalUploaded > m_eyepieceVertexStart) ? (totalUploaded - m_eyepieceVertexStart) : 0u;
+
     if (!m_triVerts.empty() && m_dynamicTriVB) {
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (SUCCEEDED(context->Map(m_dynamicTriVB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-            const UINT count = (std::min)(static_cast<UINT>(m_triVerts.size()), m_vertexCapacity);
-            std::memcpy(mapped.pData, m_triVerts.data(), sizeof(HudColorVertex) * count);
+            std::memcpy(mapped.pData, m_triVerts.data(), sizeof(HudColorVertex) * totalUploaded);
             context->Unmap(m_dynamicTriVB.Get(), 0);
-            m_vertexCount = count;
+            m_vertexCount = totalUploaded;
         }
     }
 }
 
 void VRHudOverlay::RenderForEye(
     ID3D11DeviceContext* context,
+    size_t eyeIndex,
     const XrView& eyeView,
     const HudOverlayFrameData& data)
 {
     if (!m_initialized || !context) return;
 
-    const float wallFade = data.isDirectHmdMode ? std::clamp(data.headWallFadeAlpha, 0.0f, 1.0f) : 0.0f;
-    const float optAlpha = std::clamp(m_opticalScopeVignetteAlpha, 0.0f, 1.0f);
-    const float effVigStrength = (std::max)(m_vignetteCurrentAlpha, optAlpha * 0.97f);
-    const float effInnerR = data.comfortVignetteInnerRadius + (0.24f - data.comfortVignetteInnerRadius) * optAlpha;
-    const float effOuterR = data.comfortVignetteOuterRadius + (0.33f - data.comfortVignetteOuterRadius) * optAlpha;
+    const bool thisEyeScoped =
+        data.isDirectHmdMode &&
+        (eyeIndex < 2u) &&
+        ((data.opticalScopeEyeMask & static_cast<uint8_t>(1u << eyeIndex)) != 0u);
 
-    const bool draw3D = (m_vertexCount > 0);
-    const bool drawVignette = (effVigStrength > 0.002f) || (wallFade > 0.002f);
+    const float wallFade = data.isDirectHmdMode ? std::clamp(data.headWallFadeAlpha, 0.0f, 1.0f) : 0.0f;
+    const float optAlpha = thisEyeScoped ? 0.0f : std::clamp(m_opticalScopeVignetteAlpha, 0.0f, 1.0f);
+    const float safeCfgInner = std::clamp(data.comfortVignetteInnerRadius, 0.12f, 0.21f);
+    const float safeCfgOuter = std::clamp(data.comfortVignetteOuterRadius, safeCfgInner + 0.06f, 0.31f);
+
+    float effVigStrength = thisEyeScoped ? 0.0f : (std::max)(m_vignetteCurrentAlpha, optAlpha * 0.97f);
+    float effInnerR = safeCfgInner + (0.24f - safeCfgInner) * optAlpha;
+    float effOuterR = safeCfgOuter + (0.33f - safeCfgOuter) * optAlpha;
+    float effFullBlackFade = wallFade;
+
+    // Wave 11.1: Mortar Shell-Camera Center-Outward Iris-Open Tunnel + Generous Anti-Nausea Peripheral Black Border
+    if (!thisEyeScoped && data.isDirectHmdMode && (data.inMortarShellCamera || data.mortarIrisFadeAlpha > 0.002f)) {
+        const float clampedIrisFade = std::clamp(data.mortarIrisFadeAlpha, 0.0f, 1.0f);
+        const float irisT = 1.0f - clampedIrisFade;
+        const float iris  = SmoothStep(0.0f, 1.0f, irisT);
+        if (data.inMortarShellCamera) {
+            constexpr float kMortarShellInnerR = kMortarShellCamInnerRadius;
+            constexpr float kMortarShellOuterR = kMortarShellCamOuterRadius;
+            effVigStrength = 1.0f;
+            effInnerR = kMortarShellInnerR * iris;
+            effOuterR = (std::max)(effInnerR + 0.004f, kMortarShellOuterR * iris);
+        } else {
+            effVigStrength = 1.0f;
+            effInnerR = 0.60f * iris;
+            effOuterR = (std::max)(effInnerR + 0.004f, 0.72f * iris);
+        }
+        if (clampedIrisFade > 0.92f) {
+            effFullBlackFade = (std::max)(effFullBlackFade, SmoothStep(0.92f, 1.0f, clampedIrisFade));
+        }
+    }
+
+    const UINT drawVertStart = thisEyeScoped ? m_eyepieceVertexStart : 0u;
+    const UINT drawVertCount = thisEyeScoped ? m_eyepieceVertexCount : m_stageVertexCount;
+    const bool draw3D = (drawVertCount > 0u) && (drawVertStart + drawVertCount <= m_vertexCount);
+    const bool drawVignette = (effVigStrength > 0.002f) || (effFullBlackFade > 0.002f);
     if (!draw3D && !drawVignette) return;
 
     const float blendFactor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -1352,13 +1478,23 @@ void VRHudOverlay::RenderForEye(
     context->RSSetState(m_rasterizerState.Get());
     context->OMSetDepthStencilState(m_depthStencilState.Get(), 0);
 
-    // ---- Pass 1: Stage-space 3D Diegetic HUD & Hit-Depth Reticle (exact per-eye stereo view * asymmetricProj) ----
+    // ---- Pass 1: Stage-space 3D Diegetic HUD (non-scoped eye) OR Collimated Eyepiece Rangefinder (scoped periscope eye) ----
     if (draw3D) {
-        const XMMATRIX eyeWorld = math::PoseToMatrix(eyeView.pose);
-        XMVECTOR det{};
-        const XMMATRIX viewMat = XMMatrixInverse(&det, eyeWorld);
         const XMMATRIX projMat = math::CreateProjectionMatrixD3D11(eyeView.fov, 0.02f, 500.0f, false);
-        const XMMATRIX vpMat = viewMat * projMat;
+        XMMATRIX vpMat = projMat;
+        if (!thisEyeScoped) {
+            const XMMATRIX eyeWorld = math::PoseToMatrix(eyeView.pose);
+            XMVECTOR det{};
+            const XMMATRIX viewMat = XMMatrixInverse(&det, eyeWorld);
+            vpMat = viewMat * projMat;
+        } else if (eyeIndex < 2u) {
+            const float roll = data.eyepieceRollRad[eyeIndex];
+            const XMFLOAT2 cTan = data.eyepieceCenterTan[eyeIndex];
+            // Row-vector transform on view-space vertices at z = -1.0f:
+            //   1) RotZ(-roll) maps local +Y (0,1,-1) -> (sinRoll, cosRoll, -1) = world-horizon Up in eye space;
+            //   2) Translate(cTan.x, cTan.y, 0) shifts tangent (x/-z, y/-z) at z=-1 by (cTan.x, cTan.y).
+            vpMat = XMMatrixRotationZ(-roll) * XMMatrixTranslation(cTan.x, cTan.y, 0.0f) * projMat;
+        }
 
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (SUCCEEDED(context->Map(m_cb3D.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
@@ -1375,10 +1511,10 @@ void VRHudOverlay::RenderForEye(
         context->VSSetShader(m_triVS.Get(), nullptr, 0);
         context->VSSetConstantBuffers(0, 1, m_cb3D.GetAddressOf());
         context->PSSetShader(m_triPS.Get(), nullptr, 0);
-        context->Draw(m_vertexCount, 0);
+        context->Draw(drawVertCount, drawVertStart);
     }
 
-    // ---- Pass 2: Smooth Radial Comfort Vignette / Circular Optical Scope Tube & Head-in-Wall Fade ----
+    // ---- Pass 2: Smooth Radial Comfort Vignette / Circular Optical Scope Tube / Mortar Iris-Open & Head-in-Wall Fade ----
     if (drawVignette) {
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (SUCCEEDED(context->Map(m_cbVignette.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
@@ -1387,7 +1523,7 @@ void VRHudOverlay::RenderForEye(
                 effVigStrength,
                 effInnerR,
                 effOuterR,
-                wallFade);
+                effFullBlackFade);
             cb->center = XMFLOAT4(0.5f, 0.5f, 0.0f, 0.0f);
             context->Unmap(m_cbVignette.Get(), 0);
         }

@@ -297,6 +297,16 @@ constexpr uintptr_t kInfoRvaChildRotationBodyData    = 0x3E4A8C8;
 constexpr uintptr_t kInfoRvaVehicleEntityData        = 0x3E51B10;
 constexpr uintptr_t kInfoRvaClientAimEntity          = 0x3E8AF40;
 
+// Wave 11.1: 全兵种运行时 WeaponModifier、变体解锁资产与真实倍率配置反射锚点 (local/fb_types_3779779.json)
+constexpr uintptr_t kInfoRvaSoldierWeaponBlueprint   = 0x3E8DEA0; // SoldierWeaponBlueprint (+0x0010 = Asset::Name CString; SoldierWeaponData + 0x01D0)
+constexpr uintptr_t kInfoRvaSoldierWeaponUnlockAsset = 0x3E92438; // SoldierWeaponUnlockAsset (+0x0010 = Asset::Name CString)
+constexpr uintptr_t kInfoRvaWeaponZoomLevelData      = 0x3E91F68; // WeaponZoomLevelData (+0x0010 = RenderFov float, +0x002C = SightType int32)
+constexpr uintptr_t kInfoRvaZoomLevelData            = 0x3E920B8; // ZoomLevelData (+0x0010 = FieldOfView float, +0x008D = FadeToBlack bool, +0x008F = UseWeaponMeshZoom1p bool)
+constexpr uintptr_t kInfoRvaWeaponZoomLevelModifier  = 0x3E92278; // WeaponZoomLevelModifier (+0x0018 = ZoomLevelIndex int32, +0x0020 = ZoomLevelData*, +0x0028 = WeaponZoomLevelData*)
+constexpr uintptr_t kInfoRvaWeaponZoomModifier       = 0x3E92358; // WeaponZoomModifier (+0x0018 = ZoomRenderFov float, 玩家配装倍率滑条最高优先级!)
+constexpr uintptr_t kInfoRvaWeaponOwnerModifier      = 0x3F39A20; // WeaponOwnerModifier (+0x0018 = SoldierWeaponUnlockAsset*)
+constexpr uintptr_t kInfoRvaWeaponAimSimModifier     = 0x3E926D8; // WeaponAimingSimulationModifier (+0x0018 = SoldierAimingSimulationData*)
+
 // Wave 2: SkeletonAsset / Ragdoll / AntAnimatable / InputConceptIdentifiers (local/fb_types_3779779.json 实锤)
 constexpr size_t    kOffSkeletonBoneNames            = 0x0018; // SkeletonAsset::BoneNames (Array<const char*>)
 constexpr size_t    kOffSkeletonHierarchy            = 0x0028; // SkeletonAsset::Hierarchy (Array<int32_t>)
@@ -375,10 +385,33 @@ constexpr size_t kOffSwcDataAimDir                   = 0x0070; // SoldierWeapons
 constexpr size_t kOffSwcDataUseExternalAimDir        = 0x08F0; // SoldierWeaponsComponentData::UseExternalAimDir (bool)
 constexpr size_t kOffSwdWeaponClass                  = 0x0080; // WeaponEntityData::WeaponClass (WeaponClassEnum)
 constexpr size_t kOffSwdWeaponFiringData             = 0x0090; // WeaponEntityData::WeaponFiring (WeaponFiringData*)
+constexpr size_t kOffSwdDamageGiverName              = 0x0180; // SoldierWeaponData::DamageGiverName (CString)
+constexpr size_t kOffSwdZoomLevelsArr                = 0x0188; // SoldierWeaponData::ZoomLevels (Array<WeaponZoomLevelData*>)
+constexpr size_t kOffSwdWeaponModifierData           = 0x0190; // SoldierWeaponData::WeaponModifierData (Array<WeaponModifierData>, stride 24B: +0x00 Guid16, +0x10 Array<WeaponModifierBase*>)
 constexpr size_t kOffSwdAimingController             = 0x0198; // SoldierWeaponData::AimingController (SoldierAimingSimulationData*)
+constexpr size_t kOffAssetName                       = 0x0010; // Asset::Name (CString)
+constexpr size_t kOffSwUnlockToBlueprintArr          = 0x0108; // SoldierWeaponUnlockAsset::UnlockToBlueprintBundle (Array<UnlockToBlueprintBundle>, stride 80B: +0x00 Guid16)
 constexpr size_t kOffSwdAnimBaseSet                  = 0x01B8; // SoldierWeaponData::AnimBaseSet (WeaponAnimBaseSetEnum)
+constexpr size_t kOffSwdWeaponBlueprint              = 0x01D0; // SoldierWeaponData::SoldierWeaponBlueprint (SoldierWeaponBlueprint*)
+constexpr size_t kOffSwdPersistenceId                = 0x01D8; // SoldierWeaponData::PersistenceId (CString)
+constexpr size_t kOffSwdMaxRangeMeterDistance        = 0x01F4; // SoldierWeaponData::MaxRangeMeterDistance (float)
+constexpr size_t kOffSwdAllowPeekOverCover           = 0x020D; // SoldierWeaponData::AllowPeekOverCover (bool)
 constexpr size_t kOffSwdIsOneHanded                  = 0x0216; // SoldierWeaponData::IsOneHanded (bool)
+constexpr size_t kOffSwdEnableBreathControl          = 0x021A; // SoldierWeaponData::EnableBreathControl (bool)
+constexpr size_t kOffSwdUseDetailedRangeQuery        = 0x021D; // SoldierWeaponData::UseDetailedRangeMeterQuery (bool)
+constexpr size_t kOffWepZoomRenderFov                = 0x0010; // WeaponZoomLevelData::RenderFov (float, deg)
+constexpr size_t kOffWepZoomSightType                = 0x002C; // WeaponZoomLevelData::SightType (SightType enum)
+constexpr size_t kOffAimDataZoomLevelsArr            = 0x0010; // SoldierAimingSimulationData::ZoomLevels (Array<ZoomLevelData*>)
 constexpr size_t kOffAimDataUpdateCameraFov          = 0x00A9; // SoldierAimingSimulationData::UpdateCameraFOV (bool)
+constexpr size_t kOffZoomLevelFov                    = 0x0010; // ZoomLevelData::FieldOfView (float, deg)
+constexpr size_t kOffZoomLevelFadeToBlack            = 0x008D; // ZoomLevelData::FadeToBlackInZoomTransition (bool)
+constexpr size_t kOffZoomLevelUseWeaponMesh1p        = 0x008F; // ZoomLevelData::UseWeaponMeshZoom1p (bool)
+constexpr size_t kOffWepZoomLevelModIndex            = 0x0018; // WeaponZoomLevelModifier::ZoomLevelIndex (int32)
+constexpr size_t kOffWepZoomLevelModZoomData         = 0x0020; // WeaponZoomLevelModifier::ZoomLevel (ZoomLevelData*)
+constexpr size_t kOffWepZoomLevelModWepZoomData      = 0x0028; // WeaponZoomLevelModifier::WeaponZoomLevel (WeaponZoomLevelData*)
+constexpr size_t kOffWepZoomModRenderFov             = 0x0018; // WeaponZoomModifier::ZoomRenderFov (float, deg)
+constexpr size_t kOffWepOwnerModUnlock               = 0x0018; // WeaponOwnerModifier::Unlock (SoldierWeaponUnlockAsset*)
+constexpr size_t kOffWepAimSimModAimData             = 0x0018; // WeaponAimingSimulationModifier::AimingController (SoldierAimingSimulationData*)
 constexpr size_t kOffWfdPrimaryFire                  = 0x0010; // WeaponFiringData::PrimaryFire (FiringFunctionData*)
 constexpr size_t kOffWfdWeaponSway                   = 0x0038; // WeaponFiringData::WeaponSway (GunSwayData*)
 constexpr size_t kOffFfdWeaponDispStandMin           = 0x0010; // FiringFunctionData::WeaponDispersion.StandDispersion.MinAngle (deg)
@@ -632,7 +665,10 @@ ActiveCameraKind ClassifyInfoDataRva(uintptr_t /*camPtr*/, uintptr_t infoRva) {
     return FrostbiteWeaponBridge::ClassifyCameraByInfoDataRva(infoRva);
 }
 
-bool IsWin32MouseCursorVisible() noexcept {
+std::atomic<uintptr_t> g_lastVerifiedLocalPlayer{ 0 };
+std::atomic<uintptr_t> g_lastVerifiedGameContext{ 0 };
+
+bool IsWin32MouseCursorVisibleInternal() noexcept {
     CURSORINFO ci{};
     ci.cbSize = sizeof(CURSORINFO);
     return (GetCursorInfo(&ci) != FALSE) && ((ci.flags & CURSOR_SHOWING) != 0);
@@ -937,11 +973,14 @@ bool ResolveLiveSoldierAndWeapon(uintptr_t imgBase, uint32_t /*tickCounter*/, Li
         }
 
         // LocalPlayer via ClientPlayerEntryComponent (swc + 0x20 -> +0x190, disasm +0x13EEAF7..+0x13EEB00)
-        uintptr_t entryComp = 0, lp = 0;
+        uintptr_t entryComp = 0, lp = 0, lpVp = 0;
         if (SafeReadMem(swc + 0x20, &entryComp, sizeof(entryComp)) && IsValidUserPtr(entryComp) &&
-            SafeReadMem(entryComp + 0x190, &lp, sizeof(lp)) && IsValidUserPtr(lp))
+            SafeReadMem(entryComp + 0x190, &lp, sizeof(lp)) && IsValidUserPtr(lp) &&
+            SafeReadMem(lp, &lpVp, sizeof(lpVp)) && lpVp == imgBase + kRvaClientPlayerVTable)
         {
             out.localPlayer = lp;
+            g_lastVerifiedLocalPlayer.store(lp, std::memory_order_release);
+            g_lastVerifiedGameContext.store(out.clientGameContext, std::memory_order_release);
         }
 
         // 1P ClientAntAnimatableEntity (swc + 0x8E0, vt=+0x2B11400 -> +0x180 vt=+0x2B27C18, +0x1A0 vt=+0x2AB3CC8)
@@ -1620,6 +1659,7 @@ struct SimWeaponPoseSnapshot {
     bool enable1pArmIk = true;
     bool isTwoHandedGripping = false;
     bool isLeftHandTracked = false;
+    bool isTrenchPeriscopeOrBinoculars = false;
     float ikCrossfadeAlpha = 0.0f;
     uintptr_t clientGameContext = 0;
     uintptr_t soldierPtr = 0;
@@ -1808,6 +1848,7 @@ struct SimMountedBodySnapshot {
     bool active = false;
     bool hideBody = true;
     bool hideArmsWalkedAway = false;
+    bool hideAllBonesIncludingArms = false;
     uintptr_t soldierPtr = 0;
     uintptr_t ant1EntityPtr = 0;
     uintptr_t ant3EntityPtr = 0;
@@ -2414,6 +2455,7 @@ struct TickOrigBoneCacheEntry {
     uint32_t nBones = 0;
     DirectX::XMFLOAT3 originChunk{ 0.0f, 0.0f, 0.0f };
     bool hasWrittenFingerprint = false;
+    bool wasFull1pHidden = false;
     uint32_t sentinelCount = 0;
     int32_t sentinelIdx[3]{ -1, -1, -1 };
     size_t writtenElemSize = 0;
@@ -2445,6 +2487,7 @@ std::atomic<uint64_t> g_skin48WriteTicks{ 0 };
 std::atomic<bool>     g_torsoHiddenActive{ false };
 std::atomic<bool>     g_armIkActive{ false };
 std::atomic<bool>     g_weaponBoneOverrideActive{ false };
+std::atomic<bool>     g_hideAll1pForCurrentRenderPass{ false };
 std::atomic<uint32_t> g_boneTeleSeq{ 0 };
 BoneTelemetrySnapshot g_boneTeleData{};
 std::atomic<uint32_t> g_liveForegripSeq{ 0 };
@@ -3832,7 +3875,9 @@ void ApplyPostAnt1pSkeletonOverride(const SimWeaponPoseSnapshot& snap, bool nonB
     const float bLen = std::sqrt(hmdBackF.x * hmdBackF.x + hmdBackF.z * hmdBackF.z);
     if (bLen > 1e-4f) { hmdBackF.x /= bLen; hmdBackF.z /= bLen; } else { hmdBackF = XMFLOAT3(0.0f, 0.0f, 1.0f); }
 
-    const XMFLOAT3 rElbowPole(0.45f * hmdRightF.x + 0.35f * hmdBackF.x, -0.80f, 0.45f * hmdRightF.z + 0.35f * hmdBackF.z);
+    const XMFLOAT3 rElbowPole = snap.isTrenchPeriscopeOrBinoculars
+        ? XMFLOAT3(0.32f * hmdRightF.x + 0.18f * hmdBackF.x, -0.92f, 0.32f * hmdRightF.z + 0.18f * hmdBackF.z)
+        : XMFLOAT3(0.45f * hmdRightF.x + 0.35f * hmdBackF.x, -0.80f, 0.45f * hmdRightF.z + 0.35f * hmdBackF.z);
     const XMFLOAT3 lElbowPole(-0.45f * hmdRightF.x + 0.35f * hmdBackF.x, -0.80f, -0.45f * hmdRightF.z + 0.35f * hmdBackF.z);
 
     const XMFLOAT3 rHandTargetF(snap.effectiveWeaponWorldMat._41, snap.effectiveWeaponWorldMat._42, snap.effectiveWeaponWorldMat._43);
@@ -4080,6 +4125,7 @@ void ApplyPostAnt1pSkeletonOverride(const SimWeaponPoseSnapshot& snap, bool nonB
             dst.nBones = nBones;
             dst.originChunk = originChunk;
             dst.hasWrittenFingerprint = false;
+            dst.wasFull1pHidden = false;
             dst.sentinelCount = 0;
             std::memcpy(dst.origBones, scBuf.origBones, nBones * sizeof(FbQuatTransform));
         }
@@ -4098,16 +4144,82 @@ void ApplyPostAnt1pSkeletonOverride(const SimWeaponPoseSnapshot& snap, bool nonB
         const bool isFgWrite = IsFgOriginFormat(liveFmt);
         const bool isSkinWrite = IsSkinningFormat(liveFmt);
         const bool isChunkWrite = IsChunkOriginFormat(liveFmt);
+        const bool hideAll1pThisPass =
+            g_hideAll1pForCurrentRenderPass.load(std::memory_order_acquire) && snap.poseValid;
 
         std::memcpy(scBuf.outBones, scBuf.origBones, nBones * sizeof(FbQuatTransform));
         std::memset(scBuf.dirty, 0, nBones * sizeof(bool));
+
+        // 若上一眼 Pass 曾开启全前景隐藏 (wasFull1pHidden)，切换到裸眼 Pass 时先把全部非原生零缩放骨标记为 dirty，
+        // 确保上一 Pass 微缩收束过的任意辅助骨/挂件骨 100% 从未篡改 origBones 或本 Pass IK/6DoF 结果完整还原至 arrPtr 与 skin48！
+        if (!hideAll1pThisPass &&
+            hitFingerprintCache &&
+            matchedCacheIdx < kMaxBoundBoneSlots &&
+            scBuf.tickCache[matchedCacheIdx].wasFull1pHidden)
+        {
+            const uint32_t restoreStart = isChunkWrite ? 1u : 0u;
+            for (uint32_t i = restoreStart; i < nBones; ++i) {
+                if (!FrostbiteWeaponBridge::IsNativeZeroScaleBone(scBuf.origBones[i].transAndScale.w)) {
+                    scBuf.dirty[i] = true;
+                }
+            }
+        }
 
         auto inBounds = [&](int32_t idx) noexcept -> bool {
             return idx >= 0 && idx < static_cast<int32_t>(nBones);
         };
 
+        // Wave 11.3: 开镜眼 Pass 全 1P 前景（枪身 + 双臂 + 手指 + 挂件）非奇异微缩放收束至头显后下方 neckTuckWorld，
+        //   彻底消除开镜画面中枪身/水冷套筒/拉机柄贴脸遮挡准星，同时不破坏 origBones 缓存供另一只裸眼 100% 正常渲染！
+        if (hideAll1pThisPass) {
+            // 即便当前 Pass 隐藏 1P 枪模，仍从 origBones 预计算并发布护木世界锚点供下帧双手持枪判定
+            if (!slot.isStandaloneWeaponRig && !snap.isTrenchPeriscopeOrBinoculars && wepAlpha > 0.001f) {
+                int32_t rootIdx = inBounds(bind.idxWeaponRoot) ? bind.idxWeaponRoot : bind.idxRightHand;
+                if (inBounds(rootIdx) && scBuf.origBones[rootIdx].transAndScale.w <= 0.01f &&
+                    inBounds(bind.idxRightHand) && scBuf.origBones[bind.idxRightHand].transAndScale.w > 0.01f)
+                {
+                    rootIdx = bind.idxRightHand;
+                }
+                if (inBounds(rootIdx) && scBuf.origBones[rootIdx].transAndScale.w > 0.01f &&
+                    inBounds(bind.idxIkLeftHand) && scBuf.origBones[bind.idxIkLeftHand].transAndScale.w > 0.01f)
+                {
+                    int32_t gripIdx = rootIdx;
+                    if (inBounds(bind.idxIkRightHand) && scBuf.origBones[bind.idxIkRightHand].transAndScale.w > 0.01f) {
+                        gripIdx = bind.idxIkRightHand;
+                    } else if (inBounds(bind.idxRightHand) && scBuf.origBones[bind.idxRightHand].transAndScale.w > 0.01f) {
+                        gripIdx = bind.idxRightHand;
+                    }
+                    const XMVECTOR origWepQ = XMQuaternionNormalize(XMLoadFloat4(&scBuf.origBones[rootIdx].rotation));
+                    const XMMATRIX origWepRotM = XMMatrixRotationQuaternion(origWepQ);
+                    const XMMATRIX rotDelta = XMMatrixMultiply(XMMatrixTranspose(origWepRotM), targetWepRotM);
+                    const auto& gp = scBuf.origBones[gripIdx].transAndScale;
+                    const XMMATRIX deltaWepTmp = XMMatrixMultiply(
+                        XMMatrixMultiply(XMMatrixTranslation(-gp.x, -gp.y, -gp.z), rotDelta),
+                        XMMatrixTranslation(snap.fbWeaponMat._41, snap.fbWeaponMat._42, snap.fbWeaponMat._43));
+                    const XMMATRIX fgM = XMMatrixMultiply(MatrixFromQuatTransform(scBuf.origBones[bind.idxIkLeftHand]), deltaWepTmp);
+                    XMFLOAT3 liveFgPos{};
+                    XMStoreFloat3(&liveFgPos, fgM.r[3]);
+                    PublishLiveForegrip(snap.soldierPtr, liveFgPos);
+                }
+            }
+
+            const uint32_t startIdx = isChunkWrite ? 1u : 0u;
+            uint32_t locHidden = 0;
+            for (uint32_t i = startIdx; i < nBones; ++i) {
+                if (FrostbiteWeaponBridge::IsNativeZeroScaleBone(scBuf.origBones[i].transAndScale.w)) continue;
+                scBuf.outBones[i].transAndScale = XMFLOAT4(
+                    neckTuckWorld.x, neckTuckWorld.y, neckTuckWorld.z,
+                    FrostbiteWeaponBridge::kTorsoHideMicroScale);
+                scBuf.dirty[i] = true;
+                ++locHidden;
+            }
+            if (locHidden > 0) {
+                anyTorsoHidden = true;
+                hiddenCount = (std::max)(hiddenCount, locHidden);
+            }
+        }
         // 独立 1P 武器刚体骨架槽位 (ActiveWep / WepAnt 专属)：整棵武器骨架按 deltaWep = inv(origBone0) * fbWepM 刚体跟随 6DoF！
-        if (slot.isStandaloneWeaponRig) {
+        else if (slot.isStandaloneWeaponRig) {
             if (wepAlpha > 0.001f) {
                 int32_t rootIdx = -1;
                 for (uint32_t i = 0; i < nBones; ++i) {
@@ -4252,11 +4364,39 @@ void ApplyPostAnt1pSkeletonOverride(const SimWeaponPoseSnapshot& snap, bool nonB
                     const XMVECTOR origForeDir  = XMVector3Normalize(XMVectorSubtract(oHandPos, oForePos));
                     const XMVECTOR oUpperQ = XMQuaternionNormalize(XMLoadFloat4(&scBuf.origBones[idxUpper].rotation));
                     const XMVECTOR oForeQ  = XMQuaternionNormalize(XMLoadFloat4(&scBuf.origBones[idxFore].rotation));
+                    const XMVECTOR oHandQ  = XMQuaternionNormalize(XMLoadFloat4(&scBuf.origBones[idxHand].rotation));
 
-                    const XMVECTOR swingU = ShortestArcQuat(origUpperDir, XMLoadFloat3(&locIk.upperArmDir));
-                    const XMVECTOR swingF = ShortestArcQuat(origForeDir, XMLoadFloat3(&locIk.forearmDir));
+                    const XMVECTOR foreDirV = XMVector3Normalize(XMLoadFloat3(&locIk.forearmDir));
+                    const XMVECTOR swingU   = ShortestArcQuat(origUpperDir, XMLoadFloat3(&locIk.upperArmDir));
+                    const XMVECTOR swingF   = ShortestArcQuat(origForeDir, foreDirV);
                     const XMVECTOR newUpperQ = XMQuaternionNormalize(XMQuaternionMultiply(oUpperQ, swingU));
-                    const XMVECTOR newForeQ  = XMQuaternionNormalize(XMQuaternionMultiply(oForeQ, swingF));
+                    const XMVECTOR baseForeQ = XMQuaternionNormalize(XMQuaternionMultiply(oForeQ, swingF));
+
+                    // 解剖学零位移前臂旋前/旋后 (Pronation/Supination) 轴向扭转分配：
+                    // 仅绕肘->腕轴线 foreDirV 提取与 targetHandQuat 之间的轴向滚转（腕/肘坐标误差严格为 0.000mm！），
+                    // 由前臂吸收 55%、袖口扭转辅助骨 (foreTwistRole) 吸收 85%，彻底消除竖握潜望镜或转腕时的袖口/手套麻花扭曲！
+                    const XMVECTOR normTargetHandQ = XMQuaternionNormalize(targetHandQuat);
+                    const XMVECTOR handDeltaWorldQ = XMQuaternionMultiply(XMQuaternionConjugate(oHandQ), normTargetHandQ);
+                    const XMVECTOR idealForeQ      = XMQuaternionNormalize(XMQuaternionMultiply(oForeQ, handDeltaWorldQ));
+                    XMVECTOR qResidualWorld        = XMQuaternionMultiply(XMQuaternionConjugate(baseForeQ), idealForeQ);
+                    if (XMVectorGetW(qResidualWorld) < 0.0f) {
+                        qResidualWorld = XMVectorNegate(qResidualWorld);
+                    }
+                    const float twistProj = XMVectorGetX(XMVector3Dot(qResidualWorld, foreDirV));
+                    const float twistW    = XMVectorGetW(qResidualWorld);
+                    const float twistNorm = std::sqrt(twistProj * twistProj + twistW * twistW);
+                    float foreTwistRad = 0.0f;
+                    if (std::isfinite(twistNorm) && twistNorm > 1e-4f) {
+                        foreTwistRad = std::clamp(
+                            2.0f * std::atan2(twistProj / twistNorm, twistW / twistNorm),
+                            -1.35f, 1.35f);
+                    }
+                    const XMVECTOR newForeQ = (std::fabs(foreTwistRad) > 1e-4f)
+                        ? XMQuaternionNormalize(XMQuaternionMultiply(baseForeQ, XMQuaternionRotationNormal(foreDirV, 0.55f * foreTwistRad)))
+                        : baseForeQ;
+                    const XMVECTOR cuffForeQ = (std::fabs(foreTwistRad) > 1e-4f)
+                        ? XMQuaternionNormalize(XMQuaternionMultiply(baseForeQ, XMQuaternionRotationNormal(foreDirV, 0.85f * foreTwistRad)))
+                        : baseForeQ;
 
                     const XMVECTOR shV    = XMLoadFloat3(&locIk.shoulderPos);
                     const XMVECTOR elbowV = XMLoadFloat3(&locIk.elbowPos);
@@ -4268,16 +4408,17 @@ void ApplyPostAnt1pSkeletonOverride(const SimWeaponPoseSnapshot& snap, bool nonB
                     }
                     scBuf.outBones[idxUpper] = BlendQuatTransform(scBuf.origBones[idxUpper], shV, newUpperQ, armAlpha);
                     scBuf.outBones[idxFore]  = BlendQuatTransform(scBuf.origBones[idxFore], elbowV, newForeQ, armAlpha);
-                    scBuf.outBones[idxHand]  = BlendQuatTransform(scBuf.origBones[idxHand], wristV, targetHandQuat, armAlpha);
+                    scBuf.outBones[idxHand]  = BlendQuatTransform(scBuf.origBones[idxHand], wristV, normTargetHandQ, armAlpha);
                     scBuf.dirty[idxUpper] = scBuf.dirty[idxFore] = scBuf.dirty[idxHand] = true;
 
-                    // 同步变换上臂/前臂扭转辅助骨与手指/手持挂点，彻底消除袖口拉伸与手指漂移
+                    // 同步变换上臂/前臂袖口扭转辅助骨与手指/手持挂点，彻底消除袖口拉伸与手指漂移
+                    const FbQuatTransform cuffForeBone = BlendQuatTransform(scBuf.origBones[idxFore], elbowV, cuffForeQ, armAlpha);
                     const XMMATRIX deltaUpper = XMMatrixMultiply(
                         XMMatrixInverse(nullptr, MatrixFromQuatTransform(scBuf.origBones[idxUpper])),
                         MatrixFromQuatTransform(scBuf.outBones[idxUpper]));
-                    const XMMATRIX deltaFore = XMMatrixMultiply(
+                    const XMMATRIX deltaForeTwist = XMMatrixMultiply(
                         XMMatrixInverse(nullptr, MatrixFromQuatTransform(scBuf.origBones[idxFore])),
-                        MatrixFromQuatTransform(scBuf.outBones[idxFore]));
+                        MatrixFromQuatTransform(cuffForeBone));
                     const XMMATRIX deltaHand = XMMatrixMultiply(
                         XMMatrixInverse(nullptr, MatrixFromQuatTransform(scBuf.origBones[idxHand])),
                         MatrixFromQuatTransform(scBuf.outBones[idxHand]));
@@ -4287,7 +4428,7 @@ void ApplyPostAnt1pSkeletonOverride(const SimWeaponPoseSnapshot& snap, bool nonB
                         if (role == upperTwistRole || role == foreTwistRole || role == childRole) {
                             if (scBuf.origBones[i].transAndScale.w <= 0.01f) continue;
                             const XMMATRIX& deltaM = (role == childRole) ? deltaHand
-                                                   : (role == foreTwistRole ? deltaFore : deltaUpper);
+                                                   : (role == foreTwistRole ? deltaForeTwist : deltaUpper);
                             const XMMATRIX oM = MatrixFromQuatTransform(scBuf.origBones[i]);
                             const XMMATRIX nM = XMMatrixMultiply(oM, deltaM);
                             scBuf.outBones[i] = BlendQuatTransform(
@@ -4319,12 +4460,16 @@ void ApplyPostAnt1pSkeletonOverride(const SimWeaponPoseSnapshot& snap, bool nonB
                 XMFLOAT3 effLeftWrist = freeLeftPos;
                 XMVECTOR effLeftQuat = freeLeftQuat;
                 bool runLeftArm = false;
-                const bool protractLeftArm = (snap.isTwoHandedGripping || leftVrAlpha < 0.999f || !snap.isLeftHandTracked);
+                const bool protractLeftArm = !snap.isTrenchPeriscopeOrBinoculars &&
+                    (snap.isTwoHandedGripping || leftVrAlpha < 0.999f || !snap.isLeftHandTracked);
 
+                // 战壕潜望镜/望远镜为纯单手竖持无换弹配备：严禁将原版双手握持动画中的 LeftHand(39) * deltaWep 拉回潜望镜镜身，杜绝左臂穿入潜望镜扭曲！
                 bool hasWepReloadLeft = false;
                 XMVECTOR wepReloadPosV = XMVectorZero();
                 XMVECTOR wepReloadQuat = freeLeftQuat;
-                if (hasDeltaWep && inBounds(bind.idxLeftHand) && scBuf.origBones[bind.idxLeftHand].transAndScale.w > 0.01f) {
+                if (!snap.isTrenchPeriscopeOrBinoculars &&
+                    hasDeltaWep && inBounds(bind.idxLeftHand) && scBuf.origBones[bind.idxLeftHand].transAndScale.w > 0.01f)
+                {
                     const XMMATRIX relM = XMMatrixMultiply(MatrixFromQuatTransform(scBuf.origBones[bind.idxLeftHand]), deltaWep);
                     wepReloadPosV = relM.r[3];
                     wepReloadQuat = XMQuaternionNormalize(XMQuaternionRotationMatrix(relM));
@@ -4336,14 +4481,16 @@ void ApplyPostAnt1pSkeletonOverride(const SimWeaponPoseSnapshot& snap, bool nonB
                 XMVECTOR wepGripQuat = freeLeftQuat;
                 const int32_t fgBoneIdx = (inBounds(bind.idxIkLeftHand) && scBuf.origBones[bind.idxIkLeftHand].transAndScale.w > 0.01f)
                     ? bind.idxIkLeftHand : bind.idxLeftHand;
-                if (hasDeltaWep && inBounds(fgBoneIdx) && scBuf.origBones[fgBoneIdx].transAndScale.w > 0.01f) {
+                if (!snap.isTrenchPeriscopeOrBinoculars &&
+                    hasDeltaWep && inBounds(fgBoneIdx) && scBuf.origBones[fgBoneIdx].transAndScale.w > 0.01f)
+                {
                     const XMMATRIX gripM = XMMatrixMultiply(MatrixFromQuatTransform(scBuf.origBones[fgBoneIdx]), deltaWep);
                     wepGripPosV = gripM.r[3];
                     wepGripQuat = XMQuaternionNormalize(XMQuaternionRotationMatrix(gripM));
                     hasWepGripLeft = true;
                 }
 
-                if (snap.isTwoHandedGripping) {
+                if (!snap.isTrenchPeriscopeOrBinoculars && snap.isTwoHandedGripping) {
                     if (hasWepGripLeft) {
                         if (leftVrAlpha < 0.999f && hasWepReloadLeft) {
                             XMStoreFloat3(&effLeftWrist, XMVectorLerp(wepReloadPosV, wepGripPosV, leftVrAlpha));
@@ -4365,6 +4512,14 @@ void ApplyPostAnt1pSkeletonOverride(const SimWeaponPoseSnapshot& snap, bool nonB
                         effLeftWrist = freeLeftPos;
                         effLeftQuat = freeLeftQuat;
                     }
+                    runLeftArm = true;
+                } else if (snap.isTrenchPeriscopeOrBinoculars) {
+                    // 左手柄未追踪时将左手自然垂放于身体左下方视野外，绝不吸附到潜望镜镜身
+                    effLeftWrist = XMFLOAT3(
+                        lShoulderF.x - 0.06f * hmdRightF.x - 0.12f * hmdBackF.x,
+                        lShoulderF.y - 0.44f,
+                        lShoulderF.z - 0.06f * hmdRightF.z - 0.12f * hmdBackF.z);
+                    effLeftQuat = freeLeftQuat;
                     runLeftArm = true;
                 } else if (hasWepReloadLeft) {
                     XMStoreFloat3(&effLeftWrist, wepReloadPosV);
@@ -4477,6 +4632,7 @@ void ApplyPostAnt1pSkeletonOverride(const SimWeaponPoseSnapshot& snap, bool nonB
                 }
             }
             dst.hasWrittenFingerprint = (dst.sentinelCount > 0);
+            dst.wasFull1pHidden = hideAll1pThisPass;
         }
 
         if (!slot.isStandaloneWeaponRig) {
@@ -4849,7 +5005,11 @@ void ApplyMountedBodyHideOverride(
             float b0_48[12]{};
             if (SafeReadMem(skin48, b0_48, sizeof(b0_48))) {
                 const float r0LenSq = b0_48[0] * b0_48[0] + b0_48[1] * b0_48[1] + b0_48[2] * b0_48[2];
-                if (std::isfinite(r0LenSq) && r0LenSq >= 0.50f && r0LenSq <= 1.50f) {
+                const float microSq = FrostbiteWeaponBridge::kTorsoHideMicroScale * FrostbiteWeaponBridge::kTorsoHideMicroScale;
+                if (std::isfinite(r0LenSq) &&
+                    ((r0LenSq >= 0.50f && r0LenSq <= 1.50f) ||
+                     (snap.hideAllBonesIncludingArms && std::fabs(r0LenSq - microSq) <= microSq * 0.50f)))
+                {
                     writeSkin48 = true;
                 }
             }
@@ -4868,7 +5028,10 @@ void ApplyMountedBodyHideOverride(
         {
             continue;
         }
-        const bool isChunk = (std::fabs(b0.x) > 1.0f || std::fabs(b0.y) > 1.0f || std::fabs(b0.z) > 1.0f);
+        const bool alreadyTuckedWq0 =
+            std::isfinite(b0.w) && (std::fabs(b0.w - FrostbiteWeaponBridge::kTorsoHideMicroScale) < 1.0e-4f);
+        const bool isChunk = !alreadyTuckedWq0 &&
+            (std::fabs(b0.x) > 1.0f || std::fabs(b0.y) > 1.0f || std::fabs(b0.z) > 1.0f);
         const XMFLOAT3 originChunk = isChunk ? XMFLOAT3(b0.x, b0.y, b0.z) : XMFLOAT3(0.0f, 0.0f, 0.0f);
         const XMFLOAT3 tuckRel(
             snap.neckTuckWorldF.x - originChunk.x,
@@ -4876,15 +5039,18 @@ void ApplyMountedBodyHideOverride(
             snap.neckTuckWorldF.z - originChunk.z);
 
         uint32_t skin48Written = 0;
-        for (uint32_t i = 1; i < nBones; ++i) {
+        const uint32_t startBoneIdx = snap.hideAllBonesIncludingArms ? 0u : 1u;
+        for (uint32_t i = startBoneIdx; i < nBones; ++i) {
             const uint8_t role = pSlot->boneRole[i];
             const bool isHideBone = (role == kMountedBoneHide);
             const bool isArmBone  = (role == kMountedBoneArm);
-            if (!isHideBone && !(isArmBone && snap.hideArmsWalkedAway)) {
-                continue;
-            }
-            if (FrostbiteWeaponBridge::IsNativeZeroScaleBone(curBones[i].transAndScale.w)) {
-                continue;
+            if (!snap.hideAllBonesIncludingArms) {
+                if (!isHideBone && !(isArmBone && snap.hideArmsWalkedAway)) {
+                    continue;
+                }
+                if (FrostbiteWeaponBridge::IsNativeZeroScaleBone(curBones[i].transAndScale.w)) {
+                    continue;
+                }
             }
 
             FbQuatTransform outQt{};
@@ -4895,9 +5061,13 @@ void ApplyMountedBodyHideOverride(
                 ? curBones[i].rotation
                 : XMFLOAT4(0.0f, 0.0f, 0.0f, 1.0f);
 
-            SafeWriteMem(arr50 + static_cast<size_t>(i) * sizeof(FbQuatTransform), &outQt, sizeof(outQt));
-            if (writeArr40) {
-                SafeWriteMem(arr40 + static_cast<size_t>(i) * sizeof(FbQuatTransform), &outQt, sizeof(outQt));
+            // CQ32 的 m_50[0] 保存 chunkOrigin 供 SoldierMeshRenderer 加偏置，保持 arr50[0]/arr40[0] 的 chunkOrigin 不变，
+            // 同时对 WQ32 全骨 [0..nBones) 与 CQ32/WQ32 全体 skin48 [0..nBones) 执行 100% 非奇异微缩放收束隐藏！
+            if (!(i == 0u && isChunk)) {
+                SafeWriteMem(arr50 + static_cast<size_t>(i) * sizeof(FbQuatTransform), &outQt, sizeof(outQt));
+                if (writeArr40) {
+                    SafeWriteMem(arr40 + static_cast<size_t>(i) * sizeof(FbQuatTransform), &outQt, sizeof(outQt));
+                }
             }
             if (writeSkin48) {
                 alignas(16) float m48[12]{};
@@ -4909,7 +5079,7 @@ void ApplyMountedBodyHideOverride(
                 }
             }
             anyHidden = true;
-            if (isArmBone) anyArmsHidden = true;
+            if (isArmBone || snap.hideAllBonesIncludingArms) anyArmsHidden = true;
         }
         if (skin48Written > 0) {
             g_skin48WriteTicks.fetch_add(1, std::memory_order_relaxed);
@@ -7152,6 +7322,11 @@ void ProbeStaticCameraSpawnContext(
     outHasLiveSoldierCallback = false;
     if (!imgBase || !IsValidUserPtr(activeCam)) return;
 
+    // 凡 Win32 鼠标光标可见（战局部署大地图、载具/小队复活点预览、ESC 暂停菜单），一律属于 2D 交互界面，绝非实时操控炮位！
+    if (IsWin32MouseCursorVisibleInternal()) {
+        return;
+    }
+
     uintptr_t camCb = 0, cbVp = 0;
     if (!SafeReadMem(activeCam + kOffFpsCamCallbackPtr, &camCb, sizeof(camCb)) || !IsValidUserPtr(camCb) ||
         !SafeReadMem(camCb, &cbVp, sizeof(cbVp)))
@@ -7159,9 +7334,31 @@ void ProbeStaticCameraSpawnContext(
         return;
     }
 
+    const uintptr_t curGameCtx = GetVerifiedClientGameContext(imgBase);
+    uintptr_t knownLocalPlayer = 0;
+    if (curGameCtx != 0 && curGameCtx == g_lastVerifiedGameContext.load(std::memory_order_acquire)) {
+        const uintptr_t candLp = g_lastVerifiedLocalPlayer.load(std::memory_order_acquire);
+        uintptr_t lpVp = 0;
+        if (IsValidUserPtr(candLp) && SafeReadMem(candLp, &lpVp, sizeof(lpVp)) && lpVp == imgBase + kRvaClientPlayerVTable) {
+            knownLocalPlayer = candLp;
+        }
+    }
+
     uintptr_t sol = 0;
     if (SafeReadMem(camCb + kOffSoldierInCamCallback, &sol, sizeof(sol)) && IsVerifiedSoldierEntity(sol, imgBase)) {
-        outHasLiveSoldierCallback = true;
+        if (knownLocalPlayer != 0) {
+            uintptr_t weakTok = 0, weakRaw = 0;
+            if (SafeReadMem(knownLocalPlayer + kOffSoldierWeakPtrInPlayer, &weakTok, sizeof(weakTok)) &&
+                IsValidUserPtr(weakTok) &&
+                SafeReadMem(weakTok, &weakRaw, sizeof(weakRaw)) &&
+                weakRaw >= 0x10008ULL &&
+                (weakRaw - 8ULL) == sol)
+            {
+                outHasLiveSoldierCallback = true;
+            }
+        } else {
+            outHasLiveSoldierCallback = true;
+        }
     }
 
     if (cbVp == imgBase + kRvaCompTargetCamCallbackVTable) {
@@ -7173,22 +7370,29 @@ void ProbeStaticCameraSpawnContext(
         {
             uintptr_t entry = 0;
             if (SafeReadMem(camComp + kOffEntryInCamComp, &entry, sizeof(entry)) && IsMountedEntryObject(entry, imgBase)) {
-                uintptr_t veh = 0;
-                if (SafeReadMem(entry + kOffVehicleInDiceEntry, &veh, sizeof(veh)) && IsVehicleEntityObject(veh, imgBase)) {
-                    outHasLiveVehicleOrEntryMount = true;
-                } else {
-                    uintptr_t ae = 0, aeVeh = 0;
-                    if (SafeReadMem(entry + kOffAimEntityInDiceEntry, &ae, sizeof(ae)) && IsValidUserPtr(ae) &&
-                        SafeReadMem(ae + kOffVehicleInAimEntity, &aeVeh, sizeof(aeVeh)) && IsVehicleEntityObject(aeVeh, imgBase))
-                    {
+                // 必须校验该席位确实有玩家坐入 (entry + 0x190 == valid ClientPlayer*)，且若已识别本地玩家则必须匹配本地玩家！
+                // 彻底杜绝多人部署界面上悬停未占用/AI 占用的坦克或装甲车预览 StaticCamera 时误切入 3D VehicleOrTurret3D！
+                uintptr_t playerPtr = 0, plVp = 0;
+                const bool hasVerifiedOccupant =
+                    SafeReadMem(entry + kOffPlayerInEntry, &playerPtr, sizeof(playerPtr)) &&
+                    IsValidUserPtr(playerPtr) &&
+                    SafeReadMem(playerPtr, &plVp, sizeof(plVp)) &&
+                    (plVp == imgBase + kRvaClientPlayerVTable) &&
+                    (knownLocalPlayer == 0 || playerPtr == knownLocalPlayer);
+
+                if (hasVerifiedOccupant) {
+                    uintptr_t veh = 0;
+                    if (SafeReadMem(entry + kOffVehicleInDiceEntry, &veh, sizeof(veh)) && IsVehicleEntityObject(veh, imgBase)) {
                         outHasLiveVehicleOrEntryMount = true;
+                    } else {
+                        uintptr_t ae = 0, aeVeh = 0;
+                        if (SafeReadMem(entry + kOffAimEntityInDiceEntry, &ae, sizeof(ae)) && IsValidUserPtr(ae) &&
+                            SafeReadMem(ae + kOffVehicleInAimEntity, &aeVeh, sizeof(aeVeh)) && IsVehicleEntityObject(aeVeh, imgBase))
+                        {
+                            outHasLiveVehicleOrEntryMount = true;
+                        }
                     }
-                }
-                if (!outHasLiveVehicleOrEntryMount) {
-                    uintptr_t playerPtr = 0, plVp = 0;
-                    if (SafeReadMem(entry + kOffPlayerInEntry, &playerPtr, sizeof(playerPtr)) && IsValidUserPtr(playerPtr) &&
-                        SafeReadMem(playerPtr, &plVp, sizeof(plVp)) && plVp == imgBase + kRvaClientPlayerVTable)
-                    {
+                    if (!outHasLiveVehicleOrEntryMount) {
                         uintptr_t weakTok = 0, weakRaw = 0;
                         if (SafeReadMem(playerPtr + kOffSoldierWeakPtrInPlayer, &weakTok, sizeof(weakTok)) && IsValidUserPtr(weakTok) &&
                             SafeReadMem(weakTok, &weakRaw, sizeof(weakRaw)) && weakRaw >= 0x10008ULL &&
@@ -7452,6 +7656,19 @@ bool ResolveLiveMountedFromActiveCamera(
                         SafeReadMem(a3, &a3Vp, sizeof(a3Vp)) && a3Vp == imgBase + kRvaClientAntAnimatableVTable)
                     {
                         out.ant3Entity = a3;
+                    }
+                }
+                if (!out.ant1Entity || !out.ant3Entity) {
+                    for (size_t sOff = 0x40; sOff + 8 <= 0x9E0; sOff += 8) {
+                        uintptr_t p = 0, vp = 0;
+                        if (!SafeReadMem(sol + sOff, &p, sizeof(p)) || !IsValidUserPtr(p) || (p & 0x7) != 0) continue;
+                        if (!SafeReadMem(p, &vp, sizeof(vp)) || vp != imgBase + kRvaClientAntAnimatableVTable) continue;
+                        if (!out.ant1Entity) {
+                            out.ant1Entity = p;
+                        } else if (!out.ant3Entity && p != out.ant1Entity) {
+                            out.ant3Entity = p;
+                            break;
+                        }
                     }
                 }
             }
@@ -8123,6 +8340,8 @@ float             g_lastMountedRayDist = 60.0f;
 uint64_t          g_prevMountedCwcTicks = 0;
 // Wave 6: 零延迟坦克切弹种席位状态签名 + 仿真心跳驱动 vt[44] 存活看门狗状态
 FrostbiteWeaponBridge::MountedSeatLivenessState g_mountedSeatLiveness{};
+// Wave 11: 支援兵迫击炮第一人称跪姿锚点与空中炮弹跟随眨眼黑场过渡状态机
+FrostbiteWeaponBridge::MortarRuntimeState       g_mortarRuntime{};
 float             g_grenadeHmdAimTimerSec = 0.0f;
 
 struct InfantryRecoilSpringState {
@@ -8136,6 +8355,490 @@ struct InfantryRecoilSpringState {
     uint32_t shotCounter = 0;
 };
 InfantryRecoilSpringState g_infantryRecoil{};
+
+// Wave 11.1: 全兵种运行时武器变体光学缓存（以 (activeWeapon, soldierWeaponData) 为键，切枪或每 60 Tick 轻量刷新）：
+//   1) 读取 SoldierWeaponData + 0x01D0 (SoldierWeaponBlueprint*) -> +0x0010 Asset::Name 作为基础蓝图名兜底；
+//   2) 扫描 activeWeapon [0x0038..0x4AE0)、clientWeapon [0x0010..0x0600) 与 aimingSim [0x0008..0x0280) 内的 8B 对齐指针与修饰器向量：
+//      捕获已装备变体 SoldierWeaponUnlockAsset (_Sniper / _Marksman / _Optical / _Infantry / _Telescopic / _Suppressive / TrenchPeriscope / FlareGun)、
+//      WeaponOwnerModifier、WeaponAimingSimulationModifier、WeaponZoomLevelModifier (SightType / RenderFov / FieldOfView / FadeToBlack / UseWeaponMeshZoom1p)
+//      以及最高优先级玩家自定义倍率滑条 WeaponZoomModifier::ZoomRenderFov (2.5x..10.0x)！
+struct CachedRuntimeWeaponOptics {
+    uintptr_t activeWeaponPtr = 0;
+    uintptr_t soldierWeaponDataPtr = 0;
+    uint32_t  lastRefreshTick = 0;
+    bool      valid = false;
+
+    std::string blueprintName;
+    std::string unlockAssetName;
+    bool        hasOwnerUnlockName = false;
+
+    uintptr_t modAimingSimData = 0;
+
+    bool    hasCustomZoomRenderFov = false;
+    float   customZoomRenderFovDeg = 0.0f;
+
+    bool    hasModZoomLevel = false;
+    int32_t modZoomLevelBestIdx = -1;
+    bool    hasModSightType = false;
+    int32_t modSightType = 0;
+    bool    hasModWepRenderFov = false;
+    float   modWepRenderFovDeg = 0.0f;
+    bool    hasModZoomFieldOfView = false;
+    float   modZoomFieldOfViewDeg = 0.0f;
+    bool    hasModZoomFlags = false;
+    bool    modFadeToBlack = false;
+    bool    modUseWeaponMeshZoom1p = true;
+
+    bool    hasAimSimWepZoomData = false;
+    int32_t aimSimSightType = 0;
+    bool    hasAimSimWepRenderFov = false;
+    float   aimSimWepRenderFovDeg = 0.0f;
+    bool    hasAimSimZoomFieldOfView = false;
+    float   aimSimZoomFieldOfViewDeg = 0.0f;
+};
+CachedRuntimeWeaponOptics g_cachedWeaponOptics{};
+
+const CachedRuntimeWeaponOptics& RefreshRuntimeWeaponOpticsCache(
+    const LiveSoldierPointers& ptrs,
+    uint32_t tickCounter)
+{
+    if (ptrs.activeWeapon == 0 && ptrs.soldierWeaponData == 0) {
+        g_cachedWeaponOptics = CachedRuntimeWeaponOptics{};
+        return g_cachedWeaponOptics;
+    }
+    if (g_cachedWeaponOptics.valid &&
+        g_cachedWeaponOptics.activeWeaponPtr == ptrs.activeWeapon &&
+        g_cachedWeaponOptics.soldierWeaponDataPtr == ptrs.soldierWeaponData &&
+        (tickCounter - g_cachedWeaponOptics.lastRefreshTick) < 60u)
+    {
+        return g_cachedWeaponOptics;
+    }
+
+    CachedRuntimeWeaponOptics next{};
+    next.activeWeaponPtr = ptrs.activeWeapon;
+    next.soldierWeaponDataPtr = ptrs.soldierWeaponData;
+    next.lastRefreshTick = tickCounter;
+    next.valid = true;
+
+    auto readAssetNameField = [](uintptr_t assetObj, std::string& outStr) -> bool {
+        uintptr_t pName = 0;
+        if (!SafeReadMem(assetObj + kOffAssetName, &pName, sizeof(pName)) || !IsValidUserPtr(pName)) {
+            return false;
+        }
+        return ReadSafeAsciiCString(pName, outStr, 96);
+    };
+
+    if (ptrs.soldierWeaponData) {
+        uintptr_t bpPtr = 0;
+        if (SafeReadMem(ptrs.soldierWeaponData + kOffSwdWeaponBlueprint, &bpPtr, sizeof(bpPtr)) &&
+            IsValidUserPtr(bpPtr) && (bpPtr & 0x7) == 0 &&
+            FrostbiteTypeProbe::ResolveObjectInfoDataRva(bpPtr) == kInfoRvaSoldierWeaponBlueprint)
+        {
+            readAssetNameField(bpPtr, next.blueprintName);
+        }
+    }
+
+    struct Guid16Pod {
+        uint64_t lo = 0;
+        uint64_t hi = 0;
+        constexpr bool IsNonZero() const noexcept { return (lo != 0u) || (hi != 0u); }
+        constexpr bool Equals(const Guid16Pod& o) const noexcept { return lo == o.lo && hi == o.hi; }
+    };
+
+    constexpr size_t kMaxActiveUnlockPtrs  = 24;
+    constexpr size_t kMaxActiveUnlockGuids = 64;
+    uintptr_t activeUnlockPtrs[kMaxActiveUnlockPtrs]{};
+    size_t    activeUnlockCount = 0;
+    Guid16Pod activeUnlockGuids[kMaxActiveUnlockGuids]{};
+    size_t    activeUnlockGuidCount = 0;
+
+    auto recordCandidateGuid = [&](const Guid16Pod& g) noexcept {
+        if (!g.IsNonZero()) return;
+        // 过滤非 GUID 的全同/小整数伪数据（真实 128-bit Frostbite GUID 高低 64 位均非零且非指针小范围）
+        if (g.lo < 0x10000ULL || g.hi < 0x10000ULL) return;
+        for (size_t i = 0; i < activeUnlockGuidCount; ++i) {
+            if (activeUnlockGuids[i].Equals(g)) return;
+        }
+        if (activeUnlockGuidCount < kMaxActiveUnlockGuids) {
+            activeUnlockGuids[activeUnlockGuidCount++] = g;
+        }
+    };
+
+    auto recordActiveUnlockAsset = [&](uintptr_t unlockPtr) noexcept {
+        if (!IsValidUserPtr(unlockPtr) || (unlockPtr & 0x7) != 0) return;
+        for (size_t i = 0; i < activeUnlockCount; ++i) {
+            if (activeUnlockPtrs[i] == unlockPtr) return;
+        }
+        if (activeUnlockCount < kMaxActiveUnlockPtrs) {
+            activeUnlockPtrs[activeUnlockCount++] = unlockPtr;
+        }
+
+        // (1) Frostbite 3 DataContainer 导出实例负偏移 -0x10 InstanceGuid
+        Guid16Pod negGuid{};
+        if (unlockPtr > 0x10010ULL && SafeReadMem(unlockPtr - 0x10, &negGuid, sizeof(negGuid))) {
+            recordCandidateGuid(negGuid);
+        }
+
+        // (2) DatabasePartition (+0x08) 主实例/文件 GUID 槽位
+        uintptr_t partPtr = 0;
+        if (SafeReadMem(unlockPtr + 0x08, &partPtr, sizeof(partPtr)) && IsValidUserPtr(partPtr) && (partPtr & 0x7) == 0) {
+            for (size_t pOff = 0x08; pOff <= 0x30; pOff += 0x08) {
+                Guid16Pod pg{};
+                if (SafeReadMem(partPtr + pOff, &pg, sizeof(pg))) {
+                    recordCandidateGuid(pg);
+                }
+            }
+        }
+
+        // (3) SoldierWeaponUnlockAsset::UnlockToBlueprintBundle (+0x0108, stride 80B, +0x00 = UnlockAssetGuid)
+        uintptr_t utbArr = 0;
+        uint32_t  utbCnt = 0;
+        if (SafeReadMem(unlockPtr + kOffSwUnlockToBlueprintArr, &utbArr, sizeof(utbArr)) &&
+            IsValidUserPtr(utbArr) &&
+            SafeReadMem(utbArr - 4, &utbCnt, sizeof(utbCnt)) &&
+            utbCnt >= 1u && utbCnt <= 32u)
+        {
+            for (uint32_t j = 0; j < utbCnt; ++j) {
+                Guid16Pod ug{};
+                if (SafeReadMem(utbArr + static_cast<size_t>(j) * 80u, &ug, sizeof(ug))) {
+                    recordCandidateGuid(ug);
+                }
+            }
+        }
+    };
+
+    auto inspectResolvedObj = [&](uintptr_t p, uintptr_t infoRva, bool fromAimingSim) {
+        if (infoRva == kInfoRvaSoldierWeaponUnlockAsset) {
+            recordActiveUnlockAsset(p);
+            if (!next.hasOwnerUnlockName && next.unlockAssetName.empty()) {
+                readAssetNameField(p, next.unlockAssetName);
+            }
+        } else if (infoRva == kInfoRvaWeaponOwnerModifier) {
+            uintptr_t unlockPtr = 0;
+            if (SafeReadMem(p + kOffWepOwnerModUnlock, &unlockPtr, sizeof(unlockPtr)) &&
+                IsValidUserPtr(unlockPtr) && (unlockPtr & 0x7) == 0 &&
+                FrostbiteTypeProbe::ResolveObjectInfoDataRva(unlockPtr) == kInfoRvaSoldierWeaponUnlockAsset)
+            {
+                recordActiveUnlockAsset(unlockPtr);
+                std::string ownerName;
+                if (readAssetNameField(unlockPtr, ownerName) && !ownerName.empty()) {
+                    next.unlockAssetName = ownerName;
+                    next.hasOwnerUnlockName = true;
+                }
+            }
+        } else if (infoRva == kInfoRvaWeaponAimSimModifier) {
+            uintptr_t modAim = 0;
+            if (SafeReadMem(p + kOffWepAimSimModAimData, &modAim, sizeof(modAim)) &&
+                IsValidUserPtr(modAim) && (modAim & 0x7) == 0 &&
+                FrostbiteTypeProbe::ResolveObjectInfoDataRva(modAim) == kInfoRvaAimingSimData)
+            {
+                next.modAimingSimData = modAim;
+            }
+        } else if (fromAimingSim && infoRva == kInfoRvaAimingSimData) {
+            if (next.modAimingSimData == 0 && p != ptrs.aimingSimData) {
+                next.modAimingSimData = p;
+            }
+        } else if (infoRva == kInfoRvaWeaponZoomModifier) {
+            float zrf = 0.0f;
+            if (SafeReadMem(p + kOffWepZoomModRenderFov, &zrf, sizeof(zrf)) &&
+                std::isfinite(zrf) && zrf >= 3.0f && zrf <= 52.0f)
+            {
+                next.customZoomRenderFovDeg = zrf;
+                next.hasCustomZoomRenderFov = true;
+            }
+        } else if (infoRva == kInfoRvaWeaponZoomLevelModifier) {
+            int32_t zlIdx = -1;
+            uintptr_t zlPtr = 0, wzlPtr = 0;
+            if (!SafeReadMem(p + kOffWepZoomLevelModIndex, &zlIdx, sizeof(zlIdx)) || zlIdx < 0 || zlIdx > 8) {
+                return;
+            }
+            SafeReadMem(p + kOffWepZoomLevelModZoomData, &zlPtr, sizeof(zlPtr));
+            SafeReadMem(p + kOffWepZoomLevelModWepZoomData, &wzlPtr, sizeof(wzlPtr));
+
+            auto rankZoomIdx = [](int32_t idx) noexcept -> int {
+                if (idx == 1) return 3;
+                if (idx > 1)  return 2;
+                if (idx == 0) return 1;
+                return 0;
+            };
+            const int newRank = rankZoomIdx(zlIdx);
+            const int curRank = rankZoomIdx(next.modZoomLevelBestIdx);
+            if (!next.hasModZoomLevel || newRank >= curRank) {
+                const bool higherRank = (!next.hasModZoomLevel || newRank > curRank);
+                next.hasModZoomLevel = true;
+                if (higherRank) {
+                    next.modZoomLevelBestIdx = zlIdx;
+                }
+
+                if (IsValidUserPtr(wzlPtr) && (wzlPtr & 0x7) == 0 &&
+                    FrostbiteTypeProbe::ResolveObjectInfoDataRva(wzlPtr) == kInfoRvaWeaponZoomLevelData)
+                {
+                    int32_t st = 0;
+                    if (SafeReadMem(wzlPtr + kOffWepZoomSightType, &st, sizeof(st)) && st >= 0 && st <= 16) {
+                        if (higherRank || !next.hasModSightType || st != 0) {
+                            next.modSightType = st;
+                            next.hasModSightType = true;
+                        }
+                    }
+                    float rfov = 0.0f;
+                    if (SafeReadMem(wzlPtr + kOffWepZoomRenderFov, &rfov, sizeof(rfov)) &&
+                        std::isfinite(rfov) && rfov >= 3.0f && rfov <= 52.0f)
+                    {
+                        if (higherRank || (zlIdx >= 1 && !next.hasModWepRenderFov) || !next.hasModWepRenderFov) {
+                            next.modWepRenderFovDeg = rfov;
+                            next.hasModWepRenderFov = true;
+                        }
+                    }
+                }
+
+                if (IsValidUserPtr(zlPtr) && (zlPtr & 0x7) == 0 &&
+                    FrostbiteTypeProbe::ResolveObjectInfoDataRva(zlPtr) == kInfoRvaZoomLevelData)
+                {
+                    float zfov = 0.0f;
+                    if (SafeReadMem(zlPtr + kOffZoomLevelFov, &zfov, sizeof(zfov)) &&
+                        std::isfinite(zfov) && zfov >= 3.0f && zfov <= 65.0f)
+                    {
+                        if (higherRank || (zlIdx >= 1 && !next.hasModZoomFieldOfView) ||
+                            (!next.hasModZoomFieldOfView && zfov <= 52.0f))
+                        {
+                            next.modZoomFieldOfViewDeg = zfov;
+                            next.hasModZoomFieldOfView = true;
+                        }
+                    }
+                    if (higherRank || !next.hasModZoomFlags) {
+                        uint8_t ftb = 0, useMesh = 1;
+                        SafeReadMem(zlPtr + kOffZoomLevelFadeToBlack, &ftb, 1);
+                        SafeReadMem(zlPtr + kOffZoomLevelUseWeaponMesh1p, &useMesh, 1);
+                        next.modFadeToBlack = (ftb != 0);
+                        next.modUseWeaponMeshZoom1p = (useMesh != 0);
+                        next.hasModZoomFlags = true;
+                    }
+                }
+            }
+        } else if (fromAimingSim && infoRva == kInfoRvaWeaponZoomLevelData) {
+            int32_t st = 0;
+            float rfov = 0.0f;
+            SafeReadMem(p + kOffWepZoomSightType, &st, sizeof(st));
+            SafeReadMem(p + kOffWepZoomRenderFov, &rfov, sizeof(rfov));
+            if (st > 0 && st <= 16 && !next.hasAimSimWepZoomData) {
+                next.aimSimSightType = st;
+                next.hasAimSimWepZoomData = true;
+                if (std::isfinite(rfov) && rfov >= 3.0f && rfov <= 52.0f) {
+                    next.aimSimWepRenderFovDeg = rfov;
+                    next.hasAimSimWepRenderFov = true;
+                }
+            }
+        } else if (fromAimingSim && infoRva == kInfoRvaZoomLevelData) {
+            // 捕获 ClientSoldierAimingSimulation 内挂载的 ADS ZoomLevelData::FieldOfView (< 50° 过滤掉 55° 腰射第 0 级)
+            float zfov = 0.0f;
+            if (SafeReadMem(p + kOffZoomLevelFov, &zfov, sizeof(zfov)) &&
+                std::isfinite(zfov) && zfov >= 3.0f && zfov <= 50.0f)
+            {
+                if (!next.hasAimSimZoomFieldOfView || zfov < next.aimSimZoomFieldOfViewDeg) {
+                    next.aimSimZoomFieldOfViewDeg = zfov;
+                    next.hasAimSimZoomFieldOfView = true;
+                }
+            }
+        }
+    };
+
+    auto scanRange = [&](uintptr_t objBase, size_t startOff, size_t endOff, bool fromAimingSim) {
+        if (!IsValidUserPtr(objBase) || startOff >= endOff) return;
+        constexpr size_t kChunkQwords = 256;
+        uintptr_t buf[kChunkQwords]{};
+        for (size_t baseOff = startOff; baseOff < endOff; baseOff += kChunkQwords * sizeof(uintptr_t)) {
+            const size_t bytesRem = endOff - baseOff;
+            const size_t qwordsToRead = (std::min)(kChunkQwords, bytesRem / sizeof(uintptr_t));
+            if (qwordsToRead == 0) break;
+            if (!SafeReadMem(objBase + baseOff, buf, qwordsToRead * sizeof(uintptr_t))) {
+                for (size_t q = 0; q < qwordsToRead; ++q) {
+                    uintptr_t p = 0;
+                    if (!SafeReadMem(objBase + baseOff + q * sizeof(uintptr_t), &p, sizeof(p))) continue;
+                    if (!IsValidUserPtr(p) || (p & 0x7) != 0) continue;
+                    const uintptr_t infoRva = FrostbiteTypeProbe::ResolveObjectInfoDataRva(p);
+                    if (infoRva != 0) {
+                        inspectResolvedObj(p, infoRva, fromAimingSim);
+                    }
+                }
+                continue;
+            }
+            for (size_t q = 0; q < qwordsToRead; ++q) {
+                const uintptr_t p = buf[q];
+                if (!IsValidUserPtr(p) || (p & 0x7) != 0) continue;
+                const uintptr_t infoRva = FrostbiteTypeProbe::ResolveObjectInfoDataRva(p);
+                if (infoRva != 0) {
+                    inspectResolvedObj(p, infoRva, fromAimingSim);
+                    // 若当前槽位是 SoldierWeaponUnlockAsset*（如 UnlockComponentData: +0x70=UnlockAsset*, +0x78=UnlockAssetGuid），顺带捕获相邻 16B GUID
+                    if (infoRva == kInfoRvaSoldierWeaponUnlockAsset) {
+                        if (q + 2 < qwordsToRead) {
+                            recordCandidateGuid(Guid16Pod{ static_cast<uint64_t>(buf[q + 1]), static_cast<uint64_t>(buf[q + 2]) });
+                        }
+                        if (q >= 2) {
+                            recordCandidateGuid(Guid16Pod{ static_cast<uint64_t>(buf[q - 2]), static_cast<uint64_t>(buf[q - 1]) });
+                        }
+                    }
+                    continue;
+                }
+                // 同步展开 WeaponModifier 内联 eastl::vector<WeaponZoomLevelModifier*> (mpBegin, mpEnd, mpCapacity)
+                if (q + 2 < qwordsToRead) {
+                    const uintptr_t pEnd = buf[q + 1];
+                    const uintptr_t pCap = buf[q + 2];
+                    if (pEnd > p && (pEnd - p) <= 64u && ((pEnd - p) & 0x7) == 0 &&
+                        pCap >= pEnd && (pCap - p) <= 256u)
+                    {
+                        uintptr_t vecElems[8]{};
+                        const size_t elemCnt = static_cast<size_t>((pEnd - p) / sizeof(uintptr_t));
+                        if (SafeReadMem(p, vecElems, elemCnt * sizeof(uintptr_t))) {
+                            for (size_t ei = 0; ei < elemCnt; ++ei) {
+                                const uintptr_t ep = vecElems[ei];
+                                if (!IsValidUserPtr(ep) || (ep & 0x7) != 0) continue;
+                                const uintptr_t eInfo = FrostbiteTypeProbe::ResolveObjectInfoDataRva(ep);
+                                if (eInfo != 0) {
+                                    inspectResolvedObj(ep, eInfo, fromAimingSim);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    if (ptrs.activeWeapon) {
+        scanRange(ptrs.activeWeapon, 0x0038, 0x4AE0, false);
+    }
+    if (ptrs.clientWeapon) {
+        scanRange(ptrs.clientWeapon, 0x0010, 0x0600, false);
+    }
+    if (ptrs.soldierClientWeapon && ptrs.soldierClientWeapon != ptrs.clientWeapon) {
+        scanRange(ptrs.soldierClientWeapon, 0x0010, 0x0600, false);
+    }
+    if (ptrs.aimingSim) {
+        scanRange(ptrs.aimingSim, 0x0008, 0x0280, true);
+    }
+
+    // Wave 11.2: 扫描 SoldierWeaponData::WeaponModifierData (+0x0190 及 +0x0170..+0x0210 邻域数组槽位)，
+    // 将引用当前激活 SoldierWeaponUnlockAsset（16B UnlockAssetGuid 匹配 或 Modifiers 内 WeaponOwnerModifier 指针匹配）
+    // 的修饰器条目展开，提取存储在 SoldierWeaponData 上的 WeaponZoomLevelModifier (modSightType / modWepRenderFovDeg / modFadeToBlack / modUseWeaponMeshZoom1p)！
+    if (ptrs.soldierWeaponData && (activeUnlockCount > 0 || activeUnlockGuidCount > 0)) {
+        auto isActiveUnlockPtr = [&](uintptr_t cand) noexcept -> bool {
+            if (!cand) return false;
+            for (size_t i = 0; i < activeUnlockCount; ++i) {
+                if (activeUnlockPtrs[i] == cand) return true;
+            }
+            return false;
+        };
+        auto isActiveUnlockGuid = [&](const Guid16Pod& g) noexcept -> bool {
+            if (!g.IsNonZero()) return false;
+            for (size_t i = 0; i < activeUnlockGuidCount; ++i) {
+                if (activeUnlockGuids[i].Equals(g)) return true;
+            }
+            return false;
+        };
+
+        uintptr_t scannedWmdArrs[8]{};
+        size_t    scannedWmdArrCount = 0;
+        auto tryScanWeaponModifierDataSlot = [&](size_t swdOff) {
+            uintptr_t wmdArr = 0;
+            uint32_t  wmdCnt = 0;
+            if (!SafeReadMem(ptrs.soldierWeaponData + swdOff, &wmdArr, sizeof(wmdArr)) ||
+                !IsValidUserPtr(wmdArr) || (wmdArr & 0x7) != 0 ||
+                !SafeReadMem(wmdArr - 4, &wmdCnt, sizeof(wmdCnt)) ||
+                wmdCnt == 0u || wmdCnt > 128u)
+            {
+                return;
+            }
+            for (size_t s = 0; s < scannedWmdArrCount; ++s) {
+                if (scannedWmdArrs[s] == wmdArr) return;
+            }
+
+            // 验证元素 0 符合 24 字节 WeaponModifierData 结构 (+0x00 Guid16, +0x10 Array<WeaponModifierBase*>)
+            uintptr_t firstModsArr = 0;
+            uint32_t  firstModsCnt = 0;
+            if (!SafeReadMem(wmdArr + 0x10, &firstModsArr, sizeof(firstModsArr)) ||
+                !IsValidUserPtr(firstModsArr) || (firstModsArr & 0x7) != 0 ||
+                !SafeReadMem(firstModsArr - 4, &firstModsCnt, sizeof(firstModsCnt)) ||
+                firstModsCnt > 32u)
+            {
+                return;
+            }
+            if (scannedWmdArrCount < 8u) {
+                scannedWmdArrs[scannedWmdArrCount++] = wmdArr;
+            }
+
+            struct WeaponModifierDataEntryPod {
+                Guid16Pod unlockGuid;
+                uintptr_t modifiersArr = 0;
+            };
+            static_assert(sizeof(WeaponModifierDataEntryPod) == 24, "WeaponModifierData must be 24 bytes");
+
+            for (uint32_t k = 0; k < wmdCnt; ++k) {
+                WeaponModifierDataEntryPod entry{};
+                if (!SafeReadMem(wmdArr + static_cast<size_t>(k) * sizeof(entry), &entry, sizeof(entry))) {
+                    continue;
+                }
+                if (!IsValidUserPtr(entry.modifiersArr) || (entry.modifiersArr & 0x7) != 0) {
+                    continue;
+                }
+                uint32_t modCnt = 0;
+                if (!SafeReadMem(entry.modifiersArr - 4, &modCnt, sizeof(modCnt)) || modCnt == 0u || modCnt > 32u) {
+                    continue;
+                }
+                uintptr_t modPtrs[32]{};
+                if (!SafeReadMem(entry.modifiersArr, modPtrs, static_cast<size_t>(modCnt) * sizeof(uintptr_t))) {
+                    continue;
+                }
+
+                bool entryMatchesActiveUnlock =
+                    isActiveUnlockGuid(entry.unlockGuid) ||
+                    isActiveUnlockPtr(static_cast<uintptr_t>(entry.unlockGuid.lo)) ||
+                    isActiveUnlockPtr(static_cast<uintptr_t>(entry.unlockGuid.hi));
+
+                if (!entryMatchesActiveUnlock) {
+                    for (uint32_t m = 0; m < modCnt; ++m) {
+                        const uintptr_t mp = modPtrs[m];
+                        if (!IsValidUserPtr(mp) || (mp & 0x7) != 0) continue;
+                        if (isActiveUnlockPtr(mp)) {
+                            entryMatchesActiveUnlock = true;
+                            break;
+                        }
+                        const uintptr_t mInfo = FrostbiteTypeProbe::ResolveObjectInfoDataRva(mp);
+                        if (mInfo == kInfoRvaWeaponOwnerModifier) {
+                            uintptr_t ownerUnlock = 0;
+                            if (SafeReadMem(mp + kOffWepOwnerModUnlock, &ownerUnlock, sizeof(ownerUnlock)) &&
+                                isActiveUnlockPtr(ownerUnlock))
+                            {
+                                entryMatchesActiveUnlock = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (entryMatchesActiveUnlock) {
+                    for (uint32_t m = 0; m < modCnt; ++m) {
+                        const uintptr_t mp = modPtrs[m];
+                        if (!IsValidUserPtr(mp) || (mp & 0x7) != 0) continue;
+                        const uintptr_t mInfo = FrostbiteTypeProbe::ResolveObjectInfoDataRva(mp);
+                        if (mInfo != 0) {
+                            inspectResolvedObj(mp, mInfo, false);
+                        }
+                    }
+                }
+            }
+        };
+
+        tryScanWeaponModifierDataSlot(kOffSwdWeaponModifierData);
+        for (size_t off = 0x0170; off <= 0x0210; off += sizeof(uintptr_t)) {
+            if (off != kOffSwdWeaponModifierData) {
+                tryScanWeaponModifierDataSlot(off);
+            }
+        }
+    }
+
+    g_cachedWeaponOptics = next;
+    return g_cachedWeaponOptics;
+}
 
 // Wave 5.1: 选择性原版 HUD 隐藏（同时改写 Player 0 实时 ProfileOptionsManager [+0x392A3E0]+0x1C8 与静态模板 +0x34AB520 + ProfileOptionData，
 // 并在显隐状态翻转时调用官方 ProfileOptionsManager::apply(pom, 4, 0) (+0xC4D350) 派发 ProfileOptionsApplyMessage 实时通知全体 BFUI 控件！
@@ -8154,7 +8857,7 @@ struct HudProfileOptionSpec {
     bool              overrideMinToZero;
 };
 
-constexpr size_t kSelectiveHudOptionCount = 18;
+constexpr size_t kSelectiveHudOptionCount = 20;
 constexpr HudProfileOptionSpec kSelectiveHudSpecs[kSelectiveHudOptionCount] = {
     { "PlayerInfoWidgetVisibility",  HudProfileOptKind::Float, 0.0f, 0, true  },
     { "InventoryVisibility",         HudProfileOptKind::Enum,  0.0f, 2, false }, // 2 = ID_M_OPTIONS_HIDE
@@ -8174,6 +8877,8 @@ constexpr HudProfileOptionSpec kSelectiveHudSpecs[kSelectiveHudOptionCount] = {
     { "ScoringVisibility",           HudProfileOptKind::Float, 0.0f, 0, true  },
     { "ScoringScale",                HudProfileOptKind::Float, 0.0f, 0, true  },
     { "AwardsWidgetOn",              HudProfileOptKind::Bool,  0.0f, 0, false },
+    { "MinimapType",                 HudProfileOptKind::Enum,  0.0f, 0, false }, // 迫击炮操炮期间强制 0=ID_M_SATELLITE 卫星底图，非迫击炮保持玩家原值
+    { "MinimapSize",                 HudProfileOptKind::Float, 0.0f, 0, false }, // EBX 默认 [Min=0.0f(100%), Max=1.0f(200%), Value=0.0f]；绝不覆写 m_Min 或低于 m_Min！
 };
 
 struct ProfileNodeSlot {
@@ -8200,6 +8905,7 @@ struct SelectiveHudOverrideState {
     std::mutex mutex;
     bool bound = false;
     bool hiddenApplied = false;
+    bool minimapVisibleApplied = false;
     bool loggedBindOnce = false;
     uint32_t boundLiveNodeCount = 0;
     uint32_t boundTemplateNodeCount = 0;
@@ -8455,7 +9161,14 @@ void BindSelectiveHudProfileOptionsLocked(uintptr_t imgBase) {
     }
 }
 
-bool WriteProfileNodeSlotValue(const ProfileNodeSlot& slot, const HudProfileOptionSpec& spec, bool hide) noexcept {
+constexpr size_t kHudOptIdxMinimapBgVis      = 2u;
+constexpr size_t kHudOptIdxMinimapIconsVis   = 3u;
+constexpr size_t kHudOptIdxMinimapCompassVis = 4u;
+constexpr size_t kHudOptIdxMinimapTexOpacity = 5u;
+constexpr size_t kHudOptIdxMinimapType       = 18u;
+constexpr size_t kHudOptIdxMinimapSize       = 19u;
+
+bool WriteProfileNodeExplicitFloat(const ProfileNodeSlot& slot, float val) noexcept {
     if (!slot.bound || !IsSafeHeapWriteTarget(slot.nodeAddr + kOffProfileNodeValue, sizeof(float))) {
         return false;
     }
@@ -8465,27 +9178,100 @@ bool WriteProfileNodeSlotValue(const ProfileNodeSlot& slot, const HudProfileOpti
     {
         return false;
     }
-    if (spec.kind == HudProfileOptKind::Float) {
-        return SafeWriteFloat(slot.nodeAddr + kOffProfileNodeValue, hide ? spec.hideFloatVal : slot.origFloat);
-    }
-    const int32_t v = hide ? spec.hideIntVal : slot.origInt;
-    return SafeWriteMem(slot.nodeAddr + kOffProfileNodeValue, &v, sizeof(v));
+    return SafeWriteFloat(slot.nodeAddr + kOffProfileNodeValue, val);
 }
 
-bool ApplySelectiveHudHiddenLocked(uintptr_t imgBase) noexcept {
+bool WriteProfileNodeExplicitInt(const ProfileNodeSlot& slot, int32_t val) noexcept {
+    if (!slot.bound || !IsSafeHeapWriteTarget(slot.nodeAddr + kOffProfileNodeValue, sizeof(int32_t))) {
+        return false;
+    }
+    uintptr_t liveKeyPtr = 0;
+    if (!SafeReadMem(slot.nodeAddr + kOffProfileNodeKeyName, &liveKeyPtr, sizeof(liveKeyPtr)) ||
+        liveKeyPtr != slot.nodeKeyPtr)
+    {
+        return false;
+    }
+    return SafeWriteMem(slot.nodeAddr + kOffProfileNodeValue, &val, sizeof(val));
+}
+
+bool WriteProfileNodeOriginalValue(const ProfileNodeSlot& slot, const HudProfileOptionSpec& spec) noexcept {
+    if (spec.kind == HudProfileOptKind::Float) {
+        return WriteProfileNodeExplicitFloat(slot, slot.origFloat);
+    }
+    return WriteProfileNodeExplicitInt(slot, slot.origInt);
+}
+
+bool ApplySelectiveHudHiddenLocked(uintptr_t imgBase, bool keepMinimapVisible) noexcept {
     if (!g_selectiveHud.bound || !imgBase) return false;
     const bool wasHidden = g_selectiveHud.hiddenApplied;
+    const bool wasMinimapVisible = g_selectiveHud.minimapVisibleApplied;
     uint32_t writtenCount = 0;
 
     for (size_t i = 0; i < kSelectiveHudOptionCount; ++i) {
         const auto& spec = kSelectiveHudSpecs[i];
         const auto& entry = g_selectiveHud.entries[i];
 
-        if (WriteProfileNodeSlotValue(entry.livePlayerNode, spec, true)) {
-            ++writtenCount;
+        if (i == kHudOptIdxMinimapType) {
+            // 常规隐藏 HUD 时绝不改动玩家的 MinimapType；仅迫击炮操炮期间强制 0 (圆形原版小地图)
+            const int32_t liveTarget = keepMinimapVisible ? 0 : entry.livePlayerNode.origInt;
+            const int32_t tmplTarget = keepMinimapVisible ? 0 : entry.templateNode.origInt;
+            if (WriteProfileNodeExplicitInt(entry.livePlayerNode, liveTarget)) ++writtenCount;
+            if (WriteProfileNodeExplicitInt(entry.templateNode, tmplTarget))   ++writtenCount;
+            continue;
         }
-        if (WriteProfileNodeSlotValue(entry.templateNode, spec, true)) {
-            ++writtenCount;
+
+        if (i == kHudOptIdxMinimapSize) {
+            // 常规隐藏 HUD 时绝不改动玩家的 MinimapSize；迫击炮操炮期间使用原厂默认 100% 尺寸 (origDataVal=0.0f，严格钳制 >= origDataMin 绝不低于 m_Min，且绝不篡改 m_Min！)
+            const float mortarDefaultSize = entry.hasOptData
+                ? (std::max)(entry.origDataMin, entry.origDataVal)
+                : 0.0f;
+            const float liveTarget = keepMinimapVisible ? mortarDefaultSize : entry.livePlayerNode.origFloat;
+            const float tmplTarget = keepMinimapVisible ? mortarDefaultSize : entry.templateNode.origFloat;
+            if (WriteProfileNodeExplicitFloat(entry.livePlayerNode, liveTarget)) ++writtenCount;
+            if (WriteProfileNodeExplicitFloat(entry.templateNode, tmplTarget))   ++writtenCount;
+            if (entry.hasOptData) {
+                uintptr_t vt = 0;
+                if (SafeReadMem(entry.optDataAddr, &vt, sizeof(vt)) && vt == imgBase + kRvaProfileOptFloatVTable) {
+                    SafeWriteFloat(entry.optDataAddr + kOffProfileOptFloatMin, entry.origDataMin);
+                    SafeWriteFloat(
+                        entry.optDataAddr + kOffProfileOptFloatVal,
+                        keepMinimapVisible ? mortarDefaultSize : entry.origDataVal);
+                }
+            }
+            continue;
+        }
+
+        const bool isMortarMinimapVis =
+            keepMinimapVisible &&
+            (i == kHudOptIdxMinimapBgVis ||
+             i == kHudOptIdxMinimapIconsVis ||
+             i == kHudOptIdxMinimapCompassVis ||
+             i == kHudOptIdxMinimapTexOpacity);
+
+        if (isMortarMinimapVis) {
+            // 迫击炮操炮期间强制开启 MinimapBackgroundVisibility = 1.0f / Icons = 1.0f / Compass = 1.0f / MinimapTextureOpacity = 1.0f
+            constexpr float forcedVal = 1.0f;
+            if (WriteProfileNodeExplicitFloat(entry.livePlayerNode, forcedVal)) ++writtenCount;
+            if (WriteProfileNodeExplicitFloat(entry.templateNode, forcedVal))   ++writtenCount;
+            if (entry.hasOptData) {
+                uintptr_t vt = 0;
+                if (SafeReadMem(entry.optDataAddr, &vt, sizeof(vt)) && vt == imgBase + kRvaProfileOptFloatVTable) {
+                    if (spec.overrideMinToZero) {
+                        SafeWriteFloat(entry.optDataAddr + kOffProfileOptFloatMin, entry.origDataMin);
+                    }
+                    SafeWriteFloat(entry.optDataAddr + kOffProfileOptFloatVal, forcedVal);
+                }
+            }
+            continue;
+        }
+
+        // 其余角落 HUD（及非迫击炮状态下的 4 项 Minimap 可见性）统一写入隐藏值
+        if (spec.kind == HudProfileOptKind::Float) {
+            if (WriteProfileNodeExplicitFloat(entry.livePlayerNode, spec.hideFloatVal)) ++writtenCount;
+            if (WriteProfileNodeExplicitFloat(entry.templateNode, spec.hideFloatVal))   ++writtenCount;
+        } else {
+            if (WriteProfileNodeExplicitInt(entry.livePlayerNode, spec.hideIntVal)) ++writtenCount;
+            if (WriteProfileNodeExplicitInt(entry.templateNode, spec.hideIntVal))   ++writtenCount;
         }
 
         if (entry.hasOptData) {
@@ -8502,7 +9288,9 @@ bool ApplySelectiveHudHiddenLocked(uintptr_t imgBase) noexcept {
                 SafeReadMem(entry.optDataAddr, &vt, sizeof(vt)) &&
                 vt == imgBase + kRvaProfileOptBoolVTable)
             {
-                SafeWriteByte(entry.optDataAddr + kOffProfileOptBoolVal, static_cast<uint8_t>(spec.hideIntVal != 0 ? 1u : 0u));
+                SafeWriteByte(
+                    entry.optDataAddr + kOffProfileOptBoolVal,
+                    static_cast<uint8_t>(spec.hideIntVal != 0 ? 1u : 0u));
             }
         }
     }
@@ -8513,8 +9301,9 @@ bool ApplySelectiveHudHiddenLocked(uintptr_t imgBase) noexcept {
 
     if (writtenCount > 0u) {
         g_selectiveHud.hiddenApplied = true;
-        if (!wasHidden) {
-            // 仅在从未隐藏 -> 隐藏的状态跃迁帧派发一次官方 ProfileOptionsApplyMessage (Category 4 = HUD)！
+        g_selectiveHud.minimapVisibleApplied = keepMinimapVisible;
+        if (!wasHidden || (wasMinimapVisible != keepMinimapVisible)) {
+            // 在隐藏态跃迁或迫击炮小地图可见性切换帧立即派发一次官方 ProfileOptionsApplyMessage (Category 4 = HUD)！
             DispatchHudProfileOptionsApplyLocked(imgBase);
         }
         return true;
@@ -8530,8 +9319,8 @@ void RestoreSelectiveHudLocked(uintptr_t imgBase) noexcept {
         const auto& spec = kSelectiveHudSpecs[i];
         const auto& entry = g_selectiveHud.entries[i];
 
-        WriteProfileNodeSlotValue(entry.livePlayerNode, spec, false);
-        WriteProfileNodeSlotValue(entry.templateNode, spec, false);
+        WriteProfileNodeOriginalValue(entry.livePlayerNode, spec);
+        WriteProfileNodeOriginalValue(entry.templateNode, spec);
 
         if (entry.hasOptData && imgBase) {
             uintptr_t vt = 0;
@@ -8562,6 +9351,7 @@ void RestoreSelectiveHudLocked(uintptr_t imgBase) noexcept {
     }
 
     g_selectiveHud.hiddenApplied = false;
+    g_selectiveHud.minimapVisibleApplied = false;
     g_selectiveHud.bound = false; // 下次进入战斗前重新捕获玩家在菜单中可能调整过的原始值
 }
 
@@ -8588,6 +9378,7 @@ void FrostbiteWeaponBridge::Shutdown() {
     UninstallIKeyboardShadowVTable();
     UninstallIMouseShadowVTable();
     UninstallBorderInputShadowVTable();
+    g_hideAll1pForCurrentRenderPass.store(false, std::memory_order_release);
     g_xinputTurretAuthorityActive.store(false, std::memory_order_release);
     g_latestMountedActiveSlot.store(0, std::memory_order_release);
     {
@@ -8631,8 +9422,10 @@ void FrostbiteWeaponBridge::Shutdown() {
     g_lastMountedRayDist = 60.0f;
     g_prevMountedCwcTicks = 0;
     g_mountedSeatLiveness = FrostbiteWeaponBridge::MountedSeatLivenessState{};
+    g_mortarRuntime = FrostbiteWeaponBridge::MortarRuntimeState{};
     g_grenadeHmdAimTimerSec = 0.0f;
     g_infantryRecoil = InfantryRecoilSpringState{};
+    g_cachedWeaponOptics = CachedRuntimeWeaponOptics{};
     {
         std::lock_guard<std::mutex> lock(g_mountTransMutex);
         g_mountTransTracker = MountedTransitionTracker{};
@@ -8688,19 +9481,27 @@ void FrostbiteWeaponBridge::RequestMountedFireTypeSwitch() noexcept {
     g_switchWatchdogRetryStage = 0;
 }
 
-void FrostbiteWeaponBridge::RefreshPostAntSkeletonBeforeRender() noexcept {
+void FrostbiteWeaponBridge::RefreshPostAntSkeletonBeforeRender(bool forceBlocking) noexcept {
     try {
         SimWeaponPoseSnapshot snap{};
         if (TryReadSimWeaponPose(snap) && snap.vr1pActive) {
-            ApplyPostAnt1pSkeletonOverride(snap, true);
+            ApplyPostAnt1pSkeletonOverride(snap, !forceBlocking);
             return;
         }
         SimMountedBodySnapshot mBody{};
         if (TryReadSimMountedBody(mBody) && mBody.active && mBody.hideBody) {
-            ApplyMountedBodyHideOverride(mBody, 0, true);
+            ApplyMountedBodyHideOverride(mBody, 0, !forceBlocking);
         }
     } catch (...) {
     }
+}
+
+void FrostbiteWeaponBridge::SetHideAll1pForegroundForCurrentPass(bool hide) noexcept {
+    g_hideAll1pForCurrentRenderPass.store(hide, std::memory_order_release);
+}
+
+bool FrostbiteWeaponBridge::IsHideAll1pForegroundForCurrentPass() const noexcept {
+    return g_hideAll1pForCurrentRenderPass.load(std::memory_order_acquire);
 }
 
 WeaponBridgeState FrostbiteWeaponBridge::GetLastState() const {
@@ -8708,12 +9509,12 @@ WeaponBridgeState FrostbiteWeaponBridge::GetLastState() const {
     return m_lastState;
 }
 
-bool FrostbiteWeaponBridge::SetVanillaHudDrawEnable(bool enable) {
+bool FrostbiteWeaponBridge::SetVanillaHudDrawEnable(bool enable, bool keepMinimapVisible) {
     EnsureImageBoundsCached();
     const uintptr_t imgBase = g_cachedImgBase;
 
-    // Wave 5.1 铁律：永远保持 UISettings::DrawEnable (+0x48) == 1，改写 Player 0 实时 ProfileOptionsManager
-    // 18 项角落 HUD / 原版准星 / 命中 / 击杀 / 得分开关并派发官方 ProfileOptionsApplyMessage 实时生效！
+    // Wave 5.1 / 11 铁律：永远保持 UISettings::DrawEnable (+0x48) == 1，改写 Player 0 实时 ProfileOptionsManager
+    // 18 项角落 HUD 开关（迫击炮操炮期间 keepMinimapVisible=true 单独放行 4 项 Minimap 供 3D 悬空战术地图重投影！）
     std::lock_guard<std::mutex> lock(g_selectiveHud.mutex);
     if (enable) {
         RestoreSelectiveHudLocked(imgBase);
@@ -8724,9 +9525,10 @@ bool FrostbiteWeaponBridge::SetVanillaHudDrawEnable(bool enable) {
     const uintptr_t livePom = GetVerifiedProfileOptionsManager(imgBase);
     if (!g_selectiveHud.bound || (livePom != 0 && livePom != g_selectiveHud.boundPomAddr)) {
         g_selectiveHud.hiddenApplied = false;
+        g_selectiveHud.minimapVisibleApplied = false;
         BindSelectiveHudProfileOptionsLocked(imgBase);
     }
-    const bool ok = ApplySelectiveHudHiddenLocked(imgBase);
+    const bool ok = ApplySelectiveHudHiddenLocked(imgBase, keepMinimapVisible);
     m_hudOverridden = ok;
     return ok;
 }
@@ -8743,6 +9545,10 @@ void FrostbiteWeaponBridge::RestoreVanillaHudDrawEnable() {
 bool FrostbiteWeaponBridge::IsVanillaHudDrawEnabled() const {
     std::lock_guard<std::mutex> lock(g_selectiveHud.mutex);
     return !g_selectiveHud.hiddenApplied;
+}
+
+bool FrostbiteWeaponBridge::IsWin32MouseCursorVisible() noexcept {
+    return IsWin32MouseCursorVisibleInternal();
 }
 
 float FrostbiteWeaponBridge::ReadLiveLocalEyeHeightMeters(uintptr_t renderViewVa, float fallbackMeters) {
@@ -8805,6 +9611,8 @@ ActiveCameraKind FrostbiteWeaponBridge::ClassifyActiveCamera(CameraClassificatio
             std::lock_guard<std::mutex> lock(g_mountTransMutex);
             g_mountTransTracker = MountedTransitionTracker{};
         }
+        g_lastVerifiedLocalPlayer.store(0, std::memory_order_release);
+        g_lastVerifiedGameContext.store(0, std::memory_order_release);
         details.kind = ActiveCameraKind::NoneOrMenu;
         details.activeCameraInfoDataRva = kInfoRvaCamera;
     } else if (camVptr == imgBase + kRvaTargetCameraVTable) {
@@ -8989,6 +9797,7 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
 
     // 2. 退出 VR 或处于主菜单/加载时：立即恢复原版 2D HUD 与所有武器覆写，并关闭原生输入注入
     if (!input.vrActive || effectiveCamKind == ActiveCameraKind::NoneOrMenu) {
+        g_hideAll1pForCurrentRenderPass.store(false, std::memory_order_release);
         if (!g_ikbShadowInstalled.load(std::memory_order_acquire)) {
             EnsureBorderInputNodeReady(g_cachedImgBase, input.frameTickCounter);
         }
@@ -9014,8 +9823,10 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
         g_lastMountedRayDist = 60.0f;
         g_prevMountedCwcTicks = 0;
         g_mountedSeatLiveness = FrostbiteWeaponBridge::MountedSeatLivenessState{};
+        g_mortarRuntime = FrostbiteWeaponBridge::MortarRuntimeState{};
         g_grenadeHmdAimTimerSec = 0.0f;
         g_infantryRecoil = InfantryRecoilSpringState{};
+        g_cachedWeaponOptics = CachedRuntimeWeaponOptics{};
         {
             std::lock_guard<std::mutex> lock(g_switchWatchdogMutex);
             g_switchWatchdogPending = false;
@@ -9112,7 +9923,8 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
     // 3b. 菜单安全 UISettings::DrawEnable (+0x48) 策略：
     //     仅在 VR 激活 + 步兵第一人称 + 本地存活士兵有效 + 未按 X 键查看 HUD + Win32 鼠标光标不可见时才隐藏原版 2D HUD；
     //     主菜单、ESC 暂停菜单（光标可见）、大地图、过场/阵亡引言、载具内一律立即恢复 UISettings::DrawEnable = 1！
-    const bool cursorVisible = IsWin32MouseCursorVisible();
+    const bool cursorVisible = IsWin32MouseCursorVisibleInternal();
+    const bool keepMortarMinimapGrace = (g_mortarRuntime.latchedAnchor && g_mortarRuntime.entryGraceTimerSec > 0.0f);
     const bool shouldHideHud = ShouldHideVanillaHud(
         input.vrActive,
         effectiveCamKind,
@@ -9120,24 +9932,167 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
         input.allowVanillaHudPeek,
         cursorVisible);
     if (shouldHideHud) {
-        outState.vanillaHudHidden = SetVanillaHudDrawEnable(false);
+        outState.vanillaHudHidden = SetVanillaHudDrawEnable(false, keepMortarMinimapGrace);
     } else {
         RestoreVanillaHudDrawEnable();
         outState.vanillaHudHidden = false;
     }
 
-    // 读取武器静态属性与分类
+    // 读取武器静态属性与运行时变体修饰器分类（Wave 11 / 11.1 全兵种光学倍镜 / 玩家自定义倍率 / 战壕潜望镜 / 望远镜反射分类）
+    const CachedRuntimeWeaponOptics& runtimeOptics = RefreshRuntimeWeaponOpticsCache(ptrs, input.frameTickCounter);
+    if (runtimeOptics.modAimingSimData != 0) {
+        ptrs.aimingSimData = runtimeOptics.modAimingSimData;
+    }
+
     int32_t animBaseSet = -1;
     int32_t weaponClassEnum = -1;
     int32_t fireLogicType = 0;
     uint32_t bulletsPerShell = 1;
+    std::string swdPersistenceId;
+    std::string swdDamageGiverName;
+    int32_t baseZoomSightType = 0;
+    bool hasBaseWepRenderFov = false;
+    float baseWepRenderFovDeg = 55.0f;
+    bool enableBreathControl = false;
+    bool fadeToBlackInZoom = false;
+    bool useWeaponMeshZoom1p = true;
+    bool allowPeekOverCover = false;
+    bool useDetailedRangeQuery = false;
+    float maxRangeMeterDist = 0.0f;
     if (ptrs.soldierWeaponData) {
-        uint8_t oneHanded = 0;
+        uint8_t oneHanded = 0, breathByte = 0, peekByte = 0, rangeByte = 0;
         SafeReadMem(ptrs.soldierWeaponData + kOffSwdIsOneHanded, &oneHanded, 1);
         SafeReadMem(ptrs.soldierWeaponData + kOffSwdAnimBaseSet, &animBaseSet, sizeof(animBaseSet));
         SafeReadMem(ptrs.soldierWeaponData + kOffSwdWeaponClass, &weaponClassEnum, sizeof(weaponClassEnum));
+        SafeReadMem(ptrs.soldierWeaponData + kOffSwdEnableBreathControl, &breathByte, 1);
+        SafeReadMem(ptrs.soldierWeaponData + kOffSwdAllowPeekOverCover, &peekByte, 1);
+        SafeReadMem(ptrs.soldierWeaponData + kOffSwdUseDetailedRangeQuery, &rangeByte, 1);
+        SafeReadMem(ptrs.soldierWeaponData + kOffSwdMaxRangeMeterDistance, &maxRangeMeterDist, sizeof(maxRangeMeterDist));
+        enableBreathControl = (breathByte != 0);
+        allowPeekOverCover = (peekByte != 0);
+        useDetailedRangeQuery = (rangeByte != 0);
+        if (!std::isfinite(maxRangeMeterDist)) maxRangeMeterDist = 0.0f;
+
+        uintptr_t pPersist = 0, pDmg = 0;
+        if (SafeReadMem(ptrs.soldierWeaponData + kOffSwdPersistenceId, &pPersist, sizeof(pPersist)) && IsValidUserPtr(pPersist)) {
+            ReadSafeAsciiCString(pPersist, swdPersistenceId, 96);
+        }
+        if (SafeReadMem(ptrs.soldierWeaponData + kOffSwdDamageGiverName, &pDmg, sizeof(pDmg)) && IsValidUserPtr(pDmg)) {
+            ReadSafeAsciiCString(pDmg, swdDamageGiverName, 96);
+        }
+
+        uintptr_t wzArr = 0;
+        uint32_t wzCnt = 0;
+        if (SafeReadMem(ptrs.soldierWeaponData + kOffSwdZoomLevelsArr, &wzArr, sizeof(wzArr)) &&
+            IsValidUserPtr(wzArr) &&
+            SafeReadMem(wzArr - 4, &wzCnt, sizeof(wzCnt)) &&
+            wzCnt >= 1u && wzCnt <= 8u)
+        {
+            const uint32_t targetIdx = (wzCnt >= 2u) ? 1u : 0u;
+            uintptr_t wzData = 0;
+            if (SafeReadMem(wzArr + static_cast<size_t>(targetIdx) * sizeof(uintptr_t), &wzData, sizeof(wzData)) &&
+                IsValidUserPtr(wzData))
+            {
+                SafeReadMem(wzData + kOffWepZoomSightType, &baseZoomSightType, sizeof(baseZoomSightType));
+                float wRenderFov = 0.0f;
+                if (SafeReadMem(wzData + kOffWepZoomRenderFov, &wRenderFov, sizeof(wRenderFov)) &&
+                    std::isfinite(wRenderFov) && wRenderFov >= 3.0f && wRenderFov <= 52.0f)
+                {
+                    baseWepRenderFovDeg = wRenderFov;
+                    hasBaseWepRenderFov = true;
+                }
+            }
+        }
+
         // Wave 3.2: M1911 等副武器 IsOneHanded(+0x216)==0 但 AnimBaseSet==1 (wabsPstl)，统一识别为纯单手手枪！
         outState.isOneHandedWeapon = IsPureOneHandedWeapon(oneHanded != 0, animBaseSet);
+    }
+
+    bool hasAdsAimDataFov = false;
+    float adsAimDataFovDeg = 55.0f;
+    if (ptrs.aimingSimData) {
+        uintptr_t zlArr = 0;
+        uint32_t zlCnt = 0;
+        if (SafeReadMem(ptrs.aimingSimData + kOffAimDataZoomLevelsArr, &zlArr, sizeof(zlArr)) &&
+            IsValidUserPtr(zlArr) &&
+            SafeReadMem(zlArr - 4, &zlCnt, sizeof(zlCnt)) &&
+            zlCnt >= 1u && zlCnt <= 8u)
+        {
+            const uint32_t primaryAdsIdx = (zlCnt >= 2u) ? 1u : 0u;
+            uintptr_t adsZlPtr = 0;
+            if (SafeReadMem(zlArr + static_cast<size_t>(primaryAdsIdx) * sizeof(uintptr_t), &adsZlPtr, sizeof(adsZlPtr)) &&
+                IsValidUserPtr(adsZlPtr))
+            {
+                float fovVal = 0.0f;
+                if (SafeReadMem(adsZlPtr + kOffZoomLevelFov, &fovVal, sizeof(fovVal)) &&
+                    std::isfinite(fovVal) && fovVal >= 3.0f && fovVal <= 65.0f)
+                {
+                    adsAimDataFovDeg = fovVal;
+                    hasAdsAimDataFov = true;
+                }
+                uint8_t ftb = 0, useMesh = 1;
+                if (SafeReadMem(adsZlPtr + kOffZoomLevelFadeToBlack, &ftb, 1)) {
+                    fadeToBlackInZoom = (ftb != 0);
+                }
+                if (SafeReadMem(adsZlPtr + kOffZoomLevelUseWeaponMesh1p, &useMesh, 1)) {
+                    useWeaponMeshZoom1p = (useMesh != 0);
+                }
+            }
+        }
+    }
+
+    const std::string& effectiveAssetName = !runtimeOptics.unlockAssetName.empty()
+        ? runtimeOptics.unlockAssetName
+        : (!swdPersistenceId.empty() ? swdPersistenceId : runtimeOptics.blueprintName);
+
+    int32_t zoomSightType = baseZoomSightType;
+    if (runtimeOptics.hasModSightType && (runtimeOptics.modSightType != 0 || runtimeOptics.modZoomLevelBestIdx >= 1)) {
+        zoomSightType = runtimeOptics.modSightType;
+    } else if (zoomSightType == 0 && runtimeOptics.hasAimSimWepZoomData && runtimeOptics.aimSimSightType != 0) {
+        zoomSightType = runtimeOptics.aimSimSightType;
+    }
+
+    if (runtimeOptics.hasModZoomFlags) {
+        fadeToBlackInZoom = runtimeOptics.modFadeToBlack;
+        useWeaponMeshZoom1p = runtimeOptics.modUseWeaponMeshZoom1p;
+    }
+
+    // Wave 11.3 修正开镜真实世界视场角优先级：
+    //   实机日志实锤 WeaponZoomModifier::ZoomRenderFov / WeaponZoomLevelData::RenderFov (8.0° / 10.0°) 是 1P 枪械前景网格渲染 FOV，
+    //   并非 3D 世界相机光学放大视场角（曾导致 M1917 压制 3.5x 被误算为 6.0x、莫辛纳甘神射手 4.0x 被误算为 7.4x）！
+    //   真正的 3D 世界光学倍率（含玩家配装倍率滑条解锁）存储在 ZoomLevelData::FieldOfView (+0x10)：
+    //     (1) 激活变体/倍率解锁 WeaponZoomLevelModifier(idx>=1)->ZoomLevel->FieldOfView (<= 50.0°)
+    //     (2) 实时 ClientSoldierAimingSimulation 挂载的 ADS ZoomLevelData::FieldOfView (<= 50.0°)
+    //     (3) 变体/基础 SoldierAimingSimulationData::ZoomLevels[1]->FieldOfView (<= 50.0°)
+    //     (4) 单级特殊测距配备 (如战壕潜望镜/望远镜) 的 ZoomLevels[0]->FieldOfView 或 *RenderFov 兜底
+    const bool hasRuntimeZoomOverride =
+        (runtimeOptics.hasModZoomLevel && runtimeOptics.modZoomLevelBestIdx >= 1) ||
+        (runtimeOptics.modAimingSimData != 0);
+    float effectiveZoomFovDeg = 55.0f;
+    if (runtimeOptics.hasModZoomFieldOfView && runtimeOptics.modZoomFieldOfViewDeg <= 50.0f) {
+        effectiveZoomFovDeg = runtimeOptics.modZoomFieldOfViewDeg;
+    } else if (runtimeOptics.hasAimSimZoomFieldOfView && runtimeOptics.aimSimZoomFieldOfViewDeg <= 50.0f) {
+        effectiveZoomFovDeg = runtimeOptics.aimSimZoomFieldOfViewDeg;
+    } else if (hasAdsAimDataFov && adsAimDataFovDeg <= 50.0f) {
+        effectiveZoomFovDeg = adsAimDataFovDeg;
+    } else if (runtimeOptics.hasModZoomFieldOfView && runtimeOptics.modZoomFieldOfViewDeg <= 53.0f) {
+        effectiveZoomFovDeg = runtimeOptics.modZoomFieldOfViewDeg;
+    } else if (hasAdsAimDataFov && adsAimDataFovDeg <= 53.0f) {
+        effectiveZoomFovDeg = adsAimDataFovDeg;
+    } else if (runtimeOptics.hasCustomZoomRenderFov) {
+        effectiveZoomFovDeg = runtimeOptics.customZoomRenderFovDeg;
+    } else if (runtimeOptics.hasModWepRenderFov) {
+        effectiveZoomFovDeg = runtimeOptics.modWepRenderFovDeg;
+    } else if (runtimeOptics.hasAimSimWepRenderFov) {
+        effectiveZoomFovDeg = runtimeOptics.aimSimWepRenderFovDeg;
+    } else if (!hasRuntimeZoomOverride && hasBaseWepRenderFov) {
+        effectiveZoomFovDeg = baseWepRenderFovDeg;
+    } else if (runtimeOptics.hasModZoomFieldOfView) {
+        effectiveZoomFovDeg = runtimeOptics.modZoomFieldOfViewDeg;
+    } else if (hasAdsAimDataFov) {
+        effectiveZoomFovDeg = adsAimDataFovDeg;
+    } else if (hasBaseWepRenderFov) {
+        effectiveZoomFovDeg = baseWepRenderFovDeg;
     }
     if (ptrs.firingFuncData) {
         SafeReadMem(ptrs.firingFuncData + kOffFfdShotBulletsPerShell, &bulletsPerShell, sizeof(bulletsPerShell));
@@ -9174,11 +10129,39 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
     {
         const bool isNonFirearm =
             (animBaseSet == 2 /*wabsHgr*/ || animBaseSet == 6 /*wabsBag*/ ||
+             weaponClassEnum == 3 /*wcAT: AT Rocket Gun bipod ADS / Dynamite detonate*/ ||
              (weaponClassEnum >= 22 && weaponClassEnum <= 39));
         outState.isFirearmWeapon = !isNonFirearm;
     }
     outState.weaponClass = ClassifyWeaponHaptic(
         outState.isOneHandedWeapon, animBaseSet, weaponClassEnum, fireLogicType, bulletsPerShell);
+    {
+        const InfantryOpticsClassification optics = ClassifyInfantryWeaponOptics(
+            outState.isFirearmWeapon,
+            outState.isOneHandedWeapon,
+            outState.isMultiPelletShotgun,
+            outState.rawWeaponClass,
+            outState.ammoMagCapacity,
+            effectiveAssetName.c_str(),
+            swdDamageGiverName.c_str(),
+            zoomSightType,
+            effectiveZoomFovDeg,
+            enableBreathControl,
+            fadeToBlackInZoom,
+            allowPeekOverCover,
+            useDetailedRangeQuery,
+            maxRangeMeterDist,
+            useWeaponMeshZoom1p);
+        outState.hasMagnifiedRifleScope       = optics.hasMagnifiedRifleScope;
+        outState.isTrenchPeriscopeOrBinoculars = optics.isTrenchPeriscopeOrBinoculars;
+        outState.isElevatedTrenchPeriscope    = optics.isElevatedTrenchPeriscope;
+        outState.opticalSightType             = optics.sightType;
+        outState.opticalZoomFovDeg            = optics.zoomFovDeg;
+        outState.opticalMagnification         = optics.magnification;
+        if (outState.isTrenchPeriscopeOrBinoculars) {
+            outState.isFirearmWeapon = false;
+        }
+    }
 
     // 读取实时弹药与换弹/拉栓/切枪状态 (活体实锤：WeaponFiring +0x220 loaded / +0x224 reserve / +0x158 state)
     if (ptrs.weaponFiring) {
@@ -9219,9 +10202,12 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
         oss << "[WeaponBridge LIVE] soldier=0x" << std::hex << std::uppercase << ptrs.soldier
             << " HP=" << std::dec << std::fixed << std::setprecision(1) << outState.health << "/" << outState.maxHealth
             << " weapon=0x" << std::hex << ptrs.activeWeapon
-            << " ammo=" << std::dec << outState.ammoInMag << "/" << outState.ammoReserve
+            << ", ammo=" << std::dec << outState.ammoInMag << "/" << outState.ammoReserve
             << " (cap=" << outState.ammoMagCapacity << ", oneHanded=" << (outState.isOneHandedWeapon ? 1 : 0)
             << ", reload=" << (outState.isReloadingOrForcedAnim ? 1 : 0)
+            << ", pid=\"" << effectiveAssetName << "\""
+            << ", optics=" << (outState.hasMagnifiedRifleScope ? "SCOPE" : (outState.isTrenchPeriscopeOrBinoculars ? (outState.isElevatedTrenchPeriscope ? "PERISCOPE" : "BINOC") : "IRON"))
+            << "(st=" << outState.opticalSightType << ",fov=" << std::setprecision(1) << outState.opticalZoomFovDeg << ",mag=" << outState.opticalMagnification << "x)"
             << ", shootSpaceCW=0x" << std::hex << ptrs.clientWeapon
             << ", rayOk=" << std::dec << (g_rayCaster.verified ? 1 : 0)
             << ", solHook=" << (g_solShadowInstalled.load(std::memory_order_relaxed) ? 1 : 0)
@@ -9309,6 +10295,10 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
             g_lastMountedRayDist = 60.0f;
             g_prevMountedCwcTicks = 0;
             g_mountedSeatLiveness = FrostbiteWeaponBridge::MountedSeatLivenessState{};
+            const bool isUavOrProjectileCamera = (camDetails.activeCameraInfoDataRva == kInfoRvaUavCamera);
+            StepMortarShellCameraAndBlinkState(
+                g_mortarRuntime, 0, false, false, XMFLOAT3{}, XMFLOAT3{}, 0.0f, input.deltaTimeSeconds, isUavOrProjectileCamera);
+            outState.mortarBlinkFadeAlpha = g_mortarRuntime.blinkFadeAlpha;
             g_grenadeHmdAimTimerSec = 0.0f;
             g_infantryRecoil = InfantryRecoilSpringState{};
             {
@@ -9379,7 +10369,13 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
             outState.ammoMagCapacity = mounted.magCapacity;
         }
 
-        // 4-1. HUD 策略：开放照门炮手位隐藏原版全屏 2D HUD；光学瞄具/潜望镜开镜或 X 查看时显示原版 HUD 光学分划
+        const bool isDeployedMortar = IsDeployedMortarMetadata(
+            mounted.vehTypeStr.c_str(),
+            mounted.vehNameSid.c_str(),
+            mounted.activeWeaponDmgName.c_str());
+        outState.inDeployedMortar = isDeployedMortar;
+
+        // 4-1. HUD 策略：开放照门炮手位隐藏原版全屏 2D HUD（支援兵迫击炮单独放行 4 项 Minimap 供 3D 悬空战术地图重投影！）
         const bool hideHudMounted = ShouldHideVanillaHud(
             input.vrActive,
             effectiveCamKind,
@@ -9389,7 +10385,7 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
             true,
             outState.mountedOpticalScopeActive);
         if (hideHudMounted) {
-            outState.vanillaHudHidden = SetVanillaHudDrawEnable(false);
+            outState.vanillaHudHidden = SetVanillaHudDrawEnable(false, isDeployedMortar);
         } else {
             RestoreVanillaHudDrawEnable();
             outState.vanillaHudHidden = false;
@@ -9531,6 +10527,62 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
         } else {
             m_prevMountedWeaponPtr = 0;
             m_prevMountedOverheat  = 0.0f;
+        }
+
+        // 4-4b. Wave 11 / 11.1: 支援兵迫击炮第一人称跪姿公转眼位与空中炮弹跟随镜头虹膜过渡状态机
+        const bool isUavOrProjectileCamera = (camDetails.activeCameraInfoDataRva == kInfoRvaUavCamera);
+        if (isDeployedMortar) {
+            const XMFLOAT3 incomingCamPos = hasEffectiveIncomingCam
+                ? XMFLOAT3(effectiveIncomingCamMat._41, effectiveIncomingCamMat._42, effectiveIncomingCamMat._43)
+                : outState.mountAnchorWorldPos;
+            XMFLOAT3 mortarGroundBasePos = incomingCamPos;
+            if (mounted.hasVehicleHullTransform) {
+                mortarGroundBasePos = XMFLOAT3(
+                    mounted.vehicleHullTransform._41,
+                    mounted.vehicleHullTransform._42,
+                    mounted.vehicleHullTransform._43);
+            } else if (mounted.hasMountBase) {
+                mortarGroundBasePos = XMFLOAT3(
+                    mounted.mountBaseTransform._41,
+                    mounted.mountBaseTransform._42,
+                    mounted.mountBaseTransform._43);
+            } else {
+                mortarGroundBasePos.y -= 1.45f;
+            }
+            const float mortarLiveYawRad = hasEffectiveIncomingCam
+                ? extractCamHorizYaw(effectiveIncomingCamMat)
+                : (mounted.hasVehicleHullTransform
+                    ? extractFbLinHorizYaw(mounted.vehicleHullTransform)
+                    : g_mortarRuntime.baseYawRad);
+
+            StepMortarShellCameraAndBlinkState(
+                g_mortarRuntime,
+                mounted.entryComp,
+                true,
+                outState.firedShotThisTick,
+                incomingCamPos,
+                mortarGroundBasePos,
+                mortarLiveYawRad,
+                input.deltaTimeSeconds,
+                isUavOrProjectileCamera);
+
+            outState.inMortarShellCamera     = g_mortarRuntime.inShellCamera;
+            outState.hasMortar1pAnchor       = g_mortarRuntime.latchedAnchor;
+            outState.mortarTubeBaseWorldPos  = g_mortarRuntime.baseWorldPos;
+            outState.mortar1pBaseYawRad      = g_mortarRuntime.baseYawRad;
+            outState.mortar1pEyeWorldPos     = ComputeMortar1pKneelingEyePos(
+                g_mortarRuntime.baseWorldPos, g_mortarRuntime.baseYawRad);
+            outState.mortarBlinkFadeAlpha    = g_mortarRuntime.blinkFadeAlpha;
+
+            if (!outState.inMortarShellCamera && outState.hasMortar1pAnchor) {
+                outState.hasMountHullTransform = true;
+                outState.mountHullYawRad       = outState.mortar1pBaseYawRad;
+                outState.mountAnchorWorldPos   = outState.mortar1pEyeWorldPos;
+            }
+        } else {
+            StepMortarShellCameraAndBlinkState(
+                g_mortarRuntime, 0, false, false, XMFLOAT3{}, XMFLOAT3{}, 0.0f, input.deltaTimeSeconds, isUavOrProjectileCamera);
+            outState.mortarBlinkFadeAlpha = g_mortarRuntime.blinkFadeAlpha;
         }
 
         // 4-5. 挂载 Shadow VTable #5 (ClientWeaponComponent::vt[44]) 并驱动炮塔瞄准
@@ -9764,8 +10816,11 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
         mSnap.muzzleDirF    = muzzleDir;
         PublishSimMountedWeapon(mSnap);
 
-        // 4-5b. Wave 4.2 炮手身体隐藏（隐藏躯干/头颈/双腿，保留原生双臂握持铲形握把；走离炮座 > 0.48m 自动收束双臂）
-        if (input.hide1pTorsoMesh && mounted.soldierEntity && (mounted.ant1Entity || mounted.ant3Entity)) {
+        // 4-5b. Wave 4.2 / 11.1 炮手身体隐藏（固定机枪保留双臂贴合铲形握把，走离 > 0.48m 收束双臂；支援兵迫击炮 100% 隐藏全骨含双臂！）
+        if ((input.hide1pTorsoMesh || outState.inDeployedMortar) &&
+            mounted.soldierEntity &&
+            (mounted.ant1Entity || mounted.ant3Entity))
+        {
             EnsureMountedGunnerBodyBound(
                 mounted.soldierEntity,
                 mounted.ant1Entity,
@@ -9779,9 +10834,11 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
                 EnsureAnt3Sub50ShadowVTable(g_cachedImgBase, mounted.ant3Entity);
             }
 
-            const XMFLOAT3 seatAnchorPos = hasEffectiveIncomingCam
-                ? XMFLOAT3(effectiveIncomingCamMat._41, effectiveIncomingCamMat._42, effectiveIncomingCamMat._43)
-                : (outState.hasMountHullTransform ? outState.mountAnchorWorldPos : hmdPosF);
+            const XMFLOAT3 seatAnchorPos = (outState.inDeployedMortar && !outState.inMortarShellCamera && outState.hasMortar1pAnchor)
+                ? outState.mortar1pEyeWorldPos
+                : (hasEffectiveIncomingCam
+                    ? XMFLOAT3(effectiveIncomingCamMat._41, effectiveIncomingCamMat._42, effectiveIncomingCamMat._43)
+                    : (outState.hasMountHullTransform ? outState.mountAnchorWorldPos : hmdPosF));
             g_mountedArmsWalkedAway = ComputeMountedWalkAwayHideArms(
                 hmdPosF, seatAnchorPos, g_mountedArmsWalkedAway, 0.48f, 0.40f);
 
@@ -9793,7 +10850,8 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
             SimMountedBodySnapshot mBodySnap{};
             mBodySnap.active = true;
             mBodySnap.hideBody = true;
-            mBodySnap.hideArmsWalkedAway = g_mountedArmsWalkedAway;
+            mBodySnap.hideAllBonesIncludingArms = outState.inDeployedMortar;
+            mBodySnap.hideArmsWalkedAway = outState.inDeployedMortar ? true : g_mountedArmsWalkedAway;
             mBodySnap.soldierPtr = mounted.soldierEntity;
             mBodySnap.ant1EntityPtr = mounted.ant1Entity;
             mBodySnap.ant3EntityPtr = mounted.ant3Entity;
@@ -9927,6 +10985,17 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
     m_prevMountedWeaponPtr = 0;
 
     const float dtClamped = std::clamp(input.deltaTimeSeconds, 0.001f, 0.05f);
+    StepMortarShellCameraAndBlinkState(
+        g_mortarRuntime,
+        0,
+        false,
+        false,
+        XMFLOAT3{},
+        XMFLOAT3{},
+        0.0f,
+        dtClamped,
+        camDetails.activeCameraInfoDataRva == kInfoRvaUavCamera);
+    outState.mortarBlinkFadeAlpha = g_mortarRuntime.blinkFadeAlpha;
 
     // Wave 5: 胸口快捷投雷 / 手持手雷期间开启 0.70s 视线中心投掷方向锁定窗口
     if (input.grenadeQuickThrowTriggered || outState.animBaseSet == 2 /*wabsHgr*/) {
@@ -10159,6 +11228,14 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
     XMStoreFloat3(&hmdPosF, hmdMat.r[3]);
 
     // 6. 物理射线检测（由仿真线程 TID_Sim 执行以拥有 Havok TLS 与 16B 对齐，无锁读取最新结果）
+    // Wave 11: 战壕潜望镜开启时，将 500m 测距/索敌射线起点垂直抬高 +0.38m 至顶部棱镜（保持手持 1P 模型位置不变！）
+    const bool liftPeriscopePrism =
+        outState.isTrenchPeriscopeOrBinoculars &&
+        outState.isElevatedTrenchPeriscope &&
+        input.elevatedPeriscopeActive;
+    const float prismLiftY = liftPeriscopePrism ? std::clamp(input.elevatedPeriscopeLiftMeters, 0.0f, 0.65f) : 0.0f;
+    const XMFLOAT3 rayQueryOriginF(gripOriginF.x, gripOriginF.y + prismLiftY, gripOriginF.z);
+
     const float effectiveBarrelLen = outState.isOneHandedWeapon
         ? (std::min)(input.barrelLengthMeters, 0.26f)
         : (input.barrelLengthMeters > 0.1f ? input.barrelLengthMeters : 0.65f);
@@ -10168,9 +11245,9 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
 
     float rayHitDist = kDefaultReticleDistanceMeters;
     XMFLOAT3 rayHitPt{
-        gripOriginF.x + muzzleDirF.x * kDefaultReticleDistanceMeters,
-        gripOriginF.y + muzzleDirF.y * kDefaultReticleDistanceMeters,
-        gripOriginF.z + muzzleDirF.z * kDefaultReticleDistanceMeters
+        rayQueryOriginF.x + muzzleDirF.x * kDefaultReticleDistanceMeters,
+        rayQueryOriginF.y + muzzleDirF.y * kDefaultReticleDistanceMeters,
+        rayQueryOriginF.z + muzzleDirF.z * kDefaultReticleDistanceMeters
     };
     bool hasRayHit = false;
     if (haveSimRay && simRay.rayCasterReady && simRay.hasMuzzleHit && input.isRightHandTracked) {
@@ -10182,13 +11259,15 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
     if (hasRayHit) {
         outState.hasReticleHit = true;
         outState.reticleHitDistance = std::clamp(rayHitDist, 0.10f, kMaxReticleRaycastMeters);
-        // Wave 5: 始终沿本帧叠加后坐力后的实时枪口射线投影 3D 纯白圆圈准星，与上跳枪管 90Hz 零延迟 1:1 同步！
+        // Wave 5 / 11: 沿本帧实时枪口/潜望棱镜射线投影 3D 准星与测距落点
         outState.reticleWorldPoint = XMFLOAT3(
-            gripOriginF.x + muzzleDirF.x * outState.reticleHitDistance,
-            gripOriginF.y + muzzleDirF.y * outState.reticleHitDistance,
-            gripOriginF.z + muzzleDirF.z * outState.reticleHitDistance);
+            rayQueryOriginF.x + muzzleDirF.x * outState.reticleHitDistance,
+            rayQueryOriginF.y + muzzleDirF.y * outState.reticleHitDistance,
+            rayQueryOriginF.z + muzzleDirF.z * outState.reticleHitDistance);
 
-        const float pushback = ComputeBarrelWallPushback(effectiveBarrelLen, rayHitDist, true, 0.04f);
+        const float pushback = outState.isTrenchPeriscopeOrBinoculars
+            ? 0.0f
+            : ComputeBarrelWallPushback(effectiveBarrelLen, rayHitDist, true, 0.04f);
         outState.barrelWallPushbackMeters = pushback;
         outState.barrelBlockedByWall = (pushback > 0.005f);
         outState.wallBumpHapticTriggered = (outState.barrelBlockedByWall && !m_wasBarrelBlocked);
@@ -10210,23 +11289,26 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
         XMStoreFloat3(&gripOriginF, gripPos);
     }
 
-    // 计算最终有效枪口起点（若碰墙，严格钳制在墙面之前，杜绝穿墙射击）
-    const float safeMuzzleAdvance = outState.barrelBlockedByWall
-        ? (std::max)(0.0f, rayHitDist - 0.05f - outState.barrelWallPushbackMeters)
-        : effectiveBarrelLen;
+    // 计算最终有效枪口起点（若碰墙，严格钳制在墙面之前，杜绝穿墙射击；潜望镜附加顶部棱镜高度偏置）
+    const float safeMuzzleAdvance = outState.isTrenchPeriscopeOrBinoculars
+        ? 0.18f
+        : (outState.barrelBlockedByWall
+            ? (std::max)(0.0f, rayHitDist - 0.05f - outState.barrelWallPushbackMeters)
+            : effectiveBarrelLen);
     outState.muzzleOriginWorld = XMFLOAT3(
         gripOriginF.x + muzzleDirF.x * safeMuzzleAdvance,
-        gripOriginF.y + muzzleDirF.y * safeMuzzleAdvance,
+        gripOriginF.y + prismLiftY + muzzleDirF.y * safeMuzzleAdvance,
         gripOriginF.z + muzzleDirF.z * safeMuzzleAdvance);
     outState.muzzleDirectionWorld = muzzleDirF;
     XMStoreFloat4x4(&outState.effectiveWeaponWorldMatrix, weaponWorldMat);
 
-    // 6b. 头部探身入墙射线结果（来自 TID_Sim，平滑渐黑不推相机防晕 A11）
+    // 6b. 头部探身入墙射线结果（来自 TID_Sim，平滑渐黑不推相机防晕 A11，与迫击炮跟弹眨眼黑度取极大值）
     if (haveSimRay && simRay.rayCasterReady && simRay.hasHeadWallHit && simRay.headWallChestToHmd > 0.05f) {
         constexpr float kHeadFadeStartMargin = 0.14f;
         constexpr float kHeadFullBlackMargin = 0.03f;
-        outState.headWallFadeAlpha = ComputeHeadWallFadeAlpha(
+        const float wallAlpha = ComputeHeadWallFadeAlpha(
             simRay.headWallChestToHmd, simRay.headWallHitDist, true, kHeadFadeStartMargin, kHeadFullBlackMargin);
+        outState.headWallFadeAlpha = (std::max)(outState.headWallFadeAlpha, wallAlpha);
     }
 
     // 7. 寒霜底层弹道解耦、禁用开镜 FOV 缩放、剥离头显相机后坐力与 6DoF 武器/左手 IK 写入
@@ -10312,8 +11394,10 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
         SafeWriteByte(ptrs.gunSwayData + kOffGunSwayCameraRecoilWhenZoomed, 0);
 
         if (g_extraOverrides.gunSwaySaved && g_extraOverrides.gunSwayPtr == ptrs.gunSwayData) {
-            // Wave 5: 双手握持 -> 原版 RMB ADS (Zoom) 散布与后坐力；单手握持 -> 原封不动恢复原版 NoZoom 散布与后坐力！
-            const bool useVanillaZoomAds = input.isTwoHandedGripping;
+            // Wave 5 / 11: 双手握持或高倍光学狙击镜开镜 -> 原版 RMB ADS (Zoom) 精准散布与后坐力；单手腰射 -> 原版 NoZoom 散布与后坐力！
+            const bool useVanillaZoomAds =
+                input.isTwoHandedGripping ||
+                (outState.hasMagnifiedRifleScope && input.infantryOpticalScopeActive);
             const int desiredMode = useVanillaZoomAds ? 1 : 2;
             if (g_extraOverrides.lastSwayMode != desiredMode) {
                 if (useVanillaZoomAds) {
@@ -10458,6 +11542,12 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
 
     const float hmdHorizYawRad = ComputeFrostbiteHorizontalYawFromHmd(input.hmdWorldMatrix);
     const XMFLOAT4X4 fbWeaponMat = ConvertOpenXrToFrostbiteWeaponMatrix(outState.effectiveWeaponWorldMatrix);
+    // Wave 11.3: U_TrPeriscope / 望远镜的 Wep_Root(+Z) 原生指向目镜（与枪械 +Z=枪口 相差 180°），
+    //   仅翻转 1P 视觉与骨骼矩阵 fbVisualWeaponMat 绕局部 +Y 旋转 180°（纠正手腕外翻 180° 与目镜/物镜前后倒置），
+    //   同时保持 fbMuzzleMat / m_shootSpace 前向不变以确保索敌射线与光学相机朝正前方观察！
+    const XMFLOAT4X4 fbVisualWeaponMat = outState.isTrenchPeriscopeOrBinoculars
+        ? FlipFrostbiteWeaponMatrixYaw180(fbWeaponMat)
+        : fbWeaponMat;
     XMFLOAT4X4 fbMuzzleMat = fbWeaponMat;
     fbMuzzleMat._41 = outState.muzzleOriginWorld.x;
     fbMuzzleMat._42 = outState.muzzleOriginWorld.y;
@@ -10470,7 +11560,9 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
     XMFLOAT3 simMuzzleDirF    = muzzleDirF;
     XMFLOAT3 simMuzzleOriginF = outState.muzzleOriginWorld;
     XMFLOAT4X4 simFbMuzzleMat = fbMuzzleMat;
-    float simAimHorizYawRad   = hmdHorizYawRad;
+    float simAimHorizYawRad   = (outState.isTrenchPeriscopeOrBinoculars && input.infantryOpticalScopeActive)
+        ? ComputeFrostbiteHorizontalYawFromHmd(outState.effectiveWeaponWorldMatrix)
+        : hmdHorizYawRad;
     float simAimPitchDirY     = muzzleDirF.y;
     const bool pickupPreAlignActive =
         !grenadeHmdAimActive &&
@@ -10525,9 +11617,10 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
         snap.isReloading             = outState.isReloadingOrForcedAnim;
         snap.hide1pTorsoMesh         = input.hide1pTorsoMesh;
         snap.enable1pArmIk           = input.enable1pArmIk;
-        snap.isTwoHandedGripping     = input.isTwoHandedGripping;
-        snap.isLeftHandTracked       = input.isLeftHandTracked;
-        snap.ikCrossfadeAlpha        = g_ikCrossfadeAlpha;
+        snap.isTwoHandedGripping              = input.isTwoHandedGripping;
+        snap.isLeftHandTracked                = input.isLeftHandTracked;
+        snap.isTrenchPeriscopeOrBinoculars    = outState.isTrenchPeriscopeOrBinoculars;
+        snap.ikCrossfadeAlpha                 = g_ikCrossfadeAlpha;
         snap.clientGameContext       = ptrs.clientGameContext;
         snap.soldierPtr              = ptrs.soldier;
         snap.swcPtr                  = ptrs.weaponsComp;
@@ -10542,10 +11635,10 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
         snap.hmdWorldMat             = input.hmdWorldMatrix;
         snap.effectiveWeaponWorldMat = outState.effectiveWeaponWorldMatrix;
         snap.leftHandWorldMat        = input.leftHandWorldMatrix;
-        snap.fbWeaponMat             = fbWeaponMat;
+        snap.fbWeaponMat             = fbVisualWeaponMat;
         snap.fbMuzzleMat             = simFbMuzzleMat;
         snap.hmdPosF                 = hmdPosF;
-        snap.gripOriginF             = gripOriginF;
+        snap.gripOriginF             = XMFLOAT3(gripOriginF.x, gripOriginF.y + prismLiftY, gripOriginF.z);
         snap.muzzleDirF              = simMuzzleDirF;
         snap.muzzleOriginF           = simMuzzleOriginF;
         snap.foregripAnchorF         = outState.foregripAnchorWorld;
@@ -10568,7 +11661,7 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
             if (SafeReadMem(ptrs.weaponsComp + kOffWeaponTransformInSwc, &curWp, sizeof(curWp)) &&
                 IsOrthonormalLinearTransformNear(curWp, hmdPosF, 4.0f))
             {
-                WriteLinearTransformSafe(ptrs.weaponsComp + kOffWeaponTransformInSwc, fbWeaponMat);
+                WriteLinearTransformSafe(ptrs.weaponsComp + kOffWeaponTransformInSwc, fbVisualWeaponMat);
             }
         }
 
@@ -10593,7 +11686,7 @@ void FrostbiteWeaponBridge::OnSimulationOrRenderTick(const WeaponBridgeInput& in
             if (SafeReadMem(ptrs.ant1AnchorObj + 0x0B0, &curAnc, sizeof(curAnc)) &&
                 IsOrthonormalLinearTransformNear(curAnc, hmdPosF, 4.0f))
             {
-                WriteLinearTransformSafe(ptrs.ant1AnchorObj + 0x0B0, fbWeaponMat);
+                WriteLinearTransformSafe(ptrs.ant1AnchorObj + 0x0B0, fbVisualWeaponMat);
             }
         }
 

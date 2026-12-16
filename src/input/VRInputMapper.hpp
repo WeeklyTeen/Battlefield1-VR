@@ -113,6 +113,16 @@ struct VRInputFrameInput {
     // Used to eliminate vertical double-dip during physical squat crouching.
     bool hasGameEyeHeight = false;
     float gameEyeHeightMeters = 1.56f;
+
+    // Wave 11: Magnified Sniper Scope & Trench Periscope / Binoculars context
+    bool hasMagnifiedRifleScope = false;
+    bool isTrenchPeriscopeOrBinoculars = false;
+    bool isElevatedTrenchPeriscope = false;
+    float opticalMagnification = 1.0f;
+    bool isWeaponReloading = false;
+    bool hasStereoEyePoses = false;
+    XrVector3f leftEyeStagePos{ 0.0f, 1.65f, 0.0f };
+    XrVector3f rightEyeStagePos{ 0.0f, 1.65f, 0.0f };
 };
 
 /**
@@ -170,6 +180,11 @@ struct VRInputFrameOutput {
     bool worldPickupHoldActive = false;  // Wave 5.1: Free Left Grip or Right Grip held >= 0.25s in WorldPointing -> hold weapon pickup (X / R + E)
     uint8_t worldPickupPreAlignHand = 0; // Wave 5.2: 0=None, 1=Right, 2=Left (0.00s immediate WorldPointing grip pre-alignment)
 
+    // ---- Wave 11: Single-Eye Sniper Scope & Dual-Eye Trench Periscope / Binoculars ----
+    uint8_t infantryOpticalEyeMask = 0;  // 0=None, 1=Left Eye, 2=Right Eye, 3=Both Eyes (Periscope/Binoculars)
+    uint8_t dominantAimingEyeIndex = 1;  // 0=Left Eye, 1=Right Eye
+    bool sniperBreathHoldActive = false; // Auto in-process LeftShift breath control while stationary & scoped
+
     // ---- Discrete Edge-Triggered Actions & Recommended Haptics ----
     std::vector<GameplayAction> triggeredActions;
     std::vector<xr::WeaponHapticKind> hapticEvents;
@@ -191,6 +206,7 @@ public:
     static constexpr float kTriggerPressThreshold = 0.45f;
     static constexpr float kTriggerReleaseThreshold = 0.30f;
     static constexpr float kStickZoneAxisThreshold = 0.55f;
+    static constexpr float kStickZoneResetThreshold = 0.25f;
     static constexpr float kSnapTurnEngageThreshold = 0.65f;
     static constexpr float kSnapTurnResetThreshold = 0.35f;
     static constexpr float kSpotEngageThreshold = 0.65f;
@@ -350,6 +366,9 @@ private:
     float m_rightGripHeldSeconds = 0.0f;
     bool m_rightGripVehicleExitTriggered = false;
     bool m_rightGripStartedInFaceMask = false;
+    bool m_rightGripStartedInChest = false;
+    bool m_rightChestStickLatched = false;
+    bool m_rightChestGadgetSelected = false;
     bool m_rightGripStartedInWorld = false;
     bool m_rightPickupHapticFired = false;
     bool m_leftGripDown = false;
@@ -385,6 +404,12 @@ private:
     bool m_isPhysicalCrouching = false;
     bool m_buttonCrouchActive = false;
     bool m_buttonProneActive = false;
+
+    // Wave 11: Single-eye Sniper Scope & Dual-eye Trench Periscope hysteresis state
+    bool m_sniperScopeActive = false;
+    bool m_periscopeScopeActive = false;
+    uint8_t m_lastAimingEyeIdx = 1;
+    float m_periscopeSpotCooldownSec = 0.0f;
 };
 
 } // namespace bf1vr::input
