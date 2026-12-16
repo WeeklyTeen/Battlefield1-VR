@@ -19,20 +19,31 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use windows::core::BOOL;
+use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W, TH32CS_SNAPMODULE,
     TH32CS_SNAPMODULE32,
 };
-use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
-use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+use windows::Win32::System::Threading::{
+    OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_TERMINATE,
 };
-use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
+use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, SW_HIDE,
+};
+use winreg::enums::{
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, KEY_WRITE,
+};
 use winreg::RegKey;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+pub const ORIGIN_CLIENT_PATH_SUBKEY: &str = r"SOFTWARE\WOW6432Node\Origin";
+pub const ORIGIN_CLIENT_PATH_VALUE_NAME: &str = "ClientPath";
+pub const ORIGIN_BYPASS_CLIENT_PATH: &str = r"C:\Windows\System32\sdiagnhost.exe";
 
 pub const OFFLINE_MP_ZIP_SIZE: u64 = 909_699_125;
 pub const OFFLINE_MP_ZIP_SHA256: &str =
@@ -96,6 +107,7 @@ const OFFLINE_BASE_FILES: &[&str] = &[
     "2042LSX.dll",
     "navigation.bf1pack",
     "dbdata.dll",
+    "_FUCK_EA_App.reg",
 ];
 
 const ENHANCED_TUNING_FILES: &[&str] = &[
@@ -1063,6 +1075,143 @@ pub fn is_whitelisted_409_process_name(name: &str) -> bool {
     RESIDUAL_409_WHITELIST.contains(&lower.as_str())
 }
 
+pub fn is_origin_client_path_bypassed(val: Option<&str>) -> bool {
+    val.map(|s| {
+        s.trim()
+            .trim_matches('"')
+            .eq_ignore_ascii_case(ORIGIN_BYPASS_CLIENT_PATH)
+    })
+    .unwrap_or(false)
+}
+
+pub fn read_origin_client_path() -> Option<String> {
+    let key = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(ORIGIN_CLIENT_PATH_SUBKEY, KEY_READ | KEY_WOW64_64KEY)
+        .ok()?;
+    let val: String = key.get_value(ORIGIN_CLIENT_PATH_VALUE_NAME).ok()?;
+    let trimmed = val.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+pub fn origin_client_path_backup_file() -> PathBuf {
+    launcher_data_dir().join("origin_client_path_backup.txt")
+}
+
+pub fn backup_origin_client_path_if_needed(backup_path: &Path, current: Option<&str>) {
+    let Some(cur) = current.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if is_origin_client_path_bypassed(Some(cur)) {
+        return;
+    }
+    if backup_path.is_file() {
+        return;
+    }
+    if let Some(parent) = backup_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(backup_path, format!("{cur}\n"));
+}
+
+fn run_elevated_reg_set_origin_client_path() -> Result<(), String> {
+    let params = format!(
+        "add \"HKLM\\{ORIGIN_CLIENT_PATH_SUBKEY}\" /v {ORIGIN_CLIENT_PATH_VALUE_NAME} /t REG_SZ /d \"{ORIGIN_BYPASS_CLIENT_PATH}\" /f"
+    );
+    let mut params_wide: Vec<u16> = params.encode_utf16().collect();
+    params_wide.push(0);
+
+    unsafe {
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS,
+            lpVerb: w!("runas"),
+            lpFile: w!("reg.exe"),
+            lpParameters: PCWSTR(params_wide.as_ptr()),
+            nShow: SW_HIDE.0,
+            ..Default::default()
+        };
+        if let Err(e) = ShellExecuteExW(&mut sei) {
+            return Err(format!("ShellExecuteExW(runas reg.exe) 失败: {e}"));
+        }
+        if !sei.hProcess.is_invalid() {
+            let _ = WaitForSingleObject(sei.hProcess, 30_000);
+            let _ = CloseHandle(sei.hProcess);
+        }
+    }
+    Ok(())
+}
+
+pub fn ensure_origin_client_path_bypass() -> Result<(), String> {
+    let current = read_origin_client_path();
+    if is_origin_client_path_bypassed(current.as_deref()) {
+        append_deploy_log(
+            "INFO",
+            "OriginBypass",
+            "ClientPath already set to sdiagnhost.exe",
+        );
+        return Ok(());
+    }
+
+    let cur_desc = current.as_deref().unwrap_or("<unset>");
+    append_deploy_log(
+        "INFO",
+        "OriginBypass",
+        &format!("Current HKLM\\{ORIGIN_CLIENT_PATH_SUBKEY}\\ClientPath = {cur_desc}; applying sdiagnhost.exe bypass"),
+    );
+
+    let backup_file = origin_client_path_backup_file();
+    backup_origin_client_path_if_needed(&backup_file, current.as_deref());
+
+    // 1. Try direct HKLM write first (succeeds immediately if launcher is elevated)
+    let direct_ok = match RegKey::predef(HKEY_LOCAL_MACHINE)
+        .create_subkey_with_flags(ORIGIN_CLIENT_PATH_SUBKEY, KEY_WRITE | KEY_WOW64_64KEY)
+    {
+        Ok((key, _)) => key
+            .set_value(ORIGIN_CLIENT_PATH_VALUE_NAME, &ORIGIN_BYPASS_CLIENT_PATH)
+            .is_ok(),
+        Err(_) => false,
+    };
+
+    if direct_ok && is_origin_client_path_bypassed(read_origin_client_path().as_deref()) {
+        append_deploy_log(
+            "INFO",
+            "OriginBypass",
+            "Directly updated HKLM Origin ClientPath -> sdiagnhost.exe",
+        );
+        return Ok(());
+    }
+
+    // 2. Elevate via UAC ShellExecuteExW("runas", "reg.exe", ...) and wait up to 30s
+    if let Err(e) = run_elevated_reg_set_origin_client_path() {
+        append_deploy_log("WARN", "OriginBypass", &e);
+    }
+
+    let after = read_origin_client_path();
+    if is_origin_client_path_bypassed(after.as_deref()) {
+        append_deploy_log(
+            "INFO",
+            "OriginBypass",
+            "Elevated reg.exe succeeded: HKLM Origin ClientPath -> sdiagnhost.exe",
+        );
+        return Ok(());
+    }
+
+    let msg = "启动离线战局需要写入防 EA App 劫持注册表项（HKLM\\SOFTWARE\\WOW6432Node\\Origin\\ClientPath -> sdiagnhost.exe），请在弹出的系统管理员权限确认框点击「是」，否则 BF1OFFLINE.exe 会被 EA App 拦截并自动退出。".to_string();
+    append_deploy_log(
+        "ERROR",
+        "OriginBypass",
+        &format!(
+            "Origin ClientPath bypass failed or UAC cancelled (current={})",
+            after.as_deref().unwrap_or("<unset>")
+        ),
+    );
+    Err(msg)
+}
+
 pub fn diagnose_409_in_dir(sandbox_dir: Option<&Path>) -> OfflineMp409Report {
     let mut residual_processes: Vec<ResidualProcessInfo> =
         find_running_pids_by_names(RESIDUAL_409_WHITELIST)
@@ -1079,9 +1228,17 @@ pub fn diagnose_409_in_dir(sandbox_dir: Option<&Path>) -> OfflineMp409Report {
         .map(|m| (true, m.len()))
         .unwrap_or((false, 0));
 
-    let has_conflict = !residual_processes.is_empty() || port30721_occupied;
+    let origin_client_path = read_origin_client_path();
+    let origin_hijack_risk = origin_client_path
+        .as_deref()
+        .is_some_and(|p| !is_origin_client_path_bypassed(Some(p)));
+
+    let has_conflict = !residual_processes.is_empty() || port30721_occupied || origin_hijack_risk;
     let summary = if has_conflict {
         let mut parts = Vec::new();
+        if origin_hijack_risk {
+            parts.push("Origin ClientPath 仍指向 EA App（需写入 sdiagnhost.exe 防劫持）".to_string());
+        }
         if !residual_processes.is_empty() {
             parts.push(format!("发现 {} 个残留 EA/离线进程", residual_processes.len()));
         }
@@ -1091,11 +1248,11 @@ pub fn diagnose_409_in_dir(sandbox_dir: Option<&Path>) -> OfflineMp409Report {
         if license_cache_exists {
             parts.push("存在 license_cache.txt".to_string());
         }
-        format!("检测到潜在 409 冲突：{}。", parts.join("，"))
+        format!("检测到潜在 409 / EA App 劫持冲突：{}。", parts.join("，"))
     } else if license_cache_exists {
-        "进程与 30721 端口正常（存在 license_cache.txt，若登录报 409 可点击一键修复清理）。".to_string()
+        "进程、30721 端口与 Origin 防劫持项均正常（存在 license_cache.txt，若登录报 409 可点击一键修复清理）。".to_string()
     } else {
-        "未发现 409 冲突项，环境正常。".to_string()
+        "未发现 409 或 EA App 劫持冲突，环境正常。".to_string()
     };
 
     OfflineMp409Report {
@@ -1147,10 +1304,12 @@ pub fn fix_409_in_dir(sandbox_dir: Option<&Path>) -> Result<OfflineMp409Report, 
         let _ = backup_and_clear_license_cache(dir)?;
     }
 
+    ensure_origin_client_path_bypass()?;
+
     std::thread::sleep(Duration::from_millis(350));
     let mut report = diagnose_409_in_dir(sandbox_dir);
     if !report.has_conflict {
-        report.summary = "409 冲突修复完成（已清理白名单残留进程并备份重置 license_cache.txt）。".to_string();
+        report.summary = "409 与 EA App 劫持修复完成（已清理残留进程、重置 license_cache.txt 并写入 sdiagnhost.exe 防劫持注册表项）。".to_string();
     }
     Ok(report)
 }
@@ -2518,8 +2677,20 @@ pub fn launch_offline_mp_vr_now() -> Result<OfflineMpStatus, String> {
         return Err(cred_err);
     }
 
-    // Pre-Launch Guard (b): Silently terminate residual EA background processes while keeping license_cache.txt intact
-    let _ = cleanup_residual_ea_processes_before_launch();
+    // Pre-Launch Guard (b): Ensure HKLM\SOFTWARE\WOW6432Node\Origin\ClientPath == sdiagnhost.exe
+    // so Core\Activation64.dll does NOT spawn EADesktop.exe and abort BF1OFFLINE.exe!
+    ensure_origin_client_path_bypass()?;
+
+    // Pre-Launch Guard (c): Only clean residual EA processes if TCP port 30721 is actually occupied!
+    // Never unconditionally kill EADesktop.exe on normal launch when port 30721 is free.
+    if is_port_30721_occupied() {
+        append_deploy_log(
+            "WARN",
+            "PreLaunch409",
+            "TCP port 30721 is occupied before launch; cleaning residual EA processes",
+        );
+        let _ = cleanup_residual_ea_processes_before_launch();
+    }
 
     // Purge stale dead-PID state files before launching BF1OFFLINE.exe
     let _ = purge_stale_pid_state_files(&ext_dir, &[]);
@@ -2542,13 +2713,14 @@ pub fn launch_offline_mp_vr_now() -> Result<OfflineMpStatus, String> {
         "INFO",
         "Launch",
         &format!(
-            "Spawning {} (ai_mode={})",
+            "Spawning {} (ai_mode={}, flags=DETACHED_PROCESS|CREATE_NEW_PROCESS_GROUP)",
             offline_exe.display(),
             settings.ai_mode
         ),
     );
     Command::new(&offline_exe)
         .current_dir(&launch_dir)
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
         .spawn()
         .map_err(|e| {
             let msg = format!("启动 BF1OFFLINE.exe 失败: {e}");
@@ -3136,6 +3308,47 @@ mod tests {
         assert!(!logged.contains("NeverLeakThis99"));
         assert!(logged.contains("<EMAIL>@example.com"));
         assert!(logged.contains("EA_password=<REDACTED>"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn origin_client_path_bypass_helper_and_reg_zero_residue_parity() {
+        assert!(is_origin_client_path_bypassed(Some(
+            r"C:\Windows\System32\sdiagnhost.exe"
+        )));
+        assert!(is_origin_client_path_bypassed(Some(
+            r#" "c:\windows\system32\SDIAGNHOST.EXE" "#
+        )));
+        assert!(!is_origin_client_path_bypassed(Some(
+            r"C:\Program Files\Electronic Arts\EA Desktop\EA Desktop\EADesktop.exe"
+        )));
+        assert!(!is_origin_client_path_bypassed(None));
+        assert!(!is_origin_client_path_bypassed(Some("")));
+
+        // Backup helper saves original EA path once and never overwrites with sdiagnhost.exe
+        let dir = make_temp_dir("origin_bak");
+        let bak_file = dir.join("origin_client_path_backup.txt");
+        backup_origin_client_path_if_needed(&bak_file, Some(ORIGIN_BYPASS_CLIENT_PATH));
+        assert!(!bak_file.exists());
+
+        let orig_ea = r"C:\Program Files\Electronic Arts\EA Desktop\EA Desktop\EADesktop.exe";
+        backup_origin_client_path_if_needed(&bak_file, Some(orig_ea));
+        assert_eq!(fs::read_to_string(&bak_file).unwrap().trim(), orig_ea);
+
+        backup_origin_client_path_if_needed(&bak_file, Some(r"D:\Other\Origin.exe"));
+        assert_eq!(fs::read_to_string(&bak_file).unwrap().trim(), orig_ea);
+
+        // Verify _FUCK_EA_App.reg is deployed in OFFLINE_BASE_FILES AND stripped by Zero-Residue cleanup/purity audit
+        assert!(OFFLINE_BASE_FILES.contains(&"_FUCK_EA_App.reg"));
+        let game = dir.join("Battlefield 1");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join("bf1.exe"), b"VANILLA").unwrap();
+        fs::write(game.join("_FUCK_EA_App.reg"), b"REGEDIT4").unwrap();
+        assert!(!audit_vanilla_purity(&game).unwrap().is_empty());
+        cleanup_offline_mp_residue_preserving_config(&game, None).unwrap();
+        assert!(!game.join("_FUCK_EA_App.reg").exists());
+        assert!(audit_vanilla_purity(&game).unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

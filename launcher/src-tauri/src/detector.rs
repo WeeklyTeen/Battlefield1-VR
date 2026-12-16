@@ -1605,6 +1605,12 @@ pub fn build_redacted_diagnostic_bundle_text(
     }
 
     raw.push_str("\n[6. OFFLINE MP SANDBOX INTEGRITY]\n");
+    let origin_cp = crate::offline_mp::read_origin_client_path();
+    let origin_bypassed = crate::offline_mp::is_origin_client_path_bypassed(origin_cp.as_deref());
+    raw.push_str(&format!(
+        "Origin ClientPath: {} (bypassed={origin_bypassed})\n",
+        origin_cp.as_deref().unwrap_or("<unset>")
+    ));
     let sandbox_opt = game_dir.and_then(resolve_active_vr_sandbox_dir);
     if let Some(sandbox) = sandbox_opt.as_deref() {
         raw.push_str(&format!("Sandbox: {}\n", sandbox.display()));
