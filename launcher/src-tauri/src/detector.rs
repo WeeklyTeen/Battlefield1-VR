@@ -641,27 +641,31 @@ pub fn discover_payload_paths_in(base_dir: &Path) -> Option<PayloadPaths> {
     })
 }
 
+pub fn is_standalone_vr_or_offline_sandbox(dir: &Path) -> bool {
+    dir.is_dir()
+        && !is_reparse_point(dir)
+        && !dir.join("EAAntiCheat.GameServiceLauncher.exe").exists()
+        && (is_legacy_vr_dir(dir)
+            || dir.join("BF1OFFLINE.exe").is_file()
+            || dir.join("dxgi.dll").is_file())
+}
+
 pub fn resolve_active_vr_sandbox_dir(game_dir: &Path) -> Option<PathBuf> {
+    // 1. Active NTFS Junction always resolves to its real VR sandbox target
     if let Some(target) = resolve_junction_target(game_dir) {
         if target.is_dir() {
             return Some(target);
         }
     }
+    // 2. If game_dir itself is a standalone EAAC-free VR/offline sandbox, prefer it over any stray unmounted _VR sibling
+    if is_standalone_vr_or_offline_sandbox(game_dir) {
+        return Some(game_dir.to_path_buf());
+    }
+    // 3. Otherwise (e.g. VanillaOnline with EAAC), resolve to sibling Battlefield 1_VR if present
     if let Some(vr_dir) = sibling_vr_dir(game_dir) {
         if vr_dir.is_dir() {
             return Some(vr_dir);
         }
-    }
-    // NEVER return a live EAAC Vanilla Online directory as a VR sandbox!
-    // Only accept a non-junction game_dir directly if it is genuinely an EAAC-free standalone VR/offline sandbox.
-    if game_dir.is_dir()
-        && !is_reparse_point(game_dir)
-        && !game_dir.join("EAAntiCheat.GameServiceLauncher.exe").exists()
-        && (is_legacy_vr_dir(game_dir)
-            || game_dir.join("BF1OFFLINE.exe").is_file()
-            || game_dir.join("dxgi.dll").is_file())
-    {
-        return Some(game_dir.to_path_buf());
     }
     None
 }
@@ -1970,6 +1974,16 @@ EA_password=TopSecretPassword99!
         // Re-adding EAAC blocks it again immediately!
         fs::write(vanilla.join("EAAntiCheat.GameServiceLauncher.exe"), b"EAAC").unwrap();
         assert!(resolve_active_vr_sandbox_dir(&vanilla).is_none());
+
+        // When a sibling _VR dir exists:
+        // - VanillaOnline with EAAC resolves to sibling _VR
+        // - Standalone EAAC-free VR/offline dir prefers itself over a stray unmounted _VR sibling!
+        let sibling_vr = root.join("Battlefield 1_VR");
+        fs::create_dir_all(&sibling_vr).unwrap();
+        assert_eq!(resolve_active_vr_sandbox_dir(&vanilla), Some(sibling_vr.clone()));
+
+        fs::remove_file(vanilla.join("EAAntiCheat.GameServiceLauncher.exe")).unwrap();
+        assert_eq!(resolve_active_vr_sandbox_dir(&vanilla), Some(vanilla.clone()));
 
         let _ = fs::remove_dir_all(&root);
     }

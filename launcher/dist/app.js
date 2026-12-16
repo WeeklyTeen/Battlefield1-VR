@@ -170,6 +170,7 @@
     offlineSettings: { ...DEFAULT_OFFLINE_SETTINGS },
     offlineLoaded: false,
     offlineDirty: false,
+    accountDirty: false,
     offlinePollTimer: null,
     offlinePollInFlight: false,
     prevDownloadState: 'idle',
@@ -876,11 +877,11 @@
     els.valAiEngineMode.textContent = activeAiMode === 'OFFLINE_AI_READY' ? '强化双大脑 AI' : '纯净原版 bf1bot';
     updateSegmentedGroup(els.ctrlAiEngineMode, activeAiMode, disabledAll || Boolean(st.bf1OfflineRunning));
 
-    // Account inputs (never overwrite user edits while focused)
-    if (document.activeElement !== els.ctrlEaEmail) {
+    // Account inputs (never overwrite unsaved user typing during polling, focus, or button clicks)
+    if (!state.accountDirty && document.activeElement !== els.ctrlEaEmail) {
       els.ctrlEaEmail.value = acc.eaEmail || '';
     }
-    if (document.activeElement !== els.ctrlPlayerName) {
+    if (!state.accountDirty && document.activeElement !== els.ctrlPlayerName) {
       els.ctrlPlayerName.value = acc.playerName || '';
     }
     els.ctrlEaPassword.placeholder = acc.hasPassword
@@ -1263,7 +1264,17 @@
       state.offlineStatus = { ...DEFAULT_OFFLINE_STATUS, ...status };
       state.prevDownloadState = state.offlineStatus.downloadState;
       state.prevMonitorState = state.offlineStatus.aiMonitorState;
-      state.offlineAccount = { ...DEFAULT_OFFLINE_ACCOUNT, ...account };
+      if (!state.accountDirty) {
+        state.offlineAccount = { ...DEFAULT_OFFLINE_ACCOUNT, ...account };
+        state.accountDirty = false;
+      } else {
+        state.offlineAccount = {
+          ...DEFAULT_OFFLINE_ACCOUNT,
+          ...account,
+          eaEmail: state.offlineAccount.eaEmail,
+          playerName: state.offlineAccount.playerName,
+        };
+      }
       state.offlineSettings = { ...DEFAULT_OFFLINE_SETTINGS, ...settings };
       if (state.offlineStatus.aiMode === 'OFFLINE_AI_READY' || state.offlineStatus.aiMode === 'VANILLA_BF1BOT') {
         state.offlineSettings.aiMode = state.offlineStatus.aiMode;
@@ -1295,6 +1306,7 @@
         };
         state.configLoaded = false;
         state.offlineLoaded = false;
+        state.accountDirty = false;
         refreshDoctorReport(false);
       } else {
         state.launchNotice = null;
@@ -1379,6 +1391,7 @@
         };
         state.configLoaded = false;
         state.offlineLoaded = false;
+        state.accountDirty = false;
         refreshDoctorReport(false);
       } catch (err) {
         state.launchNotice = { tone: 'err', text: formatError(err) };
@@ -1578,20 +1591,38 @@
     if (state.busy) {
       return;
     }
+    // Capture live DOM input values FIRST before setting busy or re-rendering panels!
+    const rawEmail = els.ctrlEaEmail.value.trim();
+    const rawPassword = els.ctrlEaPassword.value;
+    const rawPlayerName = els.ctrlPlayerName.value.trim();
+
+    if (!rawEmail) {
+      state.offlineNotice = { tone: 'err', text: '请先填写 EA 账号邮箱后再点击保存账号。' };
+      renderOfflinePanel();
+      return;
+    }
+    if (rawPassword.length === 0 && !state.offlineAccount.hasPassword) {
+      state.offlineNotice = { tone: 'err', text: '首次配置离线账号请填写 EA 账号密码后再点击保存账号。' };
+      renderOfflinePanel();
+      return;
+    }
+
+    state.offlineAccount.eaEmail = rawEmail;
+    state.offlineAccount.playerName = rawPlayerName;
+    const payload = {
+      eaEmail: rawEmail,
+      eaPassword: rawPassword.length > 0 ? rawPassword : null,
+      playerName: rawPlayerName,
+    };
+
     state.busy = true;
     state.offlineNotice = { tone: 'neutral', text: '正在保存本地离线账号至 config.txt…' };
     renderAllPanels();
 
-    const rawPassword = els.ctrlEaPassword.value;
-    const payload = {
-      eaEmail: els.ctrlEaEmail.value.trim(),
-      eaPassword: rawPassword.length > 0 ? rawPassword : null,
-      playerName: els.ctrlPlayerName.value.trim(),
-    };
-
     try {
       const saved = await invokeCommand('save_offline_mp_account', { account: payload });
       state.offlineAccount = { ...DEFAULT_OFFLINE_ACCOUNT, ...saved };
+      state.accountDirty = false;
       els.ctrlEaPassword.value = '';
       state.offlineNotice = {
         tone: 'ok',
@@ -1701,11 +1732,19 @@
     if (state.busy) {
       return;
     }
+    // Sync live numeric/text inputs from DOM BEFORE disabling/rendering panels!
+    state.offlineSettings.botCount = clampInt(els.ctrlBotCount.value, 1, 255, state.offlineSettings.botCount);
+    state.offlineSettings.aimErrorPercent = clampInt(els.ctrlAimError.value, 0, 100, state.offlineSettings.aimErrorPercent);
+    state.offlineSettings.shotgunReactionMs = clampInt(els.ctrlShotgunReactionMs.value, 0, 2000, state.offlineSettings.shotgunReactionMs);
+    state.offlineSettings.fixedAaPauseTicks = clampInt(els.ctrlFixedAaPauseTicks.value, 0, 16, state.offlineSettings.fixedAaPauseTicks);
+    state.offlineSettings.humanVehGraceSec = clampInt(els.ctrlVehicleGraceSec.value, 0, 120, state.offlineSettings.humanVehGraceSec);
+    state.offlineSettings.bannedWeapons = els.ctrlBannedWeapons.value;
+    const payload = buildOfflineSettingsPayload();
+
     state.busy = true;
     state.offlineNotice = { tone: 'neutral', text: '正在保存离线战局与双大脑 AI 参数…' };
     renderAllPanels();
 
-    const payload = buildOfflineSettingsPayload();
     try {
       const res = await invokeCommand('save_offline_mp_settings', {
         settings: payload,
@@ -1782,10 +1821,6 @@
     if (state.busy) {
       return;
     }
-    state.busy = true;
-    state.settingsNotice = { tone: 'neutral', text: '正在保存配置至 bf1vr.ini…' };
-    renderAllPanels();
-
     const payload = {
       snapTurnDegrees: Number(state.config.snapTurnDegrees),
       enableDynamic3DReticle: Boolean(state.config.enableDynamic3DReticle),
@@ -1796,6 +1831,10 @@
       resolutionScale: Number(state.config.resolutionScale),
       openxrRuntime: String(state.config.openxrRuntime || 'auto'),
     };
+
+    state.busy = true;
+    state.settingsNotice = { tone: 'neutral', text: '正在保存配置至 bf1vr.ini…' };
+    renderAllPanels();
 
     try {
       const saved = await invokeCommand('save_vr_config', { config: payload });
@@ -1881,6 +1920,23 @@
     });
 
     // Offline tab: Account & 409
+    els.ctrlEaEmail.addEventListener('input', () => {
+      state.offlineAccount.eaEmail = els.ctrlEaEmail.value;
+      state.accountDirty = true;
+      state.offlineNotice = null;
+      setNotice(els.offlineNotice, null);
+    });
+    els.ctrlPlayerName.addEventListener('input', () => {
+      state.offlineAccount.playerName = els.ctrlPlayerName.value;
+      state.accountDirty = true;
+      state.offlineNotice = null;
+      setNotice(els.offlineNotice, null);
+    });
+    els.ctrlEaPassword.addEventListener('input', () => {
+      state.accountDirty = true;
+      state.offlineNotice = null;
+      setNotice(els.offlineNotice, null);
+    });
     els.btnSaveAccount.addEventListener('click', handleSaveAccount);
     els.btnDiagnose409.addEventListener('click', handleDiagnose409);
     els.btnFix409.addEventListener('click', handleFix409);
@@ -1904,6 +1960,12 @@
       state.offlineNotice = null;
       setNotice(els.offlineNotice, null);
     });
+    els.ctrlBotCount.addEventListener('input', () => {
+      const v = clampInt(els.ctrlBotCount.value, 1, 255, 63);
+      state.offlineSettings.botCount = v;
+      els.ctrlBotCountRange.value = String(v);
+      state.offlineDirty = true;
+    });
     els.ctrlBotCount.addEventListener('change', () => {
       const v = clampInt(els.ctrlBotCount.value, 1, 255, 63);
       state.offlineSettings.botCount = v;
@@ -1919,6 +1981,12 @@
       state.offlineDirty = true;
       state.offlineNotice = null;
       setNotice(els.offlineNotice, null);
+    });
+    els.ctrlAimError.addEventListener('input', () => {
+      const v = clampInt(els.ctrlAimError.value, 0, 100, 0);
+      state.offlineSettings.aimErrorPercent = v;
+      els.ctrlAimErrorRange.value = String(v);
+      state.offlineDirty = true;
     });
     els.ctrlAimError.addEventListener('change', () => {
       const v = clampInt(els.ctrlAimError.value, 0, 100, 0);
@@ -1957,6 +2025,11 @@
     bindOfflineToggle(els.ctrlSmokeSight, 'smokeSight');
     bindOfflineToggle(els.ctrlPerfSilent, 'perfSilentLog');
 
+    els.ctrlShotgunReactionMs.addEventListener('input', () => {
+      const v = clampInt(els.ctrlShotgunReactionMs.value, 0, 2000, 250);
+      state.offlineSettings.shotgunReactionMs = v;
+      state.offlineDirty = true;
+    });
     els.ctrlShotgunReactionMs.addEventListener('change', () => {
       const v = clampInt(els.ctrlShotgunReactionMs.value, 0, 2000, 250);
       state.offlineSettings.shotgunReactionMs = v;
@@ -2002,6 +2075,11 @@
       state.offlineDirty = true;
     });
 
+    els.ctrlFixedAaPauseTicks.addEventListener('input', () => {
+      const v = clampInt(els.ctrlFixedAaPauseTicks.value, 0, 16, 0);
+      state.offlineSettings.fixedAaPauseTicks = v;
+      state.offlineDirty = true;
+    });
     els.ctrlFixedAaPauseTicks.addEventListener('change', () => {
       const v = clampInt(els.ctrlFixedAaPauseTicks.value, 0, 16, 0);
       state.offlineSettings.fixedAaPauseTicks = v;
@@ -2009,6 +2087,11 @@
       state.offlineDirty = true;
     });
 
+    els.ctrlVehicleGraceSec.addEventListener('input', () => {
+      const v = clampInt(els.ctrlVehicleGraceSec.value, 0, 120, 30);
+      state.offlineSettings.humanVehGraceSec = v;
+      state.offlineDirty = true;
+    });
     els.ctrlVehicleGraceSec.addEventListener('change', () => {
       const v = clampInt(els.ctrlVehicleGraceSec.value, 0, 120, 30);
       state.offlineSettings.humanVehGraceSec = v;

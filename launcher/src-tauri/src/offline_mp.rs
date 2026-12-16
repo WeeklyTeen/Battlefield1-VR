@@ -700,13 +700,27 @@ pub fn save_offline_account_to_file(
     input: &OfflineMpAccountInput,
     mirror_to_backup: bool,
 ) -> Result<OfflineMpAccount, String> {
+    let trimmed_email = input.ea_email.trim();
+    if trimmed_email.is_empty() {
+        return Err("请填写 EA 账号邮箱后再点击保存账号。".to_string());
+    }
+
+    let existing_acct = read_offline_account_from_file(cfg_path);
+    let has_new_password = input
+        .ea_password
+        .as_deref()
+        .is_some_and(|pw| !pw.is_empty());
+    if !existing_acct.has_password && !has_new_password {
+        return Err("首次配置离线账号请填写 EA 账号密码后再点击保存账号。".to_string());
+    }
+
     if let Some(parent) = cfg_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("无法访问离线配置目录: {e}"))?;
     }
     let existing = fs::read_to_string(cfg_path).ok();
 
     let mut updates: Vec<(&str, &str, String)> = vec![
-        ("EA", "EA_email", input.ea_email.trim().to_string()),
+        ("EA", "EA_email", trimmed_email.to_string()),
         ("Player", "Name", input.player_name.trim().to_string()),
     ];
     if let Some(pw) = &input.ea_password {
@@ -1255,20 +1269,44 @@ pub fn purge_stale_pid_state_files(ext_dir: &Path, live_pids: &[u32]) -> usize {
 }
 
 pub fn check_offline_launch_credentials(sandbox_dir: &Path) -> Result<(), String> {
+    let acct = read_offline_account_in_dir(sandbox_dir);
+    let has_email = !acct.ea_email.trim().is_empty();
+    let has_password = acct.has_password;
+
+    if has_email && has_password {
+        return Ok(());
+    }
+
     let license_ok = fs::metadata(sandbox_dir.join("license_cache.txt"))
         .map(|m| m.is_file() && m.len() > 0)
         .unwrap_or(false);
     if license_ok {
         return Ok(());
     }
-    let acct = read_offline_account_in_dir(sandbox_dir);
-    if !acct.ea_email.trim().is_empty() && acct.has_password {
+
+    let db_ok = fs::metadata(sandbox_dir.join("BF1Offline.db"))
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false);
+    if db_ok && (has_email || has_password) {
         return Ok(());
     }
-    Err(
-        "尚未配置离线登录凭证（无有效 license_cache.txt，且 config.txt 未填写完整的 EA 账号邮箱与密码）。请先在「本地离线账号与 409 排障」填写并保存账号后再启动。"
-            .to_string(),
-    )
+
+    if has_password && !has_email {
+        Err(
+            "当前 config.txt 已保存密码，但「EA 账号邮箱」为空。请在「本地离线账号与 409 排障」补填 EA 邮箱并点击「保存账号」后再启动。"
+                .to_string(),
+        )
+    } else if has_email && !has_password {
+        Err(
+            "当前 config.txt 已填写邮箱，但尚未保存「EA 账号密码」。请填写密码并点击「保存账号」后再启动。"
+                .to_string(),
+        )
+    } else {
+        Err(
+            "尚未配置离线登录凭证。请先在「本地离线账号与 409 排障」填写 EA 账号邮箱与密码并点击「保存账号」后再启动。"
+                .to_string(),
+        )
+    }
 }
 
 pub fn cleanup_residual_ea_processes_before_launch() -> Vec<(String, u32)> {
@@ -3026,18 +3064,57 @@ mod tests {
     #[test]
     fn prelaunch_credentials_guard_and_deploy_log_redaction() {
         let dir = make_temp_dir("prelaunch_guard");
-        // Empty sandbox -> blocked!
-        assert!(check_offline_launch_credentials(&dir).is_err());
+        // Empty sandbox -> blocked with missing-both message!
+        let err_empty = check_offline_launch_credentials(&dir).unwrap_err();
+        assert!(err_empty.contains("尚未配置离线登录凭证"));
 
-        // Email without password -> still blocked!
+        // Save account validation rejects empty email and missing initial password!
+        let err_no_email = save_offline_account_in_dir(
+            &dir,
+            &OfflineMpAccountInput {
+                ea_email: "   ".to_string(),
+                ea_password: Some("Secret123!".to_string()),
+                player_name: "Pilot".to_string(),
+            },
+        )
+        .unwrap_err();
+        assert!(err_no_email.contains("请填写 EA 账号邮箱"));
+
+        let err_no_pw = save_offline_account_in_dir(
+            &dir,
+            &OfflineMpAccountInput {
+                ea_email: "pilot@example.com".to_string(),
+                ea_password: None,
+                player_name: "Pilot".to_string(),
+            },
+        )
+        .unwrap_err();
+        assert!(err_no_pw.contains("请填写 EA 账号密码"));
+
+        // Email without password -> blocked with exact missing-password message!
         fs::write(dir.join("config.txt"), "[EA]\nEA_email=a@b.com\nEA_password=\n").unwrap();
+        let err_missing_pw = check_offline_launch_credentials(&dir).unwrap_err();
+        assert!(err_missing_pw.contains("尚未保存「EA 账号密码」"));
+
+        // Password without email -> blocked with exact missing-email message!
+        fs::write(dir.join("config.txt"), "[EA]\nEA_email=\nEA_password=OnlyPw!\n").unwrap();
+        let err_missing_email = check_offline_launch_credentials(&dir).unwrap_err();
+        assert!(err_missing_email.contains("已保存密码，但「EA 账号邮箱」为空"));
+
+        // Non-empty BF1Offline.db with password (or email) present -> allowed!
+        fs::write(dir.join("BF1Offline.db"), b"SQLITE_DATA").unwrap();
+        assert!(check_offline_launch_credentials(&dir).is_ok());
+
+        // Non-empty BF1Offline.db with NEITHER email nor password -> still blocked!
+        fs::remove_file(dir.join("config.txt")).unwrap();
         assert!(check_offline_launch_credentials(&dir).is_err());
+        fs::remove_file(dir.join("BF1Offline.db")).unwrap();
 
         // Non-empty license_cache.txt -> allowed!
         fs::write(dir.join("license_cache.txt"), b"CACHED_TOKEN").unwrap();
         assert!(check_offline_launch_credentials(&dir).is_ok());
 
-        // Remove license_cache.txt, add valid password -> allowed!
+        // Remove license_cache.txt, add valid email + password -> allowed!
         fs::remove_file(dir.join("license_cache.txt")).unwrap();
         fs::write(
             dir.join("config.txt"),
