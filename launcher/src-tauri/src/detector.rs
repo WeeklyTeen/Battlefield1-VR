@@ -5,7 +5,8 @@ use crate::installer::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,10 +15,13 @@ use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
-use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY};
+use winreg::enums::{
+    HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY,
+    KEY_WOW64_64KEY,
+};
 use winreg::RegKey;
 
-pub const LAUNCHER_VERSION: &str = "0.0.4-beta1";
+pub const LAUNCHER_VERSION: &str = "0.0.4-beta2";
 pub const LEGACY_BF1_EXE_SIZE: u64 = 208_568_744;
 pub const LEGACY_BF1_EXE_SHA256: &str =
     "85AB9372867DA52E0E490E315499A2B06281CB0A9B524C50CAE0BA41D59139AA";
@@ -670,12 +674,525 @@ pub fn resolve_active_vr_sandbox_dir(game_dir: &Path) -> Option<PathBuf> {
     None
 }
 
+pub const EA_DESKTOP_LSX_PORTS: &[u16] = &[3216, 3217];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EaAppExecutables {
+    pub launcher_exe: Option<PathBuf>,
+    pub desktop_exe: Option<PathBuf>,
+}
+
+impl EaAppExecutables {
+    pub fn preferred_launch_exe(&self) -> Option<&PathBuf> {
+        self.launcher_exe.as_ref().or(self.desktop_exe.as_ref())
+    }
+
+    pub fn fallback_desktop_exe(&self) -> Option<&PathBuf> {
+        let desktop = self.desktop_exe.as_ref()?;
+        if let Some(pref) = self.preferred_launch_exe() {
+            if pref
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&desktop.to_string_lossy())
+            {
+                return None;
+            }
+        }
+        Some(desktop)
+    }
+
+    pub fn is_installed(&self) -> bool {
+        self.preferred_launch_exe().is_some()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EaSessionAuthState {
+    #[default]
+    Unknown,
+    AwaitingAuth,
+    Authenticated,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EaAppReadinessSnapshot {
+    pub ea_desktop_pids: Vec<u32>,
+    pub ea_launcher_running: bool,
+    pub ea_launch_helper_running: bool,
+    pub ea_cef_running: bool,
+    pub lsx_port_ready: bool,
+    pub any_ea_desktop_listener_ready: bool,
+    pub session_auth_state: EaSessionAuthState,
+}
+
+impl EaAppReadinessSnapshot {
+    pub fn is_ea_desktop_running(&self) -> bool {
+        !self.ea_desktop_pids.is_empty()
+    }
+
+    pub fn is_any_ea_bootstrapper_running(&self) -> bool {
+        self.ea_launcher_running || self.ea_launch_helper_running
+    }
+}
+
+pub fn parse_command_executable_path(cmd: &str) -> Option<PathBuf> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let candidate = rest[..end].trim();
+        if !candidate.is_empty() {
+            return Some(PathBuf::from(candidate));
+        }
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(exe_idx) = lower.find(".exe") {
+        let end = exe_idx + 4;
+        let candidate = trimmed[..end].trim();
+        if !candidate.is_empty() {
+            return Some(PathBuf::from(candidate));
+        }
+    }
+    let first = trimmed.split_whitespace().next()?.trim();
+    if first.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(first))
+    }
+}
+
+pub fn is_valid_ea_app_executable_candidate(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    if lower == "sdiagnhost.exe" || !lower.ends_with(".exe") {
+        return false;
+    }
+    true
+}
+
+fn record_ea_candidate_path(result: &mut EaAppExecutables, candidate: &Path) {
+    if !is_valid_ea_app_executable_candidate(candidate) || !candidate.is_file() {
+        return;
+    }
+    let clean = strip_verbatim_prefix(candidate);
+    let lower_name = clean
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if lower_name == "ealauncher.exe" && result.launcher_exe.is_none() {
+        result.launcher_exe = Some(clean.clone());
+    } else if lower_name == "eadesktop.exe" && result.desktop_exe.is_none() {
+        result.desktop_exe = Some(clean.clone());
+    }
+
+    if let Some(parent) = clean.parent() {
+        record_ea_candidate_dir(result, parent);
+    }
+}
+
+fn record_ea_candidate_dir(result: &mut EaAppExecutables, dir: &Path) {
+    if !dir.is_dir() {
+        return;
+    }
+    for sub in [dir.to_path_buf(), dir.join("EA Desktop")] {
+        if result.launcher_exe.is_none() {
+            let p = sub.join("EALauncher.exe");
+            if p.is_file() {
+                result.launcher_exe = Some(strip_verbatim_prefix(&p));
+            }
+        }
+        if result.desktop_exe.is_none() {
+            let p = sub.join("EADesktop.exe");
+            if p.is_file() {
+                result.desktop_exe = Some(strip_verbatim_prefix(&p));
+            }
+        }
+    }
+}
+
+pub fn discover_ea_app_executables() -> EaAppExecutables {
+    let mut found = EaAppExecutables::default();
+
+    // 1. Official EA Desktop registry keys (64-bit & WOW6432Node)
+    for subkey in [
+        r"SOFTWARE\Electronic Arts\EA Desktop",
+        r"SOFTWARE\WOW6432Node\Electronic Arts\EA Desktop",
+    ] {
+        for value_name in [
+            "LauncherAppPath",
+            "DesktopAppPath",
+            "ClientPath",
+            "EaConnectLink2EAAppPath",
+            "EaSteam2EAAppPath",
+        ] {
+            if let Some(raw) = read_registry_string(HKEY_LOCAL_MACHINE, subkey, value_name) {
+                record_ea_candidate_path(&mut found, Path::new(&raw));
+            }
+        }
+        if let Some(loc) = read_registry_string(HKEY_LOCAL_MACHINE, subkey, "InstallLocation") {
+            record_ea_candidate_dir(&mut found, Path::new(&loc));
+        }
+        if found.launcher_exe.is_some() && found.desktop_exe.is_some() {
+            return found;
+        }
+    }
+
+    // 2. Protocol handler commands (origin2:// and link2ea://)
+    for (root, subkey) in [
+        (HKEY_CLASSES_ROOT, r"origin2\shell\open\command"),
+        (HKEY_CLASSES_ROOT, r"link2ea\shell\open\command"),
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Classes\origin2\shell\open\command"),
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Classes\link2ea\shell\open\command"),
+    ] {
+        if let Some(cmd) = read_registry_string(root, subkey, "") {
+            if let Some(exe) = parse_command_executable_path(&cmd) {
+                record_ea_candidate_path(&mut found, &exe);
+            }
+        }
+        if found.launcher_exe.is_some() && found.desktop_exe.is_some() {
+            return found;
+        }
+    }
+
+    // 3. Preserved Origin ClientPath backup (from Offline MP bypass, ignoring sdiagnhost.exe)
+    let backup_path = launcher_data_dir().join("origin_client_path_backup.txt");
+    if let Ok(raw) = fs::read_to_string(&backup_path) {
+        let trimmed = raw.trim().trim_matches('"');
+        if !trimmed.is_empty() {
+            record_ea_candidate_path(&mut found, Path::new(trimmed));
+        }
+    }
+    if found.launcher_exe.is_some() && found.desktop_exe.is_some() {
+        return found;
+    }
+
+    // 4. Standard Windows installation paths
+    let mut std_roots: Vec<PathBuf> = Vec::new();
+    for env_key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                std_roots.push(PathBuf::from(trimmed));
+            }
+        }
+    }
+    std_roots.push(PathBuf::from(r"C:\Program Files"));
+    for root in std_roots {
+        record_ea_candidate_dir(
+            &mut found,
+            &root.join("Electronic Arts").join("EA Desktop"),
+        );
+        if found.launcher_exe.is_some() && found.desktop_exe.is_some() {
+            break;
+        }
+    }
+
+    found
+}
+
+/// Parses a Windows `MIB_TCPTABLE_OWNER_PID` byte buffer returned by `GetExtendedTcpTable`
+/// into `(local_port, owning_pid)` tuples.
+pub fn parse_extended_tcp_table_v4_listeners(buf: &[u8]) -> Vec<(u16, u32)> {
+    const ROW_SIZE: usize = 24; // 6 x DWORD (MIB_TCPROW_OWNER_PID)
+    if buf.len() < 4 {
+        return Vec::new();
+    }
+    let num_entries = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    let max_rows = (buf.len() - 4) / ROW_SIZE;
+    let count = num_entries.min(max_rows);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let base = 4 + i * ROW_SIZE;
+        let local_port_raw = u32::from_ne_bytes([
+            buf[base + 8],
+            buf[base + 9],
+            buf[base + 10],
+            buf[base + 11],
+        ]);
+        let owning_pid = u32::from_ne_bytes([
+            buf[base + 20],
+            buf[base + 21],
+            buf[base + 22],
+            buf[base + 23],
+        ]);
+        let port = u16::from_be((local_port_raw & 0xFFFF) as u16);
+        out.push((port, owning_pid));
+    }
+    out
+}
+
+/// Parses a Windows `MIB_TCP6TABLE_OWNER_PID` byte buffer returned by `GetExtendedTcpTable(AF_INET6)`
+/// into `(local_port, owning_pid)` tuples.
+pub fn parse_extended_tcp_table_v6_listeners(buf: &[u8]) -> Vec<(u16, u32)> {
+    // MIB_TCP6ROW_OWNER_PID:
+    //   ucLocalAddr[16]  (0..16)
+    //   dwLocalScopeId   (16..20)
+    //   dwLocalPort      (20..24, network byte order in low 16 bits)
+    //   ucRemoteAddr[16] (24..40)
+    //   dwRemoteScopeId  (40..44)
+    //   dwRemotePort     (44..48)
+    //   dwState          (48..52)
+    //   dwOwningPid      (52..56)
+    const ROW_SIZE: usize = 56;
+    if buf.len() < 4 {
+        return Vec::new();
+    }
+    let num_entries = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    let max_rows = (buf.len() - 4) / ROW_SIZE;
+    let count = num_entries.min(max_rows);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let base = 4 + i * ROW_SIZE;
+        let local_port_raw = u32::from_ne_bytes([
+            buf[base + 20],
+            buf[base + 21],
+            buf[base + 22],
+            buf[base + 23],
+        ]);
+        let owning_pid = u32::from_ne_bytes([
+            buf[base + 52],
+            buf[base + 53],
+            buf[base + 54],
+            buf[base + 55],
+        ]);
+        let port = u16::from_be((local_port_raw & 0xFFFF) as u16);
+        out.push((port, owning_pid));
+    }
+    out
+}
+
+fn query_extended_tcp_table_raw(af: u32) -> Option<Vec<u8>> {
+    const TCP_TABLE_OWNER_PID_LISTENER: u32 = 3;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    const NO_ERROR: u32 = 0;
+
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetExtendedTcpTable(
+            p_tcp_table: *mut u8,
+            pdw_size: *mut u32,
+            b_order: i32,
+            ul_af: u32,
+            table_class: u32,
+            reserved: u32,
+        ) -> u32;
+    }
+
+    let mut size: u32 = 0;
+    unsafe {
+        let rc = GetExtendedTcpTable(
+            core::ptr::null_mut(),
+            &mut size,
+            0,
+            af,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        );
+        if rc != ERROR_INSUFFICIENT_BUFFER || size < 4 || size > 16 * 1024 * 1024 {
+            return None;
+        }
+        // Allocate slightly larger buffer in case new sockets open between the two calls
+        let mut buf = vec![0u8; (size as usize).saturating_add(4096)];
+        let mut cap = buf.len() as u32;
+        let rc2 = GetExtendedTcpTable(
+            buf.as_mut_ptr(),
+            &mut cap,
+            0,
+            af,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        );
+        if rc2 != NO_ERROR {
+            return None;
+        }
+        let valid_len = (cap as usize).min(buf.len());
+        buf.truncate(valid_len);
+        Some(buf)
+    }
+}
+
+/// Passively queries Windows IPv4 TCP listeners (`GetExtendedTcpTable`, zero network packets sent).
+pub fn list_ipv4_tcp_listeners_with_pid() -> Vec<(u16, u32)> {
+    const AF_INET: u32 = 2;
+    query_extended_tcp_table_raw(AF_INET)
+        .map(|buf| parse_extended_tcp_table_v4_listeners(&buf))
+        .unwrap_or_default()
+}
+
+/// Passively queries Windows IPv6 TCP listeners (`GetExtendedTcpTable(AF_INET6)`, zero network packets sent).
+pub fn list_ipv6_tcp_listeners_with_pid() -> Vec<(u16, u32)> {
+    const AF_INET6: u32 = 23;
+    query_extended_tcp_table_raw(AF_INET6)
+        .map(|buf| parse_extended_tcp_table_v6_listeners(&buf))
+        .unwrap_or_default()
+}
+
+/// Passively queries BOTH IPv4 and IPv6 Windows TCP listeners (`AF_INET` + `AF_INET6`).
+pub fn list_tcp_listeners_with_pid() -> Vec<(u16, u32)> {
+    let mut out = list_ipv4_tcp_listeners_with_pid();
+    out.extend(list_ipv6_tcp_listeners_with_pid());
+    out
+}
+
+/// Parses the latest DesktopFSM authentication state for active `EADesktop.exe` PID(s)
+/// from `EADesktop.log` tail text (read-only).
+pub fn parse_ea_desktop_session_auth_from_log(
+    log_tail: &str,
+    ea_desktop_pids: &[u32],
+) -> EaSessionAuthState {
+    if ea_desktop_pids.is_empty() || log_tail.is_empty() {
+        return EaSessionAuthState::Unknown;
+    }
+
+    let mut state = EaSessionAuthState::Unknown;
+    for line in log_tail.lines() {
+        let parsed_pid = line
+            .split_once("PID:")
+            .and_then(|(_, rest)| rest.trim_start().split_whitespace().next())
+            .and_then(|tok| tok.parse::<u32>().ok());
+        let Some(pid) = parsed_pid else {
+            continue;
+        };
+        if !ea_desktop_pids.contains(&pid) {
+            continue;
+        }
+        if line.contains("DesktopFSM[shutdown]")
+            || line.contains("exiting state authenticated")
+            || line.contains("entering state shutdown")
+        {
+            state = EaSessionAuthState::AwaitingAuth;
+        } else if line.contains("DesktopFSM[authenticated]")
+            || line.contains("entering state authenticated")
+            || line.contains("EventEntitlementsLoaded")
+            || line.contains("EventReadyForExternalActions")
+        {
+            state = EaSessionAuthState::Authenticated;
+        } else if line.contains("DesktopFSM[awaitingAuthentication]")
+            || line.contains("DesktopFSM[awaitingMainAppReady]")
+            || line.contains("DesktopFSM[mainAppReady]")
+            || line.contains("entering state awaitingAuthentication")
+        {
+            state = EaSessionAuthState::AwaitingAuth;
+        }
+    }
+    state
+}
+
+pub fn probe_ea_desktop_session_auth_state(ea_desktop_pids: &[u32]) -> EaSessionAuthState {
+    if ea_desktop_pids.is_empty() {
+        return EaSessionAuthState::Unknown;
+    }
+    let Ok(local_app_data) = std::env::var("LOCALAPPDATA") else {
+        return EaSessionAuthState::Unknown;
+    };
+    let log_path = PathBuf::from(local_app_data.trim())
+        .join("Electronic Arts")
+        .join("EA Desktop")
+        .join("Logs")
+        .join("EADesktop.log");
+    let Ok(mut file) = File::open(&log_path) else {
+        return EaSessionAuthState::Unknown;
+    };
+    const MAX_TAIL_BYTES: u64 = 96 * 1024;
+    if let Ok(meta) = file.metadata() {
+        let len = meta.len();
+        if len > MAX_TAIL_BYTES {
+            let _ = file.seek(SeekFrom::Start(len - MAX_TAIL_BYTES));
+        }
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return EaSessionAuthState::Unknown;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    parse_ea_desktop_session_auth_from_log(&text, ea_desktop_pids)
+}
+
+pub fn probe_ea_app_readiness() -> EaAppReadinessSnapshot {
+    let procs = find_running_pids_by_names(&[
+        "eadesktop.exe",
+        "ealauncher.exe",
+        "ealaunchhelper.exe",
+        "eacefsubprocess.exe",
+    ]);
+
+    let mut ea_desktop_pids = Vec::new();
+    let mut ea_launcher_running = false;
+    let mut ea_launch_helper_running = false;
+    let mut ea_cef_running = false;
+
+    for (name, pid) in procs {
+        let lower = name.to_ascii_lowercase();
+        if lower == "eadesktop.exe" {
+            if !ea_desktop_pids.contains(&pid) {
+                ea_desktop_pids.push(pid);
+            }
+        } else if lower == "ealauncher.exe" {
+            ea_launcher_running = true;
+        } else if lower == "ealaunchhelper.exe" {
+            ea_launch_helper_running = true;
+        } else if lower == "eacefsubprocess.exe" {
+            ea_cef_running = true;
+        }
+    }
+
+    let mut lsx_port_ready = false;
+    let mut any_ea_desktop_listener_ready = false;
+    let mut session_auth_state = EaSessionAuthState::Unknown;
+    if !ea_desktop_pids.is_empty() {
+        for (port, pid) in list_tcp_listeners_with_pid() {
+            if ea_desktop_pids.contains(&pid) {
+                any_ea_desktop_listener_ready = true;
+                if EA_DESKTOP_LSX_PORTS.contains(&port) {
+                    lsx_port_ready = true;
+                }
+            }
+        }
+        session_auth_state = probe_ea_desktop_session_auth_state(&ea_desktop_pids);
+    }
+
+    EaAppReadinessSnapshot {
+        ea_desktop_pids,
+        ea_launcher_running,
+        ea_launch_helper_running,
+        ea_cef_running,
+        lsx_port_ready,
+        any_ea_desktop_listener_ready,
+        session_auth_state,
+    }
+}
+
+pub fn find_other_launcher_instance_pids() -> Vec<u32> {
+    let self_pid = std::process::id();
+    let mut pids: Vec<u32> = find_running_pids_by_names(&[
+        "bf1vrlauncher.exe",
+        "bf1vr-launcher.exe",
+        "bf1vrlauncher.prev.exe",
+    ])
+    .into_iter()
+    .map(|(_, pid)| pid)
+    .filter(|&pid| pid != 0 && pid != self_pid)
+    .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
 pub fn resolve_active_bf1vr_ini_path(game_dir: Option<&Path>) -> PathBuf {
     if let Some(dir) = game_dir {
         if let Some(target) = resolve_junction_target(dir) {
             if target.is_dir() {
                 return target.join("bf1vr.ini");
             }
+        }
+        if is_standalone_vr_or_offline_sandbox(dir) {
+            return dir.join("bf1vr.ini");
         }
         if let Some(vr_dir) = sibling_vr_dir(dir) {
             if vr_dir.is_dir() {
@@ -1754,6 +2271,21 @@ pub fn build_launcher_state(status_message: impl Into<String>) -> LauncherState 
     let offline_mp_running = !find_bf1_offline_pids().is_empty();
     let (offline_mp_installed, offline_mp_ai_mode) =
         crate::offline_mp::detect_offline_mp_summary(game_dir_opt.as_deref());
+    let mut status_msg = status_message.into();
+    if status_msg.is_empty() {
+        let other_launchers = find_other_launcher_instance_pids();
+        if !other_launchers.is_empty() {
+            status_msg = format!(
+                "检测到后台仍有 {} 个其他启动器窗口运行（PID: {}），建议关闭旧窗口以免操作冲突。",
+                other_launchers.len(),
+                other_launchers
+                    .iter()
+                    .map(|p| p.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+    }
 
     LauncherState {
         launcher_version: LAUNCHER_VERSION.to_string(),
@@ -1765,7 +2297,7 @@ pub fn build_launcher_state(status_message: impl Into<String>) -> LauncherState 
         openxr_ready,
         payload_ready,
         game_running,
-        status_message: status_message.into(),
+        status_message: status_msg,
         offline_mp_installed,
         offline_mp_ai_mode,
         offline_mp_running,
@@ -2082,6 +2614,165 @@ EA_password=TopSecretPassword99!
         // If EAAntiCheat.GameServiceLauncher.exe is present -> must NOT report VRReady
         fs::write(root.join("EAAntiCheat.GameServiceLauncher.exe"), b"EAAC").unwrap();
         assert_eq!(detect_install_mode(&root), "Uninstalled");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_protocol_command_and_tcp_listener_table_for_ea_app() {
+        assert_eq!(
+            parse_command_executable_path(
+                r#""C:\Program Files\Electronic Arts\EA Desktop\EA Desktop\Link2EA.exe" "%1" "%2""#
+            ),
+            Some(PathBuf::from(
+                r"C:\Program Files\Electronic Arts\EA Desktop\EA Desktop\Link2EA.exe"
+            ))
+        );
+        assert_eq!(
+            parse_command_executable_path(
+                r#"C:\Program Files\Electronic Arts\EA Desktop\EA Desktop\EALauncher.exe "%1""#
+            ),
+            Some(PathBuf::from(
+                r"C:\Program Files\Electronic Arts\EA Desktop\EA Desktop\EALauncher.exe"
+            ))
+        );
+        assert!(!is_valid_ea_app_executable_candidate(Path::new(
+            r"C:\Windows\System32\sdiagnhost.exe"
+        )));
+        assert!(is_valid_ea_app_executable_candidate(Path::new(
+            r"C:\Program Files\Electronic Arts\EA Desktop\EA Desktop\EALauncher.exe"
+        )));
+
+        // Synthetic MIB_TCPTABLE_OWNER_PID buffer with 2 rows: port 3216 (PID 4242) and port 8080 (PID 999)
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&2u32.to_ne_bytes());
+        for (port, pid) in [(3216u16, 4242u32), (8080u16, 999u32)] {
+            buf.extend_from_slice(&2u32.to_ne_bytes()); // MIB_TCP_STATE_LISTEN
+            buf.extend_from_slice(&0x0100007Fu32.to_ne_bytes()); // 127.0.0.1
+            buf.extend_from_slice(&(port.to_be() as u32).to_ne_bytes());
+            buf.extend_from_slice(&0u32.to_ne_bytes());
+            buf.extend_from_slice(&0u32.to_ne_bytes());
+            buf.extend_from_slice(&pid.to_ne_bytes());
+        }
+        let parsed = parse_extended_tcp_table_v4_listeners(&buf);
+        assert_eq!(parsed, vec![(3216, 4242), (8080, 999)]);
+
+        // Synthetic MIB_TCP6TABLE_OWNER_PID buffer (56 bytes per row): port 3216 (PID 7777) and port 3217 (PID 8888)
+        let mut buf6 = Vec::new();
+        buf6.extend_from_slice(&2u32.to_ne_bytes());
+        for (port, pid) in [(3216u16, 7777u32), (3217u16, 8888u32)] {
+            let mut row = [0u8; 56];
+            row[15] = 1; // ::1
+            row[20..24].copy_from_slice(&(port.to_be() as u32).to_ne_bytes());
+            row[48..52].copy_from_slice(&2u32.to_ne_bytes()); // MIB_TCP_STATE_LISTEN
+            row[52..56].copy_from_slice(&pid.to_ne_bytes());
+            buf6.extend_from_slice(&row);
+        }
+        let parsed6 = parse_extended_tcp_table_v6_listeners(&buf6);
+        assert_eq!(parsed6, vec![(3216, 7777), (3217, 8888)]);
+
+        // Parse DesktopFSM session auth state from EADesktop.log snippets
+        let log_authenticating = "\
+[2026-12-17T14:31:05.891Z]\tPID: 32844\tTID: 33124\tINFO\tDesktopFSM[mainAppReady]: state changed: mainAppReady -> awaitingAuthentication\n\
+[2026-12-17T14:31:05.891Z]\tPID: 32844\tTID: 33124\tINFO\tDesktopFSM[awaitingAuthentication]: entering state awaitingAuthentication\n";
+        assert_eq!(
+            parse_ea_desktop_session_auth_from_log(log_authenticating, &[32844]),
+            EaSessionAuthState::AwaitingAuth
+        );
+        assert_eq!(
+            parse_ea_desktop_session_auth_from_log(log_authenticating, &[99999]),
+            EaSessionAuthState::Unknown
+        );
+
+        let log_authenticated = format!(
+            "{log_authenticating}\
+[2026-12-17T14:31:19.026Z]\tPID: 32844\tTID: 33124\tINFO\tDesktopFSM[authenticated]: entering state authenticated\n\
+[2026-12-17T14:31:19.052Z]\tPID: 32844\tTID: 33124\tINFO\tDesktopFSM[authenticated]: dequeue event 'EventEntitlementsLoaded'\n"
+        );
+        assert_eq!(
+            parse_ea_desktop_session_auth_from_log(&log_authenticated, &[32844]),
+            EaSessionAuthState::Authenticated
+        );
+
+        // Right-aligned 3-digit & 4-digit PIDs (e.g. "PID:  3564\t", "PID:   356\t") without prefix collisions
+        let log_padded_pids = "\
+[2026-12-17T14:31:05.891Z]\tPID:  3564\tTID: 1122\tINFO\tDesktopFSM[awaitingAuthentication]: entering state awaitingAuthentication\n\
+[2026-12-17T14:31:19.026Z]\tPID:   356\tTID: 1123\tINFO\tDesktopFSM[authenticated]: entering state authenticated\n";
+        assert_eq!(
+            parse_ea_desktop_session_auth_from_log(log_padded_pids, &[3564]),
+            EaSessionAuthState::AwaitingAuth
+        );
+        assert_eq!(
+            parse_ea_desktop_session_auth_from_log(log_padded_pids, &[356]),
+            EaSessionAuthState::Authenticated
+        );
+        assert_eq!(
+            parse_ea_desktop_session_auth_from_log(log_padded_pids, &[35]),
+            EaSessionAuthState::Unknown
+        );
+
+        // Live read-only smoke check on the host OS (never fails if EA App is absent/stopped)
+        let discovered = discover_ea_app_executables();
+        if let Some(ref p) = discovered.launcher_exe {
+            assert!(p.is_file());
+            assert!(is_valid_ea_app_executable_candidate(p));
+        }
+        if let Some(ref p) = discovered.desktop_exe {
+            assert!(p.is_file());
+            assert!(is_valid_ea_app_executable_candidate(p));
+        }
+        let _listeners_v4 = list_ipv4_tcp_listeners_with_pid();
+        let _listeners_v6 = list_ipv6_tcp_listeners_with_pid();
+        let _listeners_all = list_tcp_listeners_with_pid();
+
+        // Live Windows kernel verification: bind real ephemeral IPv4 & IPv6 loopback listeners
+        // and confirm GetExtendedTcpTable (AF_INET + AF_INET6) matches (port, current_pid)!
+        let my_pid = std::process::id();
+        if let Ok(sock4) = std::net::TcpListener::bind("127.0.0.1:0") {
+            let port4 = sock4.local_addr().unwrap().port();
+            let v4 = list_ipv4_tcp_listeners_with_pid();
+            assert!(
+                v4.contains(&(port4, my_pid)),
+                "Expected IPv4 listener ({port4}, {my_pid}) in GetExtendedTcpTable(AF_INET)"
+            );
+            assert!(list_tcp_listeners_with_pid().contains(&(port4, my_pid)));
+        }
+        if let Ok(sock6) = std::net::TcpListener::bind("[::1]:0") {
+            let port6 = sock6.local_addr().unwrap().port();
+            let v6 = list_ipv6_tcp_listeners_with_pid();
+            assert!(
+                v6.contains(&(port6, my_pid)),
+                "Expected IPv6 listener ({port6}, {my_pid}) in GetExtendedTcpTable(AF_INET6)"
+            );
+            assert!(list_tcp_listeners_with_pid().contains(&(port6, my_pid)));
+        }
+
+        let snap = probe_ea_app_readiness();
+        if snap.lsx_port_ready {
+            assert!(snap.is_ea_desktop_running());
+            assert!(snap.any_ea_desktop_listener_ready);
+        }
+    }
+
+    #[test]
+    fn resolve_active_bf1vr_ini_path_supports_standalone_sandbox() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "bf1vr_ini_path_standalone_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("dxgi.dll"), b"VR_PROXY").unwrap();
+        fs::write(root.join("BF1OFFLINE.exe"), b"OFFLINE").unwrap();
+
+        assert_eq!(
+            resolve_active_bf1vr_ini_path(Some(&root)),
+            root.join("bf1vr.ini")
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

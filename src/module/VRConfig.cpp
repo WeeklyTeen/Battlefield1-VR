@@ -177,6 +177,10 @@ bool ApplyKeyValueUnsanitized(VRConfig& cfg, const std::string& rawKey, const st
         cfg.turretStickSensitivity = fVal;
         return true;
     }
+    if ((key == "tripod_aim_sensitivity" || key == "tripodaimsensitivity") && ParseFloatValue(val, fVal)) {
+        cfg.tripodAimSensitivity = fVal;
+        return true;
+    }
     if (key == "chestgrenadepulldistancemeters" && ParseFloatValue(val, fVal)) {
         cfg.chestGrenadePullDistanceMeters = fVal;
         return true;
@@ -263,6 +267,7 @@ void VRConfig::Sanitize() {
 
     mountedWeaponPitchOffsetDeg    = SanitizeFloat(mountedWeaponPitchOffsetDeg, -25.0f, -60.0f, 45.0f);
     turretStickSensitivity         = SanitizeFloat(turretStickSensitivity, 1.0f, 0.15f, 4.0f);
+    tripodAimSensitivity           = SanitizeFloat(tripodAimSensitivity, 1.0f, 0.25f, 4.00f);
     chestGrenadePullDistanceMeters = SanitizeFloat(chestGrenadePullDistanceMeters, 0.22f, 0.10f, 0.45f);
     tripodTwoHandSmoothHz          = SanitizeFloat(tripodTwoHandSmoothHz, 8.5f, 2.0f, 30.0f);
 
@@ -382,6 +387,8 @@ std::string VRConfig::SerializeToString() const {
     ss << "mountedWeaponPitchOffsetDeg = " << clean.mountedWeaponPitchOffsetDeg << "\n";
     ss << "# Right-stick sensitivity multiplier for damped tank/cannon turret seats [0.15..4.00]\n";
     ss << "turretStickSensitivity = " << clean.turretStickSensitivity << "\n";
+    ss << "# Unified sensitivity multiplier for bracket/pintle/tripod mounted weapons [0.25..4.00]\n";
+    ss << "tripod_aim_sensitivity = " << clean.tripodAimSensitivity << "\n";
     ss << "# Pull distance from chest grab point (body-local meters) to quick-throw grenade [0.10..0.45]\n";
     ss << "chestGrenadePullDistanceMeters = " << clean.chestGrenadePullDistanceMeters << "\n";
     ss << "# Low-pass smoothing cutoff (Hz) when holding BOTH spade grips on a tripod MG [2.00..30.00]\n";
@@ -526,6 +533,7 @@ bool VRConfigStore::Initialize(const std::wstring& iniPath) {
        << " gunstock=" << m_config.virtualGunstockStrength
        << " mountedPitch=" << m_config.mountedWeaponPitchOffsetDeg
        << " turretSens=" << m_config.turretStickSensitivity
+       << " tripodSens=" << m_config.tripodAimSensitivity
        << " chestPull=" << m_config.chestGrenadePullDistanceMeters
        << " tripodHz=" << m_config.tripodTwoHandSmoothHz
        << " hide1pTorso=" << (m_config.hide1pTorsoMesh ? "1" : "0")

@@ -16,6 +16,7 @@ pub struct VrUserConfig {
     pub enable_dynamic_3d_reticle: bool,
     pub enable_comfort_vignette: bool,
     pub turret_stick_sensitivity: f64,
+    pub tripod_aim_sensitivity: f64,
     pub one_handed_weight_damping: f64,
     pub weapon_aim_pitch_offset_deg: f64,
     pub resolution_scale: f64,
@@ -29,6 +30,7 @@ impl Default for VrUserConfig {
             enable_dynamic_3d_reticle: true,
             enable_comfort_vignette: true,
             turret_stick_sensitivity: 1.0,
+            tripod_aim_sensitivity: 1.0,
             one_handed_weight_damping: 1.0,
             weapon_aim_pitch_offset_deg: 0.0,
             resolution_scale: 1.0,
@@ -63,6 +65,7 @@ impl VrUserConfig {
             enable_dynamic_3d_reticle: self.enable_dynamic_3d_reticle,
             enable_comfort_vignette: self.enable_comfort_vignette,
             turret_stick_sensitivity: sanitize_f64(self.turret_stick_sensitivity, 1.0, 0.15, 4.0),
+            tripod_aim_sensitivity: sanitize_f64(self.tripod_aim_sensitivity, 1.0, 0.25, 4.00),
             one_handed_weight_damping: sanitize_f64(self.one_handed_weight_damping, 1.0, 0.0, 2.5),
             weapon_aim_pitch_offset_deg: sanitize_f64(
                 self.weapon_aim_pitch_offset_deg,
@@ -76,6 +79,23 @@ impl VrUserConfig {
     }
 }
 
+#[cfg(test)]
+pub fn launcher_data_dir() -> PathBuf {
+    use std::sync::OnceLock;
+    static TEST_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+    TEST_DATA_DIR
+        .get_or_init(|| {
+            let dir = std::env::temp_dir().join(format!(
+                "bf1vr_launcher_test_data_{}",
+                std::process::id()
+            ));
+            let _ = fs::create_dir_all(&dir);
+            dir
+        })
+        .clone()
+}
+
+#[cfg(not(test))]
 pub fn launcher_data_dir() -> PathBuf {
     if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
         let trimmed = local_app_data.trim();
@@ -148,6 +168,11 @@ pub fn parse_bf1vr_ini(content: &str) -> VrUserConfig {
             "turretsticksensitivity" => {
                 if let Ok(n) = val.parse::<f64>() {
                     cfg.turret_stick_sensitivity = n;
+                }
+            }
+            "tripod_aim_sensitivity" | "tripodaimsensitivity" => {
+                if let Ok(n) = val.parse::<f64>() {
+                    cfg.tripod_aim_sensitivity = n;
                 }
             }
             "onehandedweightdamping" => {
@@ -233,6 +258,8 @@ weaponPosOffsetForward = 0.000\n\
 mountedWeaponPitchOffsetDeg = 0.000\n\
 # Right-stick sensitivity multiplier for damped tank/cannon turret seats [0.15..4.00]\n\
 turretStickSensitivity = {:.3}\n\
+# Unified sensitivity multiplier for bracket/pintle/tripod mounted weapons [0.25..4.00]\n\
+tripod_aim_sensitivity = {:.3}\n\
 # Pull distance from chest grab point (body-local meters) to quick-throw grenade [0.10..0.45]\n\
 chestGrenadePullDistanceMeters = 0.240\n\
 # Low-pass smoothing cutoff (Hz) when holding BOTH spade grips on a tripod MG [2.00..30.00]\n\
@@ -264,6 +291,7 @@ openxrRuntime = {}\n",
         c.one_handed_weight_damping,
         c.weapon_aim_pitch_offset_deg,
         c.turret_stick_sensitivity,
+        c.tripod_aim_sensitivity,
         c.openxr_runtime,
     )
 }
@@ -279,79 +307,97 @@ pub fn update_bf1vr_ini_preserving_all(existing: Option<&str>, config: &VrUserCo
 
     let line_ending = if raw.contains("\r\n") { "\r\n" } else { "\n" };
 
-    let entries: [(&str, &str, &str, String); 8] = [
+    let entries: [(&[&str], &str, &str, String); 9] = [
         (
-            "enablecomfortvignette",
+            &["enablecomfortvignette"],
             "enableComfortVignette",
             "ComfortAndVisuals",
             if c.enable_comfort_vignette { "true" } else { "false" }.to_string(),
         ),
         (
-            "enabledynamic3dreticle",
+            &["enabledynamic3dreticle"],
             "enableDynamic3DReticle",
             "ComfortAndVisuals",
             if c.enable_dynamic_3d_reticle { "true" } else { "false" }.to_string(),
         ),
         (
-            "resolutionscale",
+            &["resolutionscale"],
             "resolutionScale",
             "ComfortAndVisuals",
             format!("{:.3}", c.resolution_scale),
         ),
         (
-            "snapturndegrees",
+            &["snapturndegrees"],
             "snapTurnDegrees",
             "LocomotionAndStance",
             format!("{:.3}", c.snap_turn_degrees),
         ),
         (
-            "onehandedweightdamping",
+            &["onehandedweightdamping"],
             "oneHandedWeightDamping",
             "ForegripAndHaptics",
             format!("{:.3}", c.one_handed_weight_damping),
         ),
         (
-            "weaponaimpitchoffsetdeg",
+            &["weaponaimpitchoffsetdeg"],
             "weaponAimPitchOffsetDeg",
             "WeaponErgonomics",
             format!("{:.3}", c.weapon_aim_pitch_offset_deg),
         ),
         (
-            "turretsticksensitivity",
+            &["turretsticksensitivity"],
             "turretStickSensitivity",
             "MountedWeaponsAndTurrets",
             format!("{:.3}", c.turret_stick_sensitivity),
         ),
         (
-            "openxrruntime",
+            &["tripod_aim_sensitivity", "tripodaimsensitivity"],
+            "tripod_aim_sensitivity",
+            "MountedWeaponsAndTurrets",
+            format!("{:.3}", c.tripod_aim_sensitivity),
+        ),
+        (
+            &["openxrruntime"],
             "openxrRuntime",
             "OpenXR",
             c.openxr_runtime.clone(),
         ),
     ];
 
-    let mut seen = [false; 8];
-    let mut lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
+    let mut seen = [false; 9];
+    let mut lines: Vec<String> = Vec::new();
 
-    for line in &mut lines {
-        let trimmed = line.trim();
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
         if trimmed.is_empty()
             || trimmed.starts_with('#')
             || trimmed.starts_with(';')
             || trimmed.starts_with('[')
         {
+            lines.push(raw_line.to_string());
             continue;
         }
         let Some((k, _)) = trimmed.split_once('=') else {
+            lines.push(raw_line.to_string());
             continue;
         };
         let key_lower = k.trim().to_ascii_lowercase();
-        for (idx, (match_key, canon_key, _, new_val)) in entries.iter().enumerate() {
-            if key_lower == *match_key {
-                *line = format!("{canon_key} = {new_val}");
-                seen[idx] = true;
+        let mut matched_idx: Option<usize> = None;
+        for (idx, (match_keys, _, _, _)) in entries.iter().enumerate() {
+            if match_keys.contains(&key_lower.as_str()) {
+                matched_idx = Some(idx);
                 break;
             }
+        }
+        if let Some(idx) = matched_idx {
+            if !seen[idx] {
+                let (_, canon_key, _, ref new_val) = entries[idx];
+                lines.push(format!("{canon_key} = {new_val}"));
+                seen[idx] = true;
+            }
+            // Drop duplicate alias lines for the same managed key so the canonical line stays authoritative.
+        } else {
+            lines.push(raw_line.to_string());
         }
     }
 
@@ -433,6 +479,10 @@ mod tests {
             Some(1.0)
         );
         assert_eq!(
+            obj.get("tripodAimSensitivity").and_then(|v| v.as_f64()),
+            Some(1.0)
+        );
+        assert_eq!(
             obj.get("oneHandedWeightDamping").and_then(|v| v.as_f64()),
             Some(1.0)
         );
@@ -461,6 +511,7 @@ mod tests {
         }"#;
         let parsed_legacy: VrUserConfig = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(parsed_legacy.snap_turn_degrees, 60.0);
+        assert_eq!(parsed_legacy.tripod_aim_sensitivity, 1.0);
         assert_eq!(parsed_legacy.resolution_scale, 1.0);
         assert_eq!(parsed_legacy.openxr_runtime, "auto");
     }
@@ -473,6 +524,7 @@ mod tests {
             enable_dynamic_3d_reticle: false,
             enable_comfort_vignette: false,
             turret_stick_sensitivity: 1.75,
+            tripod_aim_sensitivity: 1.65,
             one_handed_weight_damping: 0.45,
             weapon_aim_pitch_offset_deg: -6.5,
             resolution_scale: 0.90,
@@ -487,6 +539,7 @@ mod tests {
         assert!(updated.contains("autoSprintStickThreshold = 0.850"));
         assert!(updated.contains("foregripSnapRadiusMeters = 0.350"));
         assert!(updated.contains("virtualGunstockStrength = 0.650"));
+        assert!(updated.contains("tripod_aim_sensitivity = 1.650"));
         assert!(updated.contains("chestGrenadePullDistanceMeters = 0.240"));
         assert!(updated.contains("tripodTwoHandSmoothHz = 8.500"));
         assert!(updated.contains("hide1pTorsoMesh = true"));
@@ -509,6 +562,7 @@ mod tests {
             enable_dynamic_3d_reticle: true,
             enable_comfort_vignette: false,
             turret_stick_sensitivity: 1.25,
+            tripod_aim_sensitivity: 2.35,
             one_handed_weight_damping: 1.5,
             weapon_aim_pitch_offset_deg: 3.5,
             resolution_scale: 0.75,
@@ -517,6 +571,7 @@ mod tests {
         let out = update_bf1vr_ini_preserving_all(Some(partial), &cfg);
         assert!(out.contains("# user custom file"));
         assert!(out.contains("resolutionScale = 0.750"));
+        assert!(out.contains("tripod_aim_sensitivity = 2.350"));
         assert!(out.contains("[OpenXR]"));
         assert!(out.contains("openxrRuntime = oculus"));
         assert_eq!(parse_bf1vr_ini(&out), cfg);
@@ -551,5 +606,63 @@ openxrRuntime = unsupported_runtime
         assert_eq!(parse_bf1vr_ini(raw_bad).openxr_runtime, "auto");
         assert_eq!(normalize_openxr_runtime_setting("  SteamVR "), "steamvr");
         assert_eq!(normalize_openxr_runtime_setting("OCULUS"), "oculus");
+    }
+
+    #[test]
+    fn bf1vr_ini_clamps_tripod_aim_sensitivity_and_deduplicates_aliases() {
+        let low = parse_bf1vr_ini("[MountedWeaponsAndTurrets]\ntripod_aim_sensitivity = 0.05\n");
+        assert_eq!(low.tripod_aim_sensitivity, 0.25);
+
+        let high = parse_bf1vr_ini("[MountedWeaponsAndTurrets]\ntripod_aim_sensitivity = 9.99\n");
+        assert_eq!(high.tripod_aim_sensitivity, 4.00);
+
+        let alias = parse_bf1vr_ini("[MountedWeaponsAndTurrets]\ntripodAimSensitivity = 2.40\n");
+        assert_eq!(alias.tripod_aim_sensitivity, 2.40);
+
+        let nan_cfg = VrUserConfig {
+            tripod_aim_sensitivity: f64::NAN,
+            ..VrUserConfig::default()
+        }
+        .sanitized();
+        assert_eq!(nan_cfg.tripod_aim_sensitivity, 1.0);
+
+        let inf_cfg = VrUserConfig {
+            tripod_aim_sensitivity: f64::INFINITY,
+            ..VrUserConfig::default()
+        }
+        .sanitized();
+        assert_eq!(inf_cfg.tripod_aim_sensitivity, 1.0);
+
+        let dup_ini = "# keep me\n[MountedWeaponsAndTurrets]\ntripodAimSensitivity = 1.100\ntripod_aim_sensitivity = 1.200\nmountedWeaponPitchOffsetDeg = -25.000\n";
+        let next = VrUserConfig {
+            tripod_aim_sensitivity: 1.85,
+            ..VrUserConfig::default()
+        };
+        let rewritten = update_bf1vr_ini_preserving_all(Some(dup_ini), &next);
+        assert!(rewritten.contains("# keep me"));
+        assert!(rewritten.contains("mountedWeaponPitchOffsetDeg = -25.000"));
+        assert_eq!(rewritten.matches("tripod_aim_sensitivity =").count(), 1);
+        assert!(!rewritten.contains("tripodAimSensitivity"));
+        assert!(rewritten.contains("tripod_aim_sensitivity = 1.850"));
+    }
+
+    #[test]
+    fn test_data_dir_is_isolated_under_temp_and_never_touches_real_localappdata() {
+        let dir = launcher_data_dir();
+        let temp_root = std::env::temp_dir();
+        assert!(
+            dir.starts_with(&temp_root),
+            "Test launcher_data_dir must live under temp_dir: {}",
+            dir.display()
+        );
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let real_dir = PathBuf::from(local_app_data.trim()).join("BF1VRLauncher");
+            assert_ne!(
+                dir.to_string_lossy().to_ascii_lowercase(),
+                real_dir.to_string_lossy().to_ascii_lowercase(),
+                "Unit tests must NEVER touch real %LOCALAPPDATA%\\BF1VRLauncher"
+            );
+        }
+        assert!(dir.is_dir());
     }
 }

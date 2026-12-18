@@ -518,7 +518,7 @@ void InitializeProxy() {
     GetModuleFileNameW(nullptr, modulePath, MAX_PATH);
 
     Log("=================================================");
-    Log("[DXGI Proxy] [v0.0.4-beta1] Clean sideload proxy DLL attached (Zero-Engine-Patch Baseline)!");
+    Log("[DXGI Proxy] [v0.0.4-beta2] Clean sideload proxy DLL attached (Zero-Engine-Patch Baseline)!");
     char hostExe[MAX_PATH]{};
     WideCharToMultiByte(CP_UTF8, 0, modulePath, -1, hostExe, MAX_PATH, nullptr, nullptr);
     Log(std::string("[DXGI Proxy] Host process: ") + hostExe + " (PID: " + std::to_string(GetCurrentProcessId()) + ")");

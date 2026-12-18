@@ -46,6 +46,7 @@ struct VRConfig {
     // ---- Mounted Weapons & Vehicle Turrets ----
     float mountedWeaponPitchOffsetDeg = -25.0f; // [-60.0 .. 45.0] extra local +X pitch (deg) on top of -45 deg for controller-pointed mounted MGs
     float turretStickSensitivity = 1.0f;        // [0.15 .. 4.0] right-stick sensitivity multiplier for damped tank/cannon seats
+    float tripodAimSensitivity = 1.0f;          // [0.25 .. 4.00] unified bracket/pintle/tripod mounted weapon aiming sensitivity multiplier
     float chestGrenadePullDistanceMeters = 0.22f; // [0.10 .. 0.45] pull distance from chest grab point to trigger quick-throw grenade
     float tripodTwoHandSmoothHz = 8.5f;           // [2.0 .. 30.0] low-pass smoothing cutoff (Hz) when holding BOTH spade grips on a tripod MG
 

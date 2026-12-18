@@ -1,14 +1,16 @@
 use crate::config::launcher_data_dir;
 use crate::detector::{
-    detect_install_mode, discover_payload_paths, find_bf1_offline_pids,
-    find_running_blocking_processes, find_running_pids_by_names, is_reparse_point,
+    detect_install_mode, discover_ea_app_executables, discover_payload_paths,
+    find_bf1_offline_pids, find_running_blocking_processes, find_running_pids_by_names,
+    is_reparse_point, is_valid_ea_app_executable_candidate, probe_ea_app_readiness,
     profsave_profile_path, redact_for_current_user, resolve_active_vr_sandbox_dir,
     resolve_effective_game_dir,
 };
 use crate::installer::{
     compute_file_fingerprint, compute_file_sha256_upper, disarm_ea_igo_shared_memory_best_effort,
-    enforce_profsave_dx11, install_vr_mode_for_dir, register_vr_sandbox_dgpu_preference,
-    remount_existing_vr_sandbox, upsert_managed_user_cfg_for_host,
+    enforce_profsave_dx11, ensure_ea_app_running_and_ready, install_vr_mode_for_dir,
+    register_vr_sandbox_dgpu_preference, remount_existing_vr_sandbox,
+    upsert_managed_user_cfg_for_host,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -1117,9 +1119,9 @@ pub fn backup_origin_client_path_if_needed(backup_path: &Path, current: Option<&
     let _ = fs::write(backup_path, format!("{cur}\n"));
 }
 
-fn run_elevated_reg_set_origin_client_path() -> Result<(), String> {
+fn run_elevated_reg_set_origin_client_path_value(target_value: &str) -> Result<(), String> {
     let params = format!(
-        "add \"HKLM\\{ORIGIN_CLIENT_PATH_SUBKEY}\" /v {ORIGIN_CLIENT_PATH_VALUE_NAME} /t REG_SZ /d \"{ORIGIN_BYPASS_CLIENT_PATH}\" /f"
+        "add \"HKLM\\{ORIGIN_CLIENT_PATH_SUBKEY}\" /v {ORIGIN_CLIENT_PATH_VALUE_NAME} /t REG_SZ /d \"{target_value}\" /f"
     );
     let mut params_wide: Vec<u16> = params.encode_utf16().collect();
     params_wide.push(0);
@@ -1143,6 +1145,94 @@ fn run_elevated_reg_set_origin_client_path() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn run_elevated_reg_set_origin_client_path() -> Result<(), String> {
+    run_elevated_reg_set_origin_client_path_value(ORIGIN_BYPASS_CLIENT_PATH)
+}
+
+pub fn resolve_origin_client_path_restore_target(
+    backup_path: &Path,
+    discovered_desktop_exe: Option<&Path>,
+) -> Option<String> {
+    if let Ok(raw) = fs::read_to_string(backup_path) {
+        let trimmed = raw.trim().trim_matches('"');
+        if !trimmed.is_empty()
+            && !is_origin_client_path_bypassed(Some(trimmed))
+            && is_valid_ea_app_executable_candidate(Path::new(trimmed))
+        {
+            return Some(trimmed.to_string());
+        }
+    }
+    discovered_desktop_exe.and_then(|p| {
+        if is_valid_ea_app_executable_candidate(p) {
+            Some(p.to_string_lossy().to_string())
+        } else {
+            None
+        }
+    })
+}
+
+/// Restores `HKLM\SOFTWARE\WOW6432Node\Origin\ClientPath` from `origin_client_path_backup.txt`
+/// (or discovered `EADesktop.exe`) if it was previously set to `sdiagnhost.exe` by Offline MP.
+/// Returns `true` if the value was restored.
+pub fn restore_origin_client_path_if_bypassed_best_effort(allow_uac: bool) -> bool {
+    let current = read_origin_client_path();
+    if !is_origin_client_path_bypassed(current.as_deref()) {
+        return false;
+    }
+
+    let executables = discover_ea_app_executables();
+    let backup_file = origin_client_path_backup_file();
+    let Some(target) = resolve_origin_client_path_restore_target(
+        &backup_file,
+        executables.desktop_exe.as_deref(),
+    ) else {
+        append_deploy_log(
+            "WARN",
+            "OriginRestore",
+            "Origin ClientPath is bypassed, but no restore target (backup or EADesktop.exe) was found",
+        );
+        return false;
+    };
+
+    let direct_ok = match RegKey::predef(HKEY_LOCAL_MACHINE)
+        .create_subkey_with_flags(ORIGIN_CLIENT_PATH_SUBKEY, KEY_WRITE | KEY_WOW64_64KEY)
+    {
+        Ok((key, _)) => key
+            .set_value(ORIGIN_CLIENT_PATH_VALUE_NAME, &target)
+            .is_ok(),
+        Err(_) => false,
+    };
+    if direct_ok && !is_origin_client_path_bypassed(read_origin_client_path().as_deref()) {
+        append_deploy_log(
+            "INFO",
+            "OriginRestore",
+            &format!("Directly restored HKLM Origin ClientPath -> {target}"),
+        );
+        return true;
+    }
+
+    if allow_uac {
+        if let Err(e) = run_elevated_reg_set_origin_client_path_value(&target) {
+            append_deploy_log("WARN", "OriginRestore", &e);
+        }
+        if !is_origin_client_path_bypassed(read_origin_client_path().as_deref()) {
+            append_deploy_log(
+                "INFO",
+                "OriginRestore",
+                &format!("Restored HKLM Origin ClientPath via elevated reg.exe -> {target}"),
+            );
+            return true;
+        }
+    }
+
+    append_deploy_log(
+        "WARN",
+        "OriginRestore",
+        "Could not restore HKLM Origin ClientPath (not elevated or UAC cancelled); continuing",
+    );
+    false
 }
 
 pub fn ensure_origin_client_path_bypass() -> Result<(), String> {
@@ -1249,6 +1339,8 @@ pub fn diagnose_409_in_dir(sandbox_dir: Option<&Path>) -> OfflineMp409Report {
             parts.push("存在 license_cache.txt".to_string());
         }
         format!("检测到潜在 409 / EA App 劫持冲突：{}。", parts.join("，"))
+    } else if license_cache_exists && license_cache_bytes == 0 {
+        "进程、30721 端口与 Origin 防劫持项均正常（检测到 0 字节无效 license_cache.txt，启动离线战局时将自动清理）。".to_string()
     } else if license_cache_exists {
         "进程、30721 端口与 Origin 防劫持项均正常（存在 license_cache.txt，若登录报 409 可点击一键修复清理）。".to_string()
     } else {
@@ -1427,7 +1519,68 @@ pub fn purge_stale_pid_state_files(ext_dir: &Path, live_pids: &[u32]) -> usize {
     removed
 }
 
+/// Deletes `license_cache.txt` in `dir` if it is 0 bytes or contains only whitespace.
+/// Never touches a valid non-empty cached license file. Returns `true` if a broken file was removed.
+pub fn cleanup_empty_license_cache(dir: &Path) -> bool {
+    let cache_path = dir.join("license_cache.txt");
+    let Ok(meta) = fs::metadata(&cache_path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let is_empty_or_whitespace = if meta.len() == 0 {
+        true
+    } else if meta.len() <= 4096 {
+        fs::read_to_string(&cache_path)
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    if !is_empty_or_whitespace {
+        return false;
+    }
+    if fs::remove_file(&cache_path).is_ok() {
+        append_deploy_log(
+            "INFO",
+            "LicenseCache",
+            &format!(
+                "Removed 0-byte/whitespace-only license_cache.txt ({} bytes): {}",
+                meta.len(),
+                cache_path.display()
+            ),
+        );
+        return true;
+    }
+    false
+}
+
+fn has_valid_nonempty_license_cache(sandbox_dir: &Path) -> bool {
+    let path = sandbox_dir.join("license_cache.txt");
+    let Ok(meta) = fs::metadata(&path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    if meta.len() <= 4096 {
+        fs::read_to_string(&path)
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(true)
+    } else {
+        true
+    }
+}
+
 pub fn check_offline_launch_credentials(sandbox_dir: &Path) -> Result<(), String> {
+    check_offline_launch_credentials_with_ea_app(sandbox_dir, false)
+}
+
+pub fn check_offline_launch_credentials_with_ea_app(
+    sandbox_dir: &Path,
+    ea_app_available: bool,
+) -> Result<(), String> {
     let acct = read_offline_account_in_dir(sandbox_dir);
     let has_email = !acct.ea_email.trim().is_empty();
     let has_password = acct.has_password;
@@ -1436,10 +1589,13 @@ pub fn check_offline_launch_credentials(sandbox_dir: &Path) -> Result<(), String
         return Ok(());
     }
 
-    let license_ok = fs::metadata(sandbox_dir.join("license_cache.txt"))
-        .map(|m| m.is_file() && m.len() > 0)
-        .unwrap_or(false);
-    if license_ok {
+    if has_valid_nonempty_license_cache(sandbox_dir) {
+        return Ok(());
+    }
+
+    // When EA App is installed/running, EADesktop.exe supplies the Battlefield 1 license over LSX (port 3216)
+    // once authenticated, so empty EA_email / EA_password in config.txt is valid in EA App session mode!
+    if ea_app_available {
         return Ok(());
     }
 
@@ -1452,17 +1608,17 @@ pub fn check_offline_launch_credentials(sandbox_dir: &Path) -> Result<(), String
 
     if has_password && !has_email {
         Err(
-            "当前 config.txt 已保存密码，但「EA 账号邮箱」为空。请在「本地离线账号与 409 排障」补填 EA 邮箱并点击「保存账号」后再启动。"
+            "当前 config.txt 已保存密码，但「EA 账号邮箱」为空且未检测到 EA App。请安装并登录 EA App，或在「本地离线账号与 409 排障」补填 EA 邮箱并点击「保存账号」后再启动。"
                 .to_string(),
         )
     } else if has_email && !has_password {
         Err(
-            "当前 config.txt 已填写邮箱，但尚未保存「EA 账号密码」。请填写密码并点击「保存账号」后再启动。"
+            "当前 config.txt 已填写邮箱，但尚未保存「EA 账号密码」且未检测到 EA App。请安装并登录 EA App，或填写密码并点击「保存账号」后再启动。"
                 .to_string(),
         )
     } else {
         Err(
-            "尚未配置离线登录凭证。请先在「本地离线账号与 409 排障」填写 EA 账号邮箱与密码并点击「保存账号」后再启动。"
+            "尚未配置离线登录凭证且未检测到 EA App。请先安装并登录 EA App，或在「本地离线账号与 409 排障」填写 EA 账号邮箱与密码并点击「保存账号」后再启动。"
                 .to_string(),
         )
     }
@@ -2647,17 +2803,30 @@ pub fn save_offline_mp_settings_now(
 }
 
 pub fn launch_offline_mp_vr_now() -> Result<OfflineMpStatus, String> {
+    launch_offline_mp_vr_now_with_progress(None, |_, _| {})
+}
+
+pub fn launch_offline_mp_vr_now_with_progress<F>(
+    override_game_dir: Option<&Path>,
+    mut on_status: F,
+) -> Result<OfflineMpStatus, String>
+where
+    F: FnMut(&str, &str),
+{
     if !find_bf1_offline_pids().is_empty() {
         return Ok(get_offline_mp_status_now(
             "检测到 BF1OFFLINE.exe 已在运行中，无需重复启动。",
         ));
     }
 
-    let game_dir = resolve_effective_game_dir()
+    let game_dir = override_game_dir
+        .map(|p| p.to_path_buf())
+        .or_else(resolve_effective_game_dir)
         .ok_or_else(|| "未检测到《战地风云 1》游戏目录，请先选择游戏目录。".to_string())?;
     let ext_dir = offline_ext_dir();
     let settings = load_persisted_offline_settings();
 
+    on_status("preparing", "正在核验 VR 沙盒与离线多人扩展组件…");
     let sandbox = ensure_vr_sandbox_ready_for_offline(&game_dir)?;
     if is_extension_extracted(&ext_dir) {
         deploy_extension_to_sandbox(&ext_dir, &sandbox, &settings.ai_mode)?;
@@ -2671,19 +2840,27 @@ pub fn launch_offline_mp_vr_now() -> Result<OfflineMpStatus, String> {
     let _ = register_vr_sandbox_dgpu_preference(&sandbox);
     let _ = write_disk_gameplay_files(&sandbox, &settings);
 
-    // Pre-Launch Guard (a): Verify valid license_cache.txt OR non-empty EA_email + EA_password in config.txt
-    if let Err(cred_err) = check_offline_launch_credentials(&sandbox) {
+    // Pre-Launch Guard (0): Remove any 0-byte or whitespace-only license_cache.txt left by an earlier failed launch
+    let _ = cleanup_empty_license_cache(&sandbox);
+    if !game_dir
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&sandbox.to_string_lossy())
+    {
+        let _ = cleanup_empty_license_cache(&game_dir);
+    }
+
+    let ea_app_available = discover_ea_app_executables().is_installed()
+        || probe_ea_app_readiness().is_ea_desktop_running();
+
+    // Pre-Launch Guard (a): Verify valid license_cache.txt, config.txt credentials, OR available EA App session
+    if let Err(cred_err) = check_offline_launch_credentials_with_ea_app(&sandbox, ea_app_available) {
         append_deploy_log("WARN", "PreLaunchGuard", &cred_err);
         return Err(cred_err);
     }
 
-    // Pre-Launch Guard (b): Ensure HKLM\SOFTWARE\WOW6432Node\Origin\ClientPath == sdiagnhost.exe
-    // so Core\Activation64.dll does NOT spawn EADesktop.exe and abort BF1OFFLINE.exe!
-    ensure_origin_client_path_bypass()?;
-
-    // Pre-Launch Guard (c): Only clean residual EA processes if TCP port 30721 is actually occupied!
-    // Never unconditionally kill EADesktop.exe on normal launch when port 30721 is free.
+    // Pre-Launch Guard (b): Clean residual EA processes ONLY if TCP port 30721 is occupied BEFORE starting EA App!
     if is_port_30721_occupied() {
+        on_status("clearing_409", "检测到 30721 端口被占用，正在清理残留进程…");
         append_deploy_log(
             "WARN",
             "PreLaunch409",
@@ -2691,6 +2868,24 @@ pub fn launch_offline_mp_vr_now() -> Result<OfflineMpStatus, String> {
         );
         let _ = cleanup_residual_ea_processes_before_launch();
     }
+
+    // Pre-Launch Guard (c): Auto-start EA App and wait until EADesktop.exe + LSX (3216/3217) + authenticated session are ready!
+    // BF1OFFLINE.exe / Core\Activation64.dll / dbdata.dll connects to EADesktop.exe LSX port 3216 to check out the BF1 license
+    // whenever EA_email is empty or license_cache.txt is absent.
+    let ea_auto_started = if ea_app_available {
+        ensure_ea_app_running_and_ready("EA App", &mut on_status)?
+    } else {
+        append_deploy_log(
+            "INFO",
+            "EaBoot",
+            "EA App not installed; proceeding with local config.txt / license_cache.txt offline credentials",
+        );
+        false
+    };
+
+    // Pre-Launch Guard (d): Ensure HKLM\SOFTWARE\WOW6432Node\Origin\ClientPath == sdiagnhost.exe
+    // so Core\Activation64.dll / dbdata.dll does NOT hijack/re-launch BF1OFFLINE.exe through EA App.
+    ensure_origin_client_path_bypass()?;
 
     // Purge stale dead-PID state files before launching BF1OFFLINE.exe
     let _ = purge_stale_pid_state_files(&ext_dir, &[]);
@@ -2707,15 +2902,26 @@ pub fn launch_offline_mp_vr_now() -> Result<OfflineMpStatus, String> {
         );
     }
 
+    // Disarm EA App IGO shared memory AFTER EA App is running & ready and BEFORE spawning BF1OFFLINE.exe!
     let _ = disarm_ea_igo_shared_memory_best_effort();
+
+    on_status(
+        "launching_game",
+        if ea_auto_started {
+            "EA App 已自动就绪，正在启动离线多人 VR（BF1OFFLINE.exe）…"
+        } else {
+            "正在启动离线多人 VR（BF1OFFLINE.exe）…"
+        },
+    );
 
     append_deploy_log(
         "INFO",
         "Launch",
         &format!(
-            "Spawning {} (ai_mode={}, flags=DETACHED_PROCESS|CREATE_NEW_PROCESS_GROUP)",
+            "Spawning {} (ai_mode={}, ea_auto_started={}, flags=DETACHED_PROCESS|CREATE_NEW_PROCESS_GROUP)",
             offline_exe.display(),
-            settings.ai_mode
+            settings.ai_mode,
+            ea_auto_started
         ),
     );
     Command::new(&offline_exe)
@@ -2815,7 +3021,7 @@ pub fn launch_offline_mp_vr_now() -> Result<OfflineMpStatus, String> {
                 } else {
                     let missing_start = *absent_since.get_or_insert_with(Instant::now);
                     if missing_start.elapsed() >= early_crash_grace {
-                        let msg = "检测到 BF1OFFLINE.exe 启动后提前退出或未能拉起（已持续 25 秒无进程），请检查本地离线账号密码、409 冲突或杀软拦截。".to_string();
+                        let msg = "检测到 BF1OFFLINE.exe 启动后提前退出或未能拉起（已持续 25 秒无进程），请检查 EA App 登录状态、本地离线账号密码、409 冲突或杀软拦截。".to_string();
                         append_deploy_log("ERROR", "Monitor", &msg);
                         let mut st = runtime_state_cell().lock().unwrap();
                         if st.monitor_gen == my_gen {
@@ -2829,13 +3035,17 @@ pub fn launch_offline_mp_vr_now() -> Result<OfflineMpStatus, String> {
             }
         });
 
-        Ok(get_offline_mp_status_now(
-            "已启动离线多人 VR（BF1OFFLINE.exe），后台将在游戏就绪后自动挂载 30 钩双大脑 AI。",
-        ))
+        Ok(get_offline_mp_status_now(if ea_auto_started {
+            "已自动拉起 EA App 并启动离线多人 VR（BF1OFFLINE.exe），后台将在游戏就绪后自动挂载 30 钩双大脑 AI。"
+        } else {
+            "已启动离线多人 VR（BF1OFFLINE.exe），后台将在游戏就绪后自动挂载 30 钩双大脑 AI。"
+        }))
     } else {
-        Ok(get_offline_mp_status_now(
-            "已启动离线多人 VR（纯净原版 bf1bot 模式），请佩戴头显等待加载。",
-        ))
+        Ok(get_offline_mp_status_now(if ea_auto_started {
+            "已自动拉起 EA App 并启动离线多人 VR（纯净原版 bf1bot 模式），请佩戴头显等待加载。"
+        } else {
+            "已启动离线多人 VR（纯净原版 bf1bot 模式），请佩戴头显等待加载。"
+        }))
     }
 }
 
@@ -3349,6 +3559,76 @@ mod tests {
         cleanup_offline_mp_residue_preserving_config(&game, None).unwrap();
         assert!(!game.join("_FUCK_EA_App.reg").exists());
         assert!(audit_vanilla_purity(&game).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleans_zero_byte_and_whitespace_license_cache_and_allows_ea_app_session_mode() {
+        let dir = make_temp_dir("empty_license_cache");
+
+        // 1. 0-byte license_cache.txt is removed automatically
+        let cache = dir.join("license_cache.txt");
+        fs::write(&cache, b"").unwrap();
+        assert!(cleanup_empty_license_cache(&dir));
+        assert!(!cache.exists());
+
+        // 2. Whitespace-only license_cache.txt is also removed automatically
+        fs::write(&cache, b"   \r\n\t  ").unwrap();
+        assert!(cleanup_empty_license_cache(&dir));
+        assert!(!cache.exists());
+
+        // 3. Non-empty valid license_cache.txt is preserved untouched!
+        fs::write(&cache, b"VALID_EA_LICENSE_TOKEN_XYZ").unwrap();
+        assert!(!cleanup_empty_license_cache(&dir));
+        assert_eq!(fs::read(&cache).unwrap(), b"VALID_EA_LICENSE_TOKEN_XYZ");
+        fs::remove_file(&cache).unwrap();
+
+        // 4. Empty config.txt + no license_cache.txt:
+        //    - Blocked when EA App is NOT available
+        //    - Allowed when EA App IS available (EA App session mode over LSX 3216)
+        fs::write(dir.join("config.txt"), "[EA]\nEA_email=\nEA_password=\n").unwrap();
+        assert!(check_offline_launch_credentials_with_ea_app(&dir, false).is_err());
+        assert!(check_offline_launch_credentials_with_ea_app(&dir, true).is_ok());
+
+        // 5. Whitespace-only license_cache.txt does NOT count as valid credentials when EA App is absent
+        fs::write(&cache, b"  \r\n ").unwrap();
+        assert!(check_offline_launch_credentials_with_ea_app(&dir, false).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_origin_client_path_restore_target_from_backup_or_discovered_desktop() {
+        let dir = make_temp_dir("origin_restore_target");
+        let bak_file = dir.join("origin_client_path_backup.txt");
+        let desktop_fallback =
+            PathBuf::from(r"C:\Program Files\Electronic Arts\EA Desktop\EA Desktop\EADesktop.exe");
+
+        // 1. No backup file -> falls back to discovered EADesktop.exe
+        assert_eq!(
+            resolve_origin_client_path_restore_target(&bak_file, Some(&desktop_fallback)),
+            Some(desktop_fallback.to_string_lossy().to_string())
+        );
+
+        // 2. Backup file polluted with sdiagnhost.exe -> ignored, falls back to EADesktop.exe
+        fs::write(&bak_file, format!("{ORIGIN_BYPASS_CLIENT_PATH}\n")).unwrap();
+        assert_eq!(
+            resolve_origin_client_path_restore_target(&bak_file, Some(&desktop_fallback)),
+            Some(desktop_fallback.to_string_lossy().to_string())
+        );
+
+        // 3. Valid backed-up original EA path -> preferred over fallback
+        let backed_up = r"D:\EA\EADesktop.exe";
+        fs::write(&bak_file, format!("{backed_up}\n")).unwrap();
+        assert_eq!(
+            resolve_origin_client_path_restore_target(&bak_file, Some(&desktop_fallback)),
+            Some(backed_up.to_string())
+        );
+
+        // 4. Neither valid backup nor discovered desktop -> None
+        fs::write(&bak_file, format!("{ORIGIN_BYPASS_CLIENT_PATH}\n")).unwrap();
+        assert_eq!(resolve_origin_client_path_restore_target(&bak_file, None), None);
 
         let _ = fs::remove_dir_all(&dir);
     }

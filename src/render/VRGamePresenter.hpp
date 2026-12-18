@@ -282,11 +282,15 @@ public:
     static constexpr float kMortarHudCardLocalOffsetZ     = 0.020f;
     static constexpr float kOpticalEyepieceMinHalfAngleRad = 0.20f;
     static constexpr float kOpticalEyepieceMaxHalfAngleRad = 0.85f;
-    static constexpr float kVehicleDriverLeashMeters       = 0.20f;
-    static constexpr float kVehicleOpenSeatLeashMeters     = 0.25f;
-    static constexpr float kSupportMortarLeashMeters       = 0.65f;
+    static constexpr float kVehicleSeatLeashMeters         = 0.30f; // Wave 12.1: Physical walk-away snapback across all vehicle/emplacement seats & W4 passengers
+    static constexpr float kSupportMortarLeashMeters       = 0.45f; // Wave 12.1: Kneeling Support Mortar generous radius
+    static constexpr float kVehicleDriverLeashMeters       = kVehicleSeatLeashMeters;
+    static constexpr float kVehicleOpenSeatLeashMeters     = kVehicleSeatLeashMeters;
 
-    // Wave 12 纯函数：计算任意 Phase 1 载具/武器席位的连续防走脱球形限位半径（米）；返回 0.0f 表示无牵引（地面固定开放三脚架机枪允许真人绕步）
+    // Wave 12.1 / 13 纯函数：计算任意载具/固定阵地武器席位（含 W4 乘客、D4 飞机、D5 骑兵）的物理走离回弹半径（米）：
+    //   - 空中跟弹视角 (inMortarShellCamera) 或 3P 信鸽 (isWarPigeon3P)：0.0f（无需座椅回弹）；
+    //   - 支援兵跪姿迫击炮 (inDeployedMortar && !inMortarShellCamera)：0.45m；
+    //   - 其余所有受控载具/固定阵地武器席位（含 D4 飞机、D5 骑兵马鞍及 W4 乘客）：统一 0.30m（配合渲染端 0.22m 硬球形限位，绝不穿出装甲板）。
     static constexpr float ComputeVehicleSeatLeashRadiusMeters(
         bool inVehicleDriver,
         bool inMountedWeapon,
@@ -295,28 +299,117 @@ public:
         bool inVehiclePassenger6DoF,
         bool isStationaryMount,
         bool inDeployedMortar,
-        bool inMortarShellCamera) noexcept
+        bool inMortarShellCamera,
+        bool isWarPigeon3P = false) noexcept
     {
+        (void)isMountedWeaponDamped;
+        (void)isStationaryMount;
+        if (inMortarShellCamera || isWarPigeon3P) {
+            return 0.0f;
+        }
         if (inDeployedMortar) {
-            return inMortarShellCamera ? kVehicleDriverLeashMeters : kSupportMortarLeashMeters;
+            return kSupportMortarLeashMeters;
         }
         const bool inAnyVehicleSeat =
             inVehicleDriver || inMountedWeapon || inIndirectArtillery || inVehiclePassenger6DoF;
         if (!inAnyVehicleSeat) {
             return 0.0f;
         }
-        if (inVehiclePassenger6DoF) {
-            return kVehicleOpenSeatLeashMeters;
+        return kVehicleSeatLeashMeters;
+    }
+
+    // Wave 12.1 / 13 纯函数：填充 DirectHMD 下的虚拟 XInput 载具/步兵驱动轴与开火/瞄具扳机映射：
+    //   - Case A (D1_TransportDriver / InputConcepts_Car): xinputPolled 时 thumbLX=antiDeadzone(bodyMoveX), thumbLY=0,
+    //     RT=forward gas, LT=reverse/brake, LB=fire (M.A.S. 15 鱼雷 / 汽车喇叭)；
+    //   - Case B (W1/W2/W3/D2/D3/D4/D5): xinputPolled 时 RT=fire (ConceptFire), LT=zoom/charge (ConceptZoom),
+    //     thumbLX/LY=antiDeadzone({bodyMoveX, bodyMoveY}) 平滑模拟驾驶/飞行油门方向舵/战马控缰，D5 疾驰冲刺置 L3；
+    //   - W4 乘客：thumbLX/LY=0，RT=fire，LT=zoom；
+    //   - 步兵：thumbLX/LY=antiDeadzone({bodyMoveX, bodyMoveY})，RT=fire，LT=zoom。
+    static inline void PopulateDirectHmdXInputDriveAndTriggers(
+        bf1::VehicleSeatArchetype seatArchetype,
+        bool inControlledVehicleSeat,
+        bool inVehiclePassenger6DoF,
+        bool xinputPolled,
+        float bodyMoveX,
+        float bodyMoveY,
+        bool fireAllowed,
+        bool engineSecondaryUseHeld,
+        input::VirtualGamepadFrameState& ioPad,
+        bool cavalrySprintHeld = false) noexcept
+    {
+        if (inControlledVehicleSeat) {
+            if (!xinputPolled) {
+                ioPad.thumbLX = 0.0f;
+                ioPad.thumbLY = 0.0f;
+                ioPad.rightTrigger = 0.0f;
+                ioPad.leftTrigger  = 0.0f;
+                return;
+            }
+            if (seatArchetype == bf1::VehicleSeatArchetype::D1_TransportDriver) {
+                const XrVector2f compSteer = input::VRInputMapper::ApplyBf1GamepadAntiDeadzone(
+                    { bodyMoveX, 0.0f }, 0.225f);
+                ioPad.thumbLX = compSteer.x;
+                ioPad.thumbLY = 0.0f;
+                ioPad.rightTrigger = (bodyMoveY >  0.02f) ? std::clamp(bodyMoveY,  0.0f, 1.0f) : 0.0f;
+                ioPad.leftTrigger  = (bodyMoveY < -0.02f) ? std::clamp(-bodyMoveY, 0.0f, 1.0f) : 0.0f;
+                if (fireAllowed) {
+                    ioPad.heldButtons |= input::kXInputBtnLeftShoulder;
+                }
+            } else {
+                const XrVector2f compMove = input::VRInputMapper::ApplyBf1GamepadAntiDeadzone(
+                    { bodyMoveX, bodyMoveY }, 0.225f);
+                ioPad.thumbLX = compMove.x;
+                ioPad.thumbLY = compMove.y;
+                ioPad.rightTrigger = fireAllowed ? 1.0f : 0.0f;
+                ioPad.leftTrigger  = engineSecondaryUseHeld ? 1.0f : 0.0f;
+                if (seatArchetype == bf1::VehicleSeatArchetype::D5_CavalryRider && cavalrySprintHeld) {
+                    ioPad.heldButtons |= input::kXInputBtnLeftThumb;
+                }
+            }
+            return;
         }
-        if (inVehicleDriver || isMountedWeaponDamped || inIndirectArtillery) {
-            return kVehicleDriverLeashMeters;
+
+        if (!inVehiclePassenger6DoF) {
+            const XrVector2f compMove = input::VRInputMapper::ApplyBf1GamepadAntiDeadzone(
+                { bodyMoveX, bodyMoveY }, 0.225f);
+            ioPad.thumbLX = compMove.x;
+            ioPad.thumbLY = compMove.y;
         }
-        // Moving open pintle (W1 on Scout Car / Boat / Airship / Bomber): 0.25m continuous leash;
-        // Stationary ground open pintle (Vickers/Maxim/QF1 AA): 0.0m (free room-scale movement around tripod).
-        if (inMountedWeapon && !isStationaryMount) {
-            return kVehicleOpenSeatLeashMeters;
+        ioPad.rightTrigger = fireAllowed ? 1.0f : 0.0f;
+        ioPad.leftTrigger  = engineSecondaryUseHeld ? 1.0f : 0.0f;
+    }
+
+    // Wave 13.1 纯函数：受控载具/战马左摇杆单次逆旋分流：
+    //   - XInput (pad.thumbLX/LY) 与 IKB/Win32 兜底路径在此将马身左摇杆逆旋至 ClientAimEntity 瞄准空间（精确一次）；
+    //   - BorderInputNode (m_sharedNativeInput) 透传原始马身左摇杆，由 FrostbiteWeaponBridge::OnSimulationOrRenderTick
+    //     用同帧实测 cavalryAimYawRad 逆旋一次，彻底杜绝双重旋转！
+    static inline void RouteControlledVehicleDriveStick(
+        const XrVector2f& rawVehicleDriveStick,
+        bool inCavalryRider,
+        bool hasMountHullTransform,
+        bool hasCavalryAimYaw,
+        float mountHullYawRad,
+        float cavalryAimYawRad,
+        float& outXInputAndFallbackMoveX,
+        float& outXInputAndFallbackMoveY,
+        float& outNativeBorderMoveX,
+        float& outNativeBorderMoveY) noexcept
+    {
+        const float rawX = std::clamp(rawVehicleDriveStick.x, -1.0f, 1.0f);
+        const float rawY = std::clamp(rawVehicleDriveStick.y, -1.0f, 1.0f);
+        outNativeBorderMoveX = rawX;
+        outNativeBorderMoveY = rawY;
+        outXInputAndFallbackMoveX = rawX;
+        outXInputAndFallbackMoveY = rawY;
+        if (inCavalryRider && hasMountHullTransform && hasCavalryAimYaw) {
+            bf1::FrostbiteWeaponBridge::TransformCavalryStickToAimRelative(
+                rawX,
+                rawY,
+                mountHullYawRad,
+                cavalryAimYawRad,
+                outXInputAndFallbackMoveX,
+                outXInputAndFallbackMoveY);
         }
-        return 0.0f;
     }
 
     // Wave 12 纯函数：计算短按 A (SwitchVehicleFireType) 时的目标载具武器槽索引 (0..2)：
@@ -530,7 +623,9 @@ private:
     void DisableWin32ImeOnGameWindow();
     void PollDesktopHotkeys();
     void PerformHmdRecenter(const std::vector<XrView>& views, const char* reason);
+    void AlignStagePoseAndYawWithoutStandingCalib(const std::vector<XrView>& views, const char* reason, bool restoreStandingStageY = false);
     void SnapStagePositionToHmdPreservingYaw(const XrPosef& centerHmdPose, const char* reason);
+    void SnapStageHorizontalPositionPreservingYawAndHeight(const XrPosef& centerHmdPose, const char* reason);
     void CyclePreferredStereoMode(const char* triggerSource);
     void ReleaseHeldGameplayInputs();
     void BuildControllerGeometry(
@@ -756,10 +851,11 @@ private:
     bool m_sharedStabilizeAimHeld = false;
     bool m_sharedOpticalScopeActive = false;
 
-    // Wave 5 / 5.1: 固定三脚架机枪抓握离合、双手平滑频率、胸口拉雷视线锁定与地面武器拾取视线同步
+    // Wave 5 / 5.1 / 14: 固定三脚架与开放支架机枪抓握离合、双手平滑频率、统一灵敏度、胸口拉雷视线锁定与地面武器拾取视线同步
     bool m_sharedMountedLeftGripHeld = false;
     bool m_sharedMountedRightGripHeld = false;
     float m_sharedTripodTwoHandSmoothHz = 8.5f;
+    float m_sharedTripodAimSensitivity = 1.0f;
     bool m_sharedPendingGrenadeQuickThrow = false;
     bool m_sharedWorldPickupHoldActive = false;
     uint8_t m_sharedWorldPickupPreAlignHand = 0; // 0=None, 1=Right, 2=Left
@@ -769,10 +865,12 @@ private:
     bool m_sharedOpticalScopeIsPeriscope = false;
     bool m_sharedOpticalScopeIsElevatedPeriscope = false;
     float m_sharedOpticalMagnification = 1.0f;
-    // Wave 12: Phase 1 载具自修、飞艇升降、向下投弹镜与 1..4 槽位直选跨线程快照
+    // Wave 12 / 13: Phase 1+2 载具自修、飞艇升降、向下投弹镜、1..4 槽位直选与骑兵冲刺跨线程快照
     bool m_sharedVehicleSelfRepairHeld = false;
     float m_sharedAirshipAltitudeAxis = 0.0f;
     bool m_sharedAirshipDownwardBombSightActive = false;
+    bool m_sharedAircraftDownwardBombSightActive = false;
+    bool m_sharedCavalrySprintHeld = false;
     int8_t m_sharedPendingRequestedVehicleSlot = -1;
     bool m_hasSmoothedMortarMapFwd = false;
     DirectX::XMFLOAT2 m_smoothedMortarMapFwdXZ{ 0.0f, -1.0f };
@@ -850,8 +948,10 @@ private:
     uint32_t m_nextFallbackSeatIndex = 0;
     float m_dampedMouseAccumX = 0.0f;
     float m_dampedMouseAccumY = 0.0f;
-    bool m_prevInLeashedVehicleSeat = false;
+    bool m_prevInAnyVehicleSeat = false;
+    bf1::ActiveCameraKind m_prevDirectHmdCameraKind = bf1::ActiveCameraKind::NoneOrMenu;
     uintptr_t m_lastLeashedEntryPtr = 0;
+    uintptr_t m_lastSnapTurnMountedEntryPtr = 0;
     bool m_pendingSeatSwitchSnapPos = false;
     int32_t m_lastMountedSeatToggleSlot = 0;
     uintptr_t m_lastSwitchVehicleEntryPtr = 0;

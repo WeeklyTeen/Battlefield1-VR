@@ -120,6 +120,13 @@ void VRInputMapper::Reset() {
     m_leftVehicleChordLatchedDir = 0;
     m_leftVehicleSelfRepairWasHeld = false;
     m_airshipBombSightLatched = false;
+    m_aircraftBombSightLatched = false;
+    m_hasPrevCavalryHandSample = false;
+    m_prevCavalryRightHandRelPos = XrVector3f{ 0.0f, 0.0f, 0.0f };
+    m_prevCavalryRightHandRot = XrQuaternionf{ 0.0f, 0.0f, 0.0f, 1.0f };
+    m_cavalrySwingHoldTimerSec = 0.0f;
+    m_cavalrySwingCooldownSec = 0.0f;
+    m_cavalrySwingReArmed = true;
     m_l3State = HoldButtonState{};
     m_r3State = HoldButtonState{};
     m_xState = HoldButtonState{};
@@ -128,6 +135,7 @@ void VRInputMapper::Reset() {
     m_isPhysicalCrouching = false;
     m_buttonCrouchActive = false;
     m_buttonProneActive = false;
+    m_observedEngineProne = false;
 }
 
 void VRInputMapper::CalibrateStandingHeight(float hmdStageY, float gameStandingEyeHeightMeters) {
@@ -205,6 +213,68 @@ bool VRInputMapper::UpdateAirshipDownwardBombSightLatch(
         return (hmdPitchDegrees <= safeEngage);
     }
     return !(hmdPitchDegrees > safeRelease);
+}
+
+XrVector2f VRInputMapper::MapCircularStickToSquareGate(
+    XrVector2f stick,
+    float rimSaturation) noexcept
+{
+    if (!std::isfinite(stick.x) || !std::isfinite(stick.y)) {
+        return XrVector2f{ 0.0f, 0.0f };
+    }
+    const float r = std::min(1.0f, std::sqrt(stick.x * stick.x + stick.y * stick.y));
+    const float m = std::max(std::abs(stick.x), std::abs(stick.y));
+    if (!std::isfinite(r) || !std::isfinite(m) || m <= 1e-6f) {
+        return XrVector2f{ 0.0f, 0.0f };
+    }
+    const float sat = std::isfinite(rimSaturation)
+        ? std::clamp(rimSaturation, 1.0f, 1.25f)
+        : kAircraftSquareGateRimSaturation;
+    const float scale = (r / m) * sat;
+    return XrVector2f{
+        std::clamp(stick.x * scale, -1.0f, 1.0f),
+        std::clamp(stick.y * scale, -1.0f, 1.0f)
+    };
+}
+
+XrVector2f VRInputMapper::ShapeAircraftFlightStick(XrVector2f deadzonedStick) noexcept {
+    if (!std::isfinite(deadzonedStick.x) || !std::isfinite(deadzonedStick.y)) {
+        return XrVector2f{ 0.0f, 0.0f };
+    }
+    const float magIn = std::sqrt(deadzonedStick.x * deadzonedStick.x + deadzonedStick.y * deadzonedStick.y);
+    if (!std::isfinite(magIn) || magIn <= 1e-6f) {
+        return XrVector2f{ 0.0f, 0.0f };
+    }
+    const float clampedMag = std::clamp(magIn, 0.0f, 1.0f);
+    const float magOut = std::clamp(std::pow(clampedMag, 1.25f), 0.0f, 1.0f);
+    const float scale = magOut / magIn;
+    return XrVector2f{
+        std::clamp(deadzonedStick.x * scale, -1.0f, 1.0f),
+        std::clamp(deadzonedStick.y * scale, -1.0f, 1.0f)
+    };
+}
+
+bool VRInputMapper::EvaluateCavalryMeleeSwingTrigger(
+    float handRelLinearSpeedMps,
+    float handAngularSpeedRadPs,
+    bool meleeEquipped,
+    bool rightGripHeld,
+    float cooldownRemainingSec,
+    bool swingReArmed) noexcept
+{
+    if (!meleeEquipped || rightGripHeld || !swingReArmed) {
+        return false;
+    }
+    if (!std::isfinite(cooldownRemainingSec) || cooldownRemainingSec > 0.0f) {
+        return false;
+    }
+    if (!std::isfinite(handRelLinearSpeedMps)) {
+        return false;
+    }
+    const float safeAngular = std::isfinite(handAngularSpeedRadPs) ? handAngularSpeedRadPs : 0.0f;
+    return (handRelLinearSpeedMps >= kCavalrySwingLinearSpeedThresholdMps) ||
+           (handRelLinearSpeedMps >= kCavalrySwingComboLinearSpeedMps &&
+            safeAngular >= kCavalrySwingComboAngularSpeedRadPs);
 }
 
 XrPosef VRInputMapper::BuildBaseRightWeaponPose(
@@ -621,16 +691,37 @@ float VRInputMapper::ComputeStanceHeightCompensation(
     bool isPhysicalCrouching,
     bool isButtonProne,
     float standingGameEyeHeightMeters,
-    float currentGameEyeHeightMeters)
+    float currentGameEyeHeightMeters,
+    float physicalHeadDropMeters)
 {
-    if (!isPhysicalCrouching || isButtonProne) {
-        return 0.0f;
-    }
     if (!std::isfinite(standingGameEyeHeightMeters) || !std::isfinite(currentGameEyeHeightMeters)) {
         return 0.0f;
     }
+
+    const float safePhysicalDrop = std::isfinite(physicalHeadDropMeters)
+        ? std::clamp(physicalHeadDropMeters, 0.0f, 1.45f)
+        : 0.0f;
+
     const float engineDrop = standingGameEyeHeightMeters - currentGameEyeHeightMeters;
-    return std::clamp(engineDrop, 0.0f, 0.65f);
+    const float crouchComp = (isPhysicalCrouching && (!isButtonProne || safePhysicalDrop > 1e-4f))
+        ? std::clamp(engineDrop, 0.0f, 0.65f)
+        : 0.0f;
+
+    // Wave 13.2: Smoothly cancel physical squat/sit drop as Frostbite lowers eye height into prone
+    // (< 1.00m -> <= 0.42m), preventing physical crouch/chair offset from subtracting a second time
+    // below vanilla prone height (~0.25m) and pushing the camera underground.
+    constexpr float kProneBlendStartEyeMeters = 1.00f;
+    constexpr float kProneBlendFullEyeMeters  = 0.42f;
+    const float proneBlend = std::clamp(
+        (kProneBlendStartEyeMeters - currentGameEyeHeightMeters) /
+            (kProneBlendStartEyeMeters - kProneBlendFullEyeMeters),
+        0.0f,
+        1.0f);
+
+    if (proneBlend <= 0.0f) {
+        return crouchComp;
+    }
+    return crouchComp + (safePhysicalDrop - crouchComp) * proneBlend;
 }
 
 uint16_t VRInputMapper::GetDefaultVirtualKey(GameplayAction action) {
@@ -730,7 +821,9 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
         input.inMountedWeapon ||
         input.inVehicleDriver ||
         input.inIndirectArtillery ||
-        input.inHoverAirshipPilot;
+        input.inHoverAirshipPilot ||
+        input.inFixedWingPilot ||
+        input.inCavalryRider;
     const bool inAnyVehicleSeat =
         input.inVehicleOrTurret ||
         inControlledVehicleSeat ||
@@ -744,7 +837,9 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
         !input.isMountedWeaponDamped &&
         !input.inVehicleDriver &&
         !input.inIndirectArtillery &&
-        !input.inHoverAirshipPilot;
+        !input.inHoverAirshipPilot &&
+        !input.inFixedWingPilot &&
+        !input.inCavalryRider;
 
     const bool rightGripNow = m_rightGripDown
         ? (input.rightInput.grip >= kRightGripReleaseThreshold)
@@ -800,17 +895,27 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
             out.moveHmdLocal      = XrVector2f{ 0.0f, 0.0f };
             out.moveWorldDir      = XrVector3f{ 0.0f, 0.0f, 0.0f };
             out.moveW = out.moveS = out.moveA = out.moveD = false;
+            out.cavalrySprintHeld = false;
         } else {
             // Raw seat-local driving / carriage movement (NEVER rotated by HMD head-look yaw)
-            out.vehicleDriveStick = deadzonedLeftStick;
-            out.moveHmdLocal      = deadzonedLeftStick;
-            out.moveWorldDir.x    = deadzonedLeftStick.x;
+            // D4 Fixed-Wing Aircraft: square-gate left stick so 45-degree diagonal delivers 100% rudder + 100% throttle.
+            const XrVector2f seatDriveStick = input.inFixedWingPilot
+                ? MapCircularStickToSquareGate(deadzonedLeftStick, kAircraftSquareGateRimSaturation)
+                : deadzonedLeftStick;
+            out.vehicleDriveStick = seatDriveStick;
+            out.moveHmdLocal      = seatDriveStick;
+            out.moveWorldDir.x    = seatDriveStick.x;
             out.moveWorldDir.y    = 0.0f;
-            out.moveWorldDir.z    = -deadzonedLeftStick.y;
+            out.moveWorldDir.z    = -seatDriveStick.y;
             out.moveW = (out.moveHmdLocal.y >  kMoveKeyThreshold);
             out.moveS = (out.moveHmdLocal.y < -kMoveKeyThreshold);
             out.moveD = (out.moveHmdLocal.x >  kMoveKeyThreshold);
             out.moveA = (out.moveHmdLocal.x < -kMoveKeyThreshold);
+            out.cavalrySprintHeld =
+                input.inCavalryRider &&
+                std::isfinite(rawLeftStickLen) &&
+                (rawLeftStickLen > safeCfg.autoSprintStickThreshold) &&
+                (rawLeftStick.y >= -0.15f);
         }
         out.autoSprintHeld = false;
     } else if (isInfantryPassenger6DoF) {
@@ -859,7 +964,7 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
     }
 
     // =========================================================================
-    // 2. D3 Downward Bomb Sight, Right Trigger (Fire) & Left Trigger (Gunstock / Optical Scope)
+    // 2. D3/D4 Downward Bomb Sight, Right Trigger (Fire) & Left Trigger (Gunstock / Optical Scope)
     // =========================================================================
     {
         const bool bombSightEligible =
@@ -888,7 +993,36 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
     out.stabilizeAimHeld = m_stabilizeAimDown;
     const bool leftTriggerJustPressed = (m_stabilizeAimDown && !prevStabilizeAim);
 
-    if (inControlledVehicleSeat) {
+    if (input.inFixedWingPilot && !input.isWarPigeon3P) {
+        const bool aircraftBombEligible = input.aircraftBombSlotActive;
+        m_aircraftBombSightLatched = UpdateAircraftDownwardBombSightLatch(
+            m_aircraftBombSightLatched,
+            aircraftBombEligible,
+            out.stabilizeAimHeld);
+        out.aircraftDownwardBombSightActive = m_aircraftBombSightLatched;
+    } else {
+        m_aircraftBombSightLatched = false;
+        out.aircraftDownwardBombSightActive = false;
+    }
+
+    if (input.isWarPigeon3P) {
+        out.opticalScopeActive     = false;
+        out.engineSecondaryUseHeld = out.stabilizeAimHeld;
+        out.virtualGunstockActive  = out.stabilizeAimHeld;
+    } else if (input.inFixedWingPilot) {
+        if (input.aircraftBombSlotActive) {
+            out.opticalScopeActive     = false;
+            out.engineSecondaryUseHeld = out.aircraftDownwardBombSightActive;
+        } else {
+            out.opticalScopeActive     = (input.mountedWeaponHasOpticalScope && out.stabilizeAimHeld);
+            out.engineSecondaryUseHeld = out.stabilizeAimHeld;
+        }
+        out.virtualGunstockActive  = out.stabilizeAimHeld;
+    } else if (input.inCavalryRider) {
+        out.opticalScopeActive     = false;
+        out.engineSecondaryUseHeld = out.stabilizeAimHeld;
+        out.virtualGunstockActive  = out.stabilizeAimHeld;
+    } else if (inControlledVehicleSeat) {
         out.opticalScopeActive     = (input.mountedWeaponHasOpticalScope && out.stabilizeAimHeld);
         out.engineSecondaryUseHeld = out.opticalScopeActive || out.airshipDownwardBombSightActive;
         out.virtualGunstockActive  = out.stabilizeAimHeld;
@@ -1199,22 +1333,27 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
         out.currentRightHandZone = BodyZone::WorldPointing;
     }
 
-    // Subtle hover haptic on rising entry into any non-WorldPointing body zone (infantry & W4 passenger)
-    if (!suppressInfantryBodyZones &&
-        out.currentRightHandZone != BodyZone::WorldPointing &&
-        out.currentRightHandZone != m_prevRightHandZone)
-    {
+    // Subtle hover haptic on rising entry into any non-WorldPointing body zone (infantry, W4 passenger, or Cavalry Chest)
+    const bool hoverZoneEligible =
+        (!suppressInfantryBodyZones && out.currentRightHandZone != BodyZone::WorldPointing) ||
+        (input.inCavalryRider && out.currentRightHandZone == BodyZone::Chest);
+    if (hoverZoneEligible && out.currentRightHandZone != m_prevRightHandZone) {
         out.bodyZoneHoverEvent = true;
         EmitHaptic(xr::WeaponHapticKind::BodyZoneHover);
     }
     m_prevRightHandZone = out.currentRightHandZone;
 
+    const bool prevRightGripDown = m_rightGripDown;
+    const bool prevLeftGripDown  = m_leftGripDown;
+
     if (suppressInfantryBodyZones) {
-        m_rightChestGrenadeArmed = false;
+        if (!input.inCavalryRider) {
+            m_rightChestGrenadeArmed = false;
+            m_leftChestGrenadeArmed = false;
+        }
         m_rightGripStartedInChest = false;
         m_rightChestStickLatched = false;
         m_rightChestGadgetSelected = false;
-        m_leftChestGrenadeArmed = false;
         m_rightGripStartedInWorld = false;
         m_rightPickupHapticFired = false;
         m_leftGripStartedInWorld = false;
@@ -1459,8 +1598,9 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
     const float rStickX = input.rightInput.thumbstick.x;
     const float rStickY = input.rightInput.thumbstick.y;
 
-    // Right Grip Chord (inControlledVehicleSeat): Up=Slot1, Down=Slot2, Right=Slot3, Left=Slot4
-    if (inControlledVehicleSeat && rightGripNow) {
+    // Right Grip Chord (inControlledVehicleSeat, excluding W1_OpenPintle spade-grip gunners):
+    //   Up=Slot1, Down=Slot2, Right=Slot3, Left=Slot4
+    if (inControlledVehicleSeat && !inOpenPintleSpadeGrip && rightGripNow) {
         out.vehicleRightChordHeld = true;
         const uint8_t rDir = ClassifyChordStickDirection(
             input.rightInput.thumbstick, kVehicleChordEngageThreshold);
@@ -1580,13 +1720,164 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
         }
     }
 
+    // --- 4e. Wave 13: D5 Cavalry Chest Pull-Away AT Grenade (Coexisting Cleanly with 4-Way Chords) ---
+    if (input.inCavalryRider) {
+        // Right Hand Chest AT Grenade: arm on Grip press in Chest; cancel immediately if Right 4-way chord triggers.
+        if (rightGripNow && !prevRightGripDown) {
+            if (!m_rightVehicleChordTriggeredThisHold &&
+                out.vehicleRightChordDir == 0u &&
+                out.currentRightHandZone == BodyZone::Chest &&
+                input.hmdPoseValid && rightWeaponValid)
+            {
+                m_rightChestGrenadeArmed = true;
+                m_rightChestGrabBodyLocal = WorldToBodyLocal(input.hmdPose, bodyZoneHandPos);
+                EmitHaptic(xr::WeaponHapticKind::BodyZoneHover);
+            } else {
+                m_rightChestGrenadeArmed = false;
+            }
+        } else if (rightGripNow && prevRightGripDown) {
+            if (m_rightVehicleChordTriggeredThisHold || out.vehicleRightChordDir != 0u) {
+                m_rightChestGrenadeArmed = false;
+            } else if (m_rightChestGrenadeArmed) {
+                if (input.hmdPoseValid && rightWeaponValid) {
+                    const XrVector3f curLocal = WorldToBodyLocal(input.hmdPose, bodyZoneHandPos);
+                    if (Distance3(curLocal, m_rightChestGrabBodyLocal) >= safeCfg.chestGrenadePullDistanceMeters) {
+                        EmitAction(GameplayAction::EquipOrThrowGrenade);
+                        out.bodyZoneSelectEvent = true;
+                        EmitHaptic(xr::WeaponHapticKind::BodyZoneSelect);
+                        m_rightChestGrenadeArmed = false;
+                    }
+                } else {
+                    m_rightChestGrenadeArmed = false;
+                }
+            }
+        } else {
+            m_rightChestGrenadeArmed = false;
+        }
+
+        // Free Left Hand Chest AT Grenade: arm on Grip press in Chest; cancel immediately if Left 4-way chord or self-repair triggers.
+        if (leftGripNow && !prevLeftGripDown) {
+            if (!m_leftVehicleChordLatched &&
+                !out.vehicleSelfRepairHeld &&
+                out.vehicleLeftChordDir == 0u &&
+                input.hmdPoseValid && leftHandValid &&
+                ClassifyRightGripBodyZone(input.hmdPose, input.leftHandPose.pose.position) == BodyZone::Chest)
+            {
+                m_leftChestGrenadeArmed = true;
+                m_leftChestGrabBodyLocal = WorldToBodyLocal(input.hmdPose, input.leftHandPose.pose.position);
+                EmitHaptic(xr::WeaponHapticKind::BodyZoneHover);
+            } else {
+                m_leftChestGrenadeArmed = false;
+            }
+        } else if (leftGripNow && prevLeftGripDown) {
+            if (m_leftVehicleChordLatched || out.vehicleSelfRepairHeld || out.vehicleLeftChordDir != 0u) {
+                m_leftChestGrenadeArmed = false;
+            } else if (m_leftChestGrenadeArmed) {
+                if (input.hmdPoseValid && leftHandValid) {
+                    const XrVector3f curLocal = WorldToBodyLocal(input.hmdPose, input.leftHandPose.pose.position);
+                    if (Distance3(curLocal, m_leftChestGrabBodyLocal) >= safeCfg.chestGrenadePullDistanceMeters) {
+                        EmitAction(GameplayAction::EquipOrThrowGrenade);
+                        out.bodyZoneSelectEvent = true;
+                        EmitHaptic(xr::WeaponHapticKind::BodyZoneSelect);
+                        m_leftChestGrenadeArmed = false;
+                    }
+                } else {
+                    m_leftChestGrenadeArmed = false;
+                }
+            }
+        } else {
+            m_leftChestGrenadeArmed = false;
+        }
+    }
+    out.chestGrenadeArmed = (m_rightChestGrenadeArmed || m_leftChestGrenadeArmed);
+
+    // --- 4f. Wave 13: D5 Cavalry Physical Right-Hand Saber / Lance Swing Detector ---
+    if (m_cavalrySwingHoldTimerSec > 0.0f) {
+        m_cavalrySwingHoldTimerSec = std::max(0.0f, m_cavalrySwingHoldTimerSec - dt);
+    }
+    if (m_cavalrySwingCooldownSec > 0.0f) {
+        m_cavalrySwingCooldownSec = std::max(0.0f, m_cavalrySwingCooldownSec - dt);
+    }
+
+    if (input.inCavalryRider && input.inCavalryMeleeWeapon && rightWeaponValid) {
+        const XrVector3f curRelPos = input.hmdPoseValid
+            ? XrVector3f{
+                rightPalmPos.x - input.hmdPose.position.x,
+                rightPalmPos.y - input.hmdPose.position.y,
+                rightPalmPos.z - input.hmdPose.position.z }
+            : rightPalmPos;
+        const XrQuaternionf& rawHandRot = rightGripValid
+            ? input.rightHandPose.pose.orientation
+            : input.rightAimPose.pose.orientation;
+        const XMVECTOR qCurr = SafeNormalizeQuaternion(rawHandRot);
+
+        bool swingTriggered = false;
+        if (m_hasPrevCavalryHandSample && dt > 1e-4f && dt < 0.25f) {
+            const float linearSpeedMps = Distance3(curRelPos, m_prevCavalryRightHandRelPos) / dt;
+            const XMVECTOR qPrev = SafeNormalizeQuaternion(m_prevCavalryRightHandRot);
+            const float dotAbs = std::clamp(std::abs(XMVectorGetX(XMQuaternionDot(qPrev, qCurr))), 0.0f, 1.0f);
+            const float angularSpeedRadPs = (2.0f * std::acos(dotAbs)) / dt;
+
+            if (std::isfinite(linearSpeedMps) && linearSpeedMps < kCavalrySwingReArmSpeedMps) {
+                m_cavalrySwingReArmed = true;
+            }
+
+            if (EvaluateCavalryMeleeSwingTrigger(
+                    linearSpeedMps,
+                    angularSpeedRadPs,
+                    true,
+                    rightGripNow,
+                    m_cavalrySwingCooldownSec,
+                    m_cavalrySwingReArmed))
+            {
+                swingTriggered = true;
+                m_cavalrySwingHoldTimerSec = kCavalrySwingHoldSeconds;
+                m_cavalrySwingCooldownSec  = kCavalrySwingCooldownSeconds;
+                m_cavalrySwingReArmed      = false;
+                EmitHaptic(xr::WeaponHapticKind::Shotgun);
+            }
+        }
+
+        m_prevCavalryRightHandRelPos = curRelPos;
+        m_prevCavalryRightHandRot = math::XMToXrQuaternion(qCurr);
+        m_hasPrevCavalryHandSample = true;
+
+        if (m_cavalrySwingHoldTimerSec > 0.0f) {
+            out.cavalrySwingFireActive = true;
+            if (swingTriggered && !out.fireHeld) {
+                out.fireJustPressed = true;
+            }
+            out.fireHeld = true;
+        }
+    } else {
+        m_hasPrevCavalryHandSample = false;
+        m_cavalrySwingHoldTimerSec = 0.0f;
+        m_cavalrySwingReArmed = true;
+        out.cavalrySwingFireActive = false;
+    }
+
     // =========================================================================
-    // 5. Right Stick: D3 Airship Altitude / D2-W2-W3 Damped Turret Aim / Snap Turn & Spot
+    // 5. Right Stick: D4 Flight Stick / D5 Cavalry / D3 Airship Altitude / D2-W2-W3 Turret Aim / Snap Turn & Spot
     // =========================================================================
     const XrVector2f deadzonedRightStick = ApplyRadialDeadzone(input.rightInput.thumbstick, kStickRadialDeadzone);
 
     if (out.vehicleRightChordHeld) {
         // Right Grip Chord active: mute turret aim, airship altitude, snap turn, and spot target
+        out.turretAimStick      = XrVector2f{ 0.0f, 0.0f };
+        out.airshipAltitudeAxis = 0.0f;
+        m_snapTurnLatched       = false;
+        m_spotLatched           = false;
+    } else if (input.inFixedWingPilot) {
+        // D4 Fixed-Wing Aircraft & 3P War Pigeon:
+        //   Smooth flight-stick response curve (pitch + roll) with ZERO 0.40x LT attenuation
+        //   so pilots retain 100% elevator/aileron authority while aiming through gunsight or bombsight.
+        out.turretAimStick      = ShapeAircraftFlightStick(deadzonedRightStick);
+        out.airshipAltitudeAxis = 0.0f;
+        m_snapTurnLatched       = false;
+        m_spotLatched           = false;
+    } else if (input.inCavalryRider) {
+        // D5 Cavalry Rider:
+        //   Right hand spatial pointing owns 360-degree saddle aim; keep Right Stick quiet.
         out.turretAimStick      = XrVector2f{ 0.0f, 0.0f };
         out.airshipAltitudeAxis = 0.0f;
         m_snapTurnLatched       = false;
@@ -1685,6 +1976,7 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
             EmitAction(GameplayAction::JumpVault);
             m_buttonCrouchActive = false;
             m_buttonProneActive = false;
+            m_observedEngineProne = false;
         }
     }
     m_prevAButton = input.rightInput.primaryButton;
@@ -1801,6 +2093,7 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
             if (shortRel) {
                 if (m_buttonProneActive) {
                     m_buttonProneActive = false;
+                    m_observedEngineProne = false;
                     m_buttonCrouchActive = true;
                 } else {
                     m_buttonCrouchActive = !m_buttonCrouchActive;
@@ -1809,6 +2102,7 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
             }
             if (longTrig) {
                 m_buttonProneActive = !m_buttonProneActive;
+                m_observedEngineProne = false;
                 if (m_buttonProneActive) {
                     m_buttonCrouchActive = false;
                 }
@@ -1826,6 +2120,7 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
         m_isPhysicalCrouching = false;
         m_buttonCrouchActive = false;
         m_buttonProneActive = false;
+        m_observedEngineProne = false;
         out.isPhysicalCrouching = false;
         out.physicalCrouchDropMeters = 0.0f;
         out.crouchHeld = false;
@@ -1857,6 +2152,18 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
             }
         }
 
+        // Auto-sync button-prone latch when Frostbite stands the soldier back up (e.g. sprinting out of prone)
+        if (m_buttonProneActive && input.hasGameEyeHeight && std::isfinite(input.gameEyeHeightMeters)) {
+            if (input.gameEyeHeightMeters < 0.78f) {
+                m_observedEngineProne = true;
+            } else if (m_observedEngineProne && input.gameEyeHeightMeters > 1.28f) {
+                m_buttonProneActive = false;
+                m_observedEngineProne = false;
+            }
+        } else if (!m_buttonProneActive) {
+            m_observedEngineProne = false;
+        }
+
         // Track live Frostbite standing eye height while upright so compensation matches soldier stance exactly
         if (input.hasGameEyeHeight &&
             !m_isPhysicalCrouching &&
@@ -1868,9 +2175,11 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
             m_standingGameEyeHeight = input.gameEyeHeightMeters;
         }
 
+        const bool engineCurrentlyProne =
+            input.hasGameEyeHeight && std::isfinite(input.gameEyeHeightMeters) && (input.gameEyeHeightMeters < 0.72f);
         out.isPhysicalCrouching = m_isPhysicalCrouching;
-        out.crouchHeld = (m_isPhysicalCrouching || m_buttonCrouchActive) && !m_buttonProneActive;
-        out.proneHeld = m_buttonProneActive;
+        out.crouchHeld = (m_isPhysicalCrouching || m_buttonCrouchActive) && !m_buttonProneActive && !engineCurrentlyProne;
+        out.proneHeld = m_buttonProneActive || engineCurrentlyProne;
 
         const float currentGameEye = input.hasGameEyeHeight
             ? input.gameEyeHeightMeters
@@ -1879,7 +2188,8 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
             out.isPhysicalCrouching,
             m_buttonProneActive,
             m_standingGameEyeHeight,
-            currentGameEye);
+            currentGameEye,
+            out.physicalCrouchDropMeters);
     }
 
     return out;

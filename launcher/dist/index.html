@@ -11,7 +11,7 @@
     <header class="topbar">
       <div class="brand">
         <h1 class="brand-title">战地风云 1 VR</h1>
-        <span class="brand-version" id="launcher-version">0.0.4-beta1</span>
+        <span class="brand-version" id="launcher-version">0.0.4-beta2</span>
       </div>
       <nav class="tabs" role="tablist" aria-label="功能切换">
         <button
@@ -714,7 +714,7 @@
           <div class="settings-divider"></div>
 
           <div class="settings-grid">
-            <div class="field">
+            <div class="field field-span-2">
               <div class="field-head">
                 <span class="field-label">视角快转角度</span>
                 <span class="field-value" id="val-snap-turn">45°</span>
@@ -744,6 +744,27 @@
               <div class="range-scale">
                 <span>0.50</span>
                 <span>2.50</span>
+              </div>
+            </div>
+
+            <div class="field">
+              <div class="field-head">
+                <label class="field-label" for="ctrl-tripod-sens">支架武器灵敏度</label>
+                <span class="field-value" id="val-tripod-sens">1.00</span>
+              </div>
+              <input
+                type="range"
+                class="range-input"
+                id="ctrl-tripod-sens"
+                min="0.25"
+                max="4.00"
+                step="0.05"
+                value="1.00"
+              >
+              <div class="range-scale">
+                <span>0.25</span>
+                <span>1.00</span>
+                <span>4.00</span>
               </div>
             </div>
 

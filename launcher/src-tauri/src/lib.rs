@@ -15,16 +15,18 @@ use crate::detector::{
     EnvironmentDoctorReport, LauncherState,
 };
 use crate::installer::{
-    install_vr_mode_for_dir, launch_vr_game_for_dir, remount_existing_vr_sandbox,
+    install_vr_mode_for_dir, launch_vr_game_for_dir_with_progress, remount_existing_vr_sandbox,
     restore_vanilla_mode_for_dir,
 };
+use serde::Serialize;
+use tauri::Emitter;
 use crate::offline_mp::{
     deploy_cached_offline_mp_now, diagnose_409_in_dir, fix_409_in_dir, get_offline_mp_status_now,
-    launch_offline_mp_vr_now, load_persisted_offline_settings, read_effective_offline_account,
-    save_effective_offline_account, save_offline_mp_settings_now, set_offline_mp_ai_mode_now,
-    start_download_offline_mp_extension, start_import_offline_mp_zip, OfflineMp409Report,
-    OfflineMpAccount, OfflineMpAccountInput, OfflineMpSaveResult, OfflineMpSettings,
-    OfflineMpStatus,
+    launch_offline_mp_vr_now_with_progress, load_persisted_offline_settings,
+    read_effective_offline_account, save_effective_offline_account, save_offline_mp_settings_now,
+    set_offline_mp_ai_mode_now, start_download_offline_mp_extension, start_import_offline_mp_zip,
+    OfflineMp409Report, OfflineMpAccount, OfflineMpAccountInput, OfflineMpSaveResult,
+    OfflineMpSettings, OfflineMpStatus,
 };
 use std::path::{Path, PathBuf};
 use windows::core::{HRESULT, PCWSTR};
@@ -209,14 +211,34 @@ async fn restore_vanilla_mode() -> Result<LauncherState, String> {
     .map_err(|e| format!("还原任务中断: {e}"))?
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LaunchStatusEvent {
+    stage: String,
+    message: String,
+}
+
 #[tauri::command]
-async fn launch_vr_game() -> Result<LauncherState, String> {
-    tauri::async_runtime::spawn_blocking(|| {
+async fn launch_vr_game(app: tauri::AppHandle) -> Result<LauncherState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
         let game_dir = resolve_effective_game_dir()
             .ok_or_else(|| "未检测到《战地风云 1》游戏目录，请先手动选择目录。".to_string())?;
         let payload = discover_payload_paths();
         let profsave = profsave_profile_path();
-        let msg = launch_vr_game_for_dir(&game_dir, payload.as_ref(), profsave.as_deref())?;
+        let msg = launch_vr_game_for_dir_with_progress(
+            &game_dir,
+            payload.as_ref(),
+            profsave.as_deref(),
+            |stage, message| {
+                let _ = app.emit(
+                    "launch-status",
+                    LaunchStatusEvent {
+                        stage: stage.to_string(),
+                        message: message.to_string(),
+                    },
+                );
+            },
+        )?;
         Ok(build_launcher_state(msg))
     })
     .await
@@ -366,13 +388,49 @@ async fn apply_offline_mp_preset(preset: String) -> Result<OfflineMpSaveResult, 
 }
 
 #[tauri::command]
-async fn launch_offline_mp_vr() -> Result<OfflineMpStatus, String> {
-    tauri::async_runtime::spawn_blocking(launch_offline_mp_vr_now)
-        .await
-        .map_err(|e| format!("启动离线多人任务中断: {e}"))?
+async fn launch_offline_mp_vr(
+    app: tauri::AppHandle,
+    game_dir: Option<String>,
+) -> Result<OfflineMpStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let override_dir = game_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| normalize_game_dir(Path::new(s)));
+        launch_offline_mp_vr_now_with_progress(override_dir.as_deref(), |stage, message| {
+            let _ = app.emit(
+                "launch-status",
+                LaunchStatusEvent {
+                    stage: stage.to_string(),
+                    message: message.to_string(),
+                },
+            );
+        })
+    })
+    .await
+    .map_err(|e| format!("启动离线多人任务中断: {e}"))?
+}
+
+fn cleanup_stale_prev_exe_best_effort() {
+    let Ok(cur_exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = cur_exe.parent() else {
+        return;
+    };
+    let prev = dir.join("BF1VRLauncher.prev.exe");
+    if prev.is_file()
+        && !prev
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&cur_exe.to_string_lossy())
+    {
+        let _ = std::fs::remove_file(&prev);
+    }
 }
 
 pub fn run() {
+    cleanup_stale_prev_exe_best_effort();
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             get_launcher_state,

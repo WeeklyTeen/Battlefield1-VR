@@ -6,6 +6,7 @@
     enableDynamic3DReticle: true,
     enableComfortVignette: true,
     turretStickSensitivity: 1.0,
+    tripodAimSensitivity: 1.0,
     oneHandedWeightDamping: 1.0,
     weaponAimPitchOffsetDeg: 0.0,
     resolutionScale: 1.0,
@@ -79,7 +80,7 @@
   });
 
   const PREVIEW_STATE = Object.freeze({
-    launcherVersion: '0.0.4-beta1',
+    launcherVersion: '0.0.4-beta2',
     gameDir: '',
     platform: 'Unknown',
     installMode: 'Uninstalled',
@@ -179,6 +180,7 @@
     launchNotice: null, // { tone: 'neutral' | 'ok' | 'warn' | 'err', text: string }
     offlineNotice: null,
     settingsNotice: null,
+    activeLaunchTarget: null, // 'launch' | 'offline' | null
   };
 
   const els = {
@@ -312,6 +314,8 @@
     valSnapTurn: document.getElementById('val-snap-turn'),
     ctrlTurretSens: document.getElementById('ctrl-turret-sens'),
     valTurretSens: document.getElementById('val-turret-sens'),
+    ctrlTripodSens: document.getElementById('ctrl-tripod-sens'),
+    valTripodSens: document.getElementById('val-tripod-sens'),
     ctrlWeightDamp: document.getElementById('ctrl-weight-damp'),
     valWeightDamp: document.getElementById('val-weight-damp'),
     ctrlPitchOffset: document.getElementById('ctrl-pitch-offset'),
@@ -504,7 +508,7 @@
       return;
     }
 
-    els.version.textContent = info.launcherVersion || '0.0.4-beta1';
+    els.version.textContent = info.launcherVersion || '0.0.4-beta2';
 
     // Platform badge
     const platformLabel =
@@ -1076,6 +1080,12 @@
     els.valTurretSens.textContent = Number(els.ctrlTurretSens.value).toFixed(2);
     els.ctrlTurretSens.disabled = state.busy;
 
+    const tripodRaw = Number(cfg.tripodAimSensitivity);
+    const tripod = Number.isFinite(tripodRaw) ? Math.min(4.0, Math.max(0.25, tripodRaw)) : 1.0;
+    els.ctrlTripodSens.value = tripod.toFixed(2);
+    els.valTripodSens.textContent = tripod.toFixed(2);
+    els.ctrlTripodSens.disabled = state.busy;
+
     const damp = Number(cfg.oneHandedWeightDamping);
     els.ctrlWeightDamp.value = Number.isFinite(damp) ? damp.toFixed(2) : '1.00';
     els.valWeightDamp.textContent = Number(els.ctrlWeightDamp.value).toFixed(2);
@@ -1324,7 +1334,8 @@
       return;
     }
     state.busy = true;
-    const busyNotice = { tone: 'neutral', text: '正在校验 VR 沙盒并启动离线多人战局（BF1OFFLINE.exe）…' };
+    state.activeLaunchTarget = fromLaunchTab ? 'launch' : 'offline';
+    const busyNotice = { tone: 'neutral', text: '正在检测 EA App 并启动离线多人战局（BF1OFFLINE.exe）…' };
     if (fromLaunchTab) {
       state.launchNotice = busyNotice;
     } else {
@@ -1360,6 +1371,7 @@
         state.offlineNotice = errNotice;
       }
     } finally {
+      state.activeLaunchTarget = null;
       state.busy = false;
       renderAllPanels();
     }
@@ -1425,10 +1437,11 @@
     if (action === 'launch') {
       const busyMsg =
         mode === 'Uninstalled'
-          ? '正在安装 VR 模式并启动《战地风云 1》…'
+          ? '正在安装 VR 模式并检测 EA App 运行状态…'
           : mode === 'VanillaOnline'
-            ? '正在启用 VR 模式并启动《战地风云 1》…'
-            : '正在启动《战地风云 1》单人战役 VR…';
+            ? '正在启用 VR 模式并检测 EA App 运行状态…'
+            : '正在检测 EA App 并启动《战地风云 1》单人战役 VR…';
+      state.activeLaunchTarget = 'launch';
       setBusy(true, busyMsg);
       try {
         const updated = await invokeCommand('launch_vr_game');
@@ -1446,6 +1459,7 @@
       } catch (err) {
         state.launchNotice = { tone: 'err', text: formatError(err) };
       } finally {
+        state.activeLaunchTarget = null;
         state.busy = false;
         renderAllPanels();
       }
@@ -1826,6 +1840,7 @@
       enableDynamic3DReticle: Boolean(state.config.enableDynamic3DReticle),
       enableComfortVignette: Boolean(state.config.enableComfortVignette),
       turretStickSensitivity: Number(state.config.turretStickSensitivity),
+      tripodAimSensitivity: Number(state.config.tripodAimSensitivity),
       oneHandedWeightDamping: Number(state.config.oneHandedWeightDamping),
       weaponAimPitchOffsetDeg: Number(state.config.weaponAimPitchOffsetDeg),
       resolutionScale: Number(state.config.resolutionScale),
@@ -2147,6 +2162,14 @@
       setNotice(els.settingsNotice, null);
     });
 
+    els.ctrlTripodSens.addEventListener('input', () => {
+      state.config.tripodAimSensitivity = Number(els.ctrlTripodSens.value);
+      state.configDirty = true;
+      state.settingsNotice = null;
+      els.valTripodSens.textContent = state.config.tripodAimSensitivity.toFixed(2);
+      setNotice(els.settingsNotice, null);
+    });
+
     els.ctrlWeightDamp.addEventListener('input', () => {
       state.config.oneHandedWeightDamping = Number(els.ctrlWeightDamp.value);
       state.configDirty = true;
@@ -2202,8 +2225,28 @@
     });
   }
 
+  function bindTauriEvents() {
+    if (window.__TAURI__ && window.__TAURI__.event && typeof window.__TAURI__.event.listen === 'function') {
+      window.__TAURI__.event.listen('launch-status', (event) => {
+        const payload = event && event.payload;
+        if (!payload || !payload.message || !state.busy) {
+          return;
+        }
+        const nextNotice = { tone: 'neutral', text: String(payload.message) };
+        if (state.activeLaunchTarget === 'offline') {
+          state.offlineNotice = nextNotice;
+          setNotice(els.offlineNotice, state.offlineNotice);
+        } else {
+          state.launchNotice = nextNotice;
+          setNotice(els.launchNotice, state.launchNotice);
+        }
+      }).catch(() => {});
+    }
+  }
+
   async function init() {
     bindEvents();
+    bindTauriEvents();
     renderAllPanels();
     await refreshLauncherState(false);
     await loadConfig(false);

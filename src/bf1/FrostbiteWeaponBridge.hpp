@@ -53,6 +53,10 @@ namespace IdkKey {
     inline constexpr uint8_t F6        = 0x40;
     inline constexpr uint8_t F7        = 0x41;
     inline constexpr uint8_t F8        = 0x42;
+    inline constexpr uint8_t ArrowUp   = 0xC8;
+    inline constexpr uint8_t ArrowLeft = 0xCB;
+    inline constexpr uint8_t ArrowRight = 0xCD;
+    inline constexpr uint8_t ArrowDown = 0xD0;
 } // namespace IdkKey
 
 /**
@@ -78,7 +82,7 @@ enum class WeaponHapticClass : uint8_t {
     MeleeOrGadget = 6,
 };
 
-// Wave 12: Phase 1 全量载具与武器席位 9 大统一 VR 操控原型（W1-W4 武器/乘员位 + D1-D3 陆海空悬停驾驶位 + D4/D5 安全桩）
+// Wave 12 / 13: 全量载具与武器席位 9 大统一 VR 操控原型（W1-W4 武器/乘员位 + D1-D3 陆海空悬停驾驶位 + D4 固定翼飞机/信鸽 + D5 战马骑兵）
 enum class VehicleSeatArchetype : uint8_t {
     None                   = 0,
     W1_OpenPintle          = 1,
@@ -88,8 +92,10 @@ enum class VehicleSeatArchetype : uint8_t {
     D1_TransportDriver     = 5,
     D2_CombatDriver        = 6,
     D3_HoverAirshipPilot   = 7,
-    D4_FixedWingPilot_Stub = 8,
-    D5_CavalryRider_Stub   = 9,
+    D4_FixedWingPilot      = 8,
+    D4_FixedWingPilot_Stub = D4_FixedWingPilot,
+    D5_CavalryRider        = 9,
+    D5_CavalryRider_Stub   = D5_CavalryRider,
 };
 
 // Wave 12: 载具原生光学瞄具 / 观察缝 / 望远镜 / 向下投弹镜几何形态分类
@@ -239,10 +245,11 @@ struct WeaponBridgeInput {
     bool stabilizeAimHeld = false;                  // 左扳机精细瞄准平滑开关
     bool opticalScopeActive = false;                // 光学瞄具/潜望镜开镜状态
 
-    // Wave 5: 固定三脚架机枪“按住握持键 + 手与支点杠杆”输入 + 胸口投雷视线同步请求
+    // Wave 5 / 14: 固定三脚架与载具支架机枪 (W1_OpenPintle) 统一杠杆瞄准输入 + 胸口投雷视线同步请求
     bool mountedLeftGripHeld = false;
     bool mountedRightGripHeld = false;
     float tripodTwoHandSmoothHz = 8.5f;
+    float tripodAimSensitivity = 1.0f;       // Wave 14: [0.25 .. 4.00] 全部 W1 支架/三脚架/载具机枪统一跟手灵敏度倍率
     bool grenadeQuickThrowTriggered = false; // 本帧触发胸口拉雷：开启 ~0.65s 视线中心投掷方向锁定窗口
 
     // Wave 5.1: 伸手/低头长按握持键 (>=0.25s) 拾取地面掉落武器时置 true，临时将士兵瞄准俯仰同步至头显视线以确保寒霜拾取射线命中地面武器
@@ -260,6 +267,11 @@ struct WeaponBridgeInput {
     float airshipAltitudeAxis = 0.0f;
     bool airshipDownwardBombSightActive = false;
     int8_t requestedVehicleSlot = -1;
+
+    // Wave 13: D4 固定翼向下投弹镜（低头 + 左扳机）与 D5 骑兵策马冲刺输入
+    bool aircraftDownwardBombSightActive = false;
+    bool cavalrySprintHeld = false;
+    float seatRigSnapTurnYawRad = 0.0f;
 };
 
 struct WeaponBridgeState {
@@ -418,6 +430,29 @@ struct WeaponBridgeState {
     VehicleOpticalSightShape vehicleOpticalSightShape = VehicleOpticalSightShape::None;
     float vehicleOpticalZoomFovDeg = 55.0f;
     char vehicleSlotLabels[4][12]{ {""}, {""}, {""}, {""} };
+    bool isFull360RotatingTurret = false;
+
+    // Wave 13: D4 固定翼飞机/空中 W1-W4 机身三维态、原版 3P 信鸽保护与 D5 骑兵 1P 马鞍态
+    bool inFixedWingPilot = false;
+    bool inFixedWingAirframe = false;
+    bool isWarPigeon3P = false;
+    bool aircraftBombSlotActive = false;
+    bool isAircraftBellyBombCamActive = false;      // Wave 14: D4 固定翼腹部向下投弹镜相机 (#56) 激活态，供渲染侧计算精确机身离地偏移
+    bool inCavalryRider = false;
+    bool inCavalryMeleeWeapon = false;
+    bool overrideVehicleEyeWorldPos = false;
+    bool hasBombSightEyeWorldPos = false;
+    DirectX::XMFLOAT3 bombSightEyeWorldPos{ 0.0f, 0.0f, 0.0f };
+    bool allowSeatRigSnapTurn = false;
+    bool seatSnapTurnWrap360 = false;
+    float seatSnapTurnMinYawRad = -DirectX::XM_PI;
+    float seatSnapTurnMaxYawRad = DirectX::XM_PI;
+    bool hasCavalryAimYaw = false;
+    float cavalryAimYawRad = 0.0f;
+
+    // Wave 13.2: 头显正下方实时物理地形高度探测（供卧倒/斜坡/弹坑防穿地硬托底）
+    bool hasGroundHeightUnderHmd = false;
+    float groundHeightUnderHmd = 0.0f;
 };
 
 struct WeaponBridgeDiagnostics {
@@ -1165,6 +1200,43 @@ public:
     //       2) 仅 wrapYaw360==true 时才对 errYaw 做跨 ±π 最短弧绕回，受限三脚架绝不穿越后方 180° 死区，跨越 0° 零跳变；
     //       3) 基于实机反汇编解析缩放 (IMouse+0x18 * 0.1 * ZoomLevel[0]=0.4 -> countsPerRad = 25.0 / sens * onlineScale) +
     //          无阻尼单帧无差拍比例增益 propGain = 1.0f + 上限 3200 counts/tick，实现常态 100% 零阻尼 1:1 瞬时跟随！
+    static constexpr float kMinMountedOnlineCountsScale = 0.35f;
+    static constexpr float kMaxMountedOnlineCountsScale = 6.00f;
+
+    // Wave 14 纯数学函数：有界 [0.35x, 6.00x] 炮塔/支架机枪在线闭环 countsPerRad 比例自整定
+    //   - 自动补偿各载具席位不同的 VehicleMouseSensitivity / Turret 缩放系数（解决旧 1.55x 天花板导致空战/坦克副手支架机枪跟手迟滞！）；
+    //   - 仅当 |prevDx| >= 6 且实际转角与预期同向且 >= 12% 预期转角时更新，防止顶到机械止挡时风偏拉满。
+    static inline float UpdateMountedOnlineCountsScale(
+        float curScale,
+        int32_t prevDx,
+        float prevMouseSens,
+        float actualDeltaYawRad) noexcept
+    {
+        float safeScale = std::clamp(
+            std::isfinite(curScale) ? curScale : 1.0f,
+            kMinMountedOnlineCountsScale,
+            kMaxMountedOnlineCountsScale);
+        if (std::abs(prevDx) < 6 || !std::isfinite(actualDeltaYawRad)) {
+            return safeScale;
+        }
+        const float safeSens = std::clamp(
+            std::isfinite(prevMouseSens) ? prevMouseSens : 0.07f, 0.01f, 2.0f);
+        const float expectedDeltaYaw = static_cast<float>(prevDx) * (safeSens / 25.0f);
+        if (actualDeltaYawRad * expectedDeltaYaw > 0.0f &&
+            std::fabs(actualDeltaYawRad) >= 0.12f * std::fabs(expectedDeltaYaw))
+        {
+            const float measured = std::clamp(
+                expectedDeltaYaw / actualDeltaYawRad,
+                kMinMountedOnlineCountsScale,
+                kMaxMountedOnlineCountsScale);
+            safeScale = std::clamp(
+                safeScale * 0.60f + measured * 0.40f,
+                kMinMountedOnlineCountsScale,
+                kMaxMountedOnlineCountsScale);
+        }
+        return safeScale;
+    }
+
     static inline void ComputeMountedTurretServoMouseDelta(
         float curSimYawRad,
         float curSimPitchRad,
@@ -1200,8 +1272,11 @@ public:
         constexpr float kPropGain      = 1.0f;    // Wave 4.2: 100% 零阻尼单帧无差拍 1:1 跟随
         constexpr float kMaxCountsStep = 3200.0f;
         const float sens = std::clamp(std::isfinite(mouseSensitivity) ? mouseSensitivity : 0.07f, 0.01f, 2.0f);
-        const float scaleMult = std::clamp(std::isfinite(onlineCountsScale) ? onlineCountsScale : 1.0f, 0.65f, 1.55f);
-        const float countsPerRad = (25.0f / sens) * scaleMult; // sens=0.07 时 357.14 counts/rad (1/(0.07*0.1*0.4))
+        const float scaleMult = std::clamp(
+            std::isfinite(onlineCountsScale) ? onlineCountsScale : 1.0f,
+            kMinMountedOnlineCountsScale,
+            kMaxMountedOnlineCountsScale);
+        const float countsPerRad = (25.0f / sens) * scaleMult; // sens=0.07 时 357.14 * scaleMult counts/rad
 
         if (std::fabs(errYaw) <= kDeadzoneRad) {
             inOutFracX = 0.0f;
@@ -1533,16 +1608,19 @@ public:
     // Wave 5 纯数学函数：三脚架“握把 + 支点”杠杆瞄准 & 二阶临界阻尼后坐力回弹
     // =========================================================================
 
-    // Wave 5 纯数学函数：固定三脚架机枪“握把 + 支点”真实枪尾杠杆瞄准（彻底解耦手柄手腕俯仰旋转！）
-    //   - 仅使用左右手握把世界平移坐标 (rightHandWorldPos / leftHandWorldPos) 与三脚架支点 (pivotWorld)，完全忽略手柄旋转！
-    //   - 零跳变离合锁存 (Clutch Re-Index):
-    //       * 当抓握状态 gripMask (bit0=rightGripHeld, bit1=leftGripHeld) 发生改变（如首次按下握持键、或单手<->双手切换）时，
-    //         按当前握把点 activeGripPos 与支点距离 L = clamp(|pivotWorld - activeGripPos|, 0.30f, 0.75f)
-    //         锁存虚拟支点 inOutVirtualPivot = activeGripPos + L * inOutParkedAimDir，实现按下瞬间 0.00° 零跳变！
-    //       * 按住期间：rawDir = normalize(inOutVirtualPivot - activeGripPos)（真实枪尾杠杆：抬手=枪尾升->枪口下压，手左移=枪口右摆！）；
-    //       * 双手同握 (rightGripHeld && leftGripHeld)：activeGripPos = 0.5*(L+R)，并以 twoHandSmoothHz (默认 8.5Hz) 做重机枪指数低通平滑；
-    //       * 单手握持：activeGripPos = 当前按住的手，高响应 (~28Hz) 跟随；
-    //       * 双手均松开 (!rightGripHeld && !leftGripHeld)：100% 保持并返回 inOutParkedAimDir，机枪稳稳停在松手角度！
+    // Wave 5 / 14 纯数学函数：全部 W1 支架/三脚架/载具机枪统一跟手枪尾杠杆瞄准（彻底解耦手柄手腕俯仰旋转！）
+    //   - 仅使用左右手握把平移位移，完全忽略手柄旋转；
+    //   - Wave 14 统一跟手杠杆模型（彻底消除旧版按各载具 mountBase 距离 0.30..0.75m 导致副手支架机枪灵敏度暴跌 2.4x 与边缘衰减/前推奇点！）：
+    //       * 所有 W1 支架/三脚架/副手/防空/船载机枪共用单一基准杠杆半径 kUnifiedTripodLeverMeters = 0.22f，
+    //         有效角增益 = safeSens / kUnifiedTripodLeverMeters（默认 1.0x 时手部平移 10cm ≈ 26.0°、15cm ≈ 39.1°，全域线性跟手）；
+    //       * aimSensitivity 在 [0.25f, 4.00f] 范围内线性缩放角灵敏度（由启动器统一配置）；
+    //       * 对滤波后握把点 inOutVirtualPivot 做指数跟随，仅分解垂直于当前枪口朝向的横向步进驱动球面弧旋（前后推拉零奇点、往返零漂移）；
+    //       * 零跳变离合锁存 (Clutch Re-Index)：首次按下或单双手切换瞬间直接锁存 activeGripPos，实现 0.00° 零跳变；
+    //       * 单手握持采用高带宽 45 Hz 跟手响应，双手握持按 twoHandSmoothHz 稳枪平滑，双手均松开 100% 锁定停放角。
+    static constexpr float kUnifiedTripodLeverMeters = 0.22f;
+    static constexpr float kMinTripodAimSensitivity  = 0.25f;
+    static constexpr float kMaxTripodAimSensitivity  = 4.00f;
+
     static inline DirectX::XMFLOAT3 ComputeTripodPivotLeverAimDirection(
         const DirectX::XMFLOAT3& pivotWorld,
         const DirectX::XMFLOAT3& rightHandWorldPos,
@@ -1554,7 +1632,8 @@ public:
         DirectX::XMFLOAT3& inOutParkedAimDir,
         bool& inOutHasParkedAimDir,
         DirectX::XMFLOAT3& inOutVirtualPivot,
-        uint8_t& inOutPrevGripMask) noexcept
+        uint8_t& inOutPrevGripMask,
+        float aimSensitivity = 1.0f) noexcept
     {
         auto norm3 = [](float x, float y, float z, DirectX::XMFLOAT3 fallback) noexcept -> DirectX::XMFLOAT3 {
             const float len = std::sqrt(x * x + y * y + z * z);
@@ -1596,45 +1675,180 @@ public:
             activeGripPos = leftHandWorldPos;
         }
 
-        // 抓握状态变化（首次按下 / 单双手切换）：零跳变离合锁存虚拟支点
-        if (gripMask != inOutPrevGripMask) {
-            const float pdx = pivotWorld.x - activeGripPos.x;
-            const float pdy = pivotWorld.y - activeGripPos.y;
-            const float pdz = pivotWorld.z - activeGripPos.z;
-            const float rawDist = std::sqrt(pdx * pdx + pdy * pdy + pdz * pdz);
-            const float leverLen = std::clamp(std::isfinite(rawDist) ? rawDist : 0.45f, 0.30f, 0.75f);
-            inOutVirtualPivot = DirectX::XMFLOAT3(
-                activeGripPos.x + inOutParkedAimDir.x * leverLen,
-                activeGripPos.y + inOutParkedAimDir.y * leverLen,
-                activeGripPos.z + inOutParkedAimDir.z * leverLen);
+        if (!std::isfinite(activeGripPos.x) || !std::isfinite(activeGripPos.y) || !std::isfinite(activeGripPos.z)) {
+            return inOutParkedAimDir;
+        }
+
+        // 抓握状态变化（首次按下 / 单双手切换）：零跳变离合锁存滤波握持锚点
+        if (gripMask != inOutPrevGripMask ||
+            !std::isfinite(inOutVirtualPivot.x) ||
+            !std::isfinite(inOutVirtualPivot.y) ||
+            !std::isfinite(inOutVirtualPivot.z))
+        {
+            inOutVirtualPivot = activeGripPos;
             inOutPrevGripMask = gripMask;
             return inOutParkedAimDir;
         }
 
-        // 持续按住期间：真实枪尾杠杆向量 (virtualPivot - activeGripPos)
-        const float vx = inOutVirtualPivot.x - activeGripPos.x;
-        const float vy = inOutVirtualPivot.y - activeGripPos.y;
-        const float vz = inOutVirtualPivot.z - activeGripPos.z;
-        const float vLen = std::sqrt(vx * vx + vy * vy + vz * vz);
-        DirectX::XMFLOAT3 rawDir = inOutParkedAimDir;
-        if (std::isfinite(vLen) && vLen >= 0.08f) {
-            rawDir = DirectX::XMFLOAT3(vx / vLen, vy / vLen, vz / vLen);
-        }
-
+        // 持续按住期间：指数跟踪滤波握持点（零位移丢失、往返零漂移），按垂直枪轴横向步进做统一灵敏度球面枪尾杠杆旋转
         const float dt = std::clamp(std::isfinite(dtSeconds) ? dtSeconds : 0.0111f, 0.0f, 0.10f);
         const float cutoffHz = (gripMask == 3u)
-            ? std::clamp(std::isfinite(twoHandSmoothHz) ? twoHandSmoothHz : 8.5f, 1.0f, 60.0f)
-            : 28.0f;
+            ? std::clamp(std::isfinite(twoHandSmoothHz) ? twoHandSmoothHz : 18.0f, 1.0f, 60.0f)
+            : 45.0f;
         const float alpha = (dt > 1e-6f)
             ? std::clamp(1.0f - std::exp(-DirectX::XM_2PI * cutoffHz * dt), 0.0f, 1.0f)
             : 1.0f;
 
-        inOutParkedAimDir = norm3(
-            inOutParkedAimDir.x + (rawDir.x - inOutParkedAimDir.x) * alpha,
-            inOutParkedAimDir.y + (rawDir.y - inOutParkedAimDir.y) * alpha,
-            inOutParkedAimDir.z + (rawDir.z - inOutParkedAimDir.z) * alpha,
-            inOutParkedAimDir);
+        const float stepX = (activeGripPos.x - inOutVirtualPivot.x) * alpha;
+        const float stepY = (activeGripPos.y - inOutVirtualPivot.y) * alpha;
+        const float stepZ = (activeGripPos.z - inOutVirtualPivot.z) * alpha;
+        inOutVirtualPivot.x += stepX;
+        inOutVirtualPivot.y += stepY;
+        inOutVirtualPivot.z += stepZ;
+
+        // 剔除沿枪管轴向的前后推拉分量，彻底消除高灵敏度下前推穿支点翻转奇点
+        const float dotAlong =
+            stepX * inOutParkedAimDir.x +
+            stepY * inOutParkedAimDir.y +
+            stepZ * inOutParkedAimDir.z;
+        const float perpX = stepX - dotAlong * inOutParkedAimDir.x;
+        const float perpY = stepY - dotAlong * inOutParkedAimDir.y;
+        const float perpZ = stepZ - dotAlong * inOutParkedAimDir.z;
+        const float perpLen = std::sqrt(perpX * perpX + perpY * perpY + perpZ * perpZ);
+
+        if (std::isfinite(perpLen) && perpLen > 1e-6f) {
+            const float safeSens = std::clamp(
+                std::isfinite(aimSensitivity) ? aimSensitivity : 1.0f,
+                kMinTripodAimSensitivity,
+                kMaxTripodAimSensitivity);
+            const float effLever = kUnifiedTripodLeverMeters / safeSens;
+            const float deltaAngle = std::clamp(perpLen / effLever, 0.0f, DirectX::XM_PIDIV2);
+            // 真实枪尾杠杆极性：手部向 +perp 移动（如抬手/左移）-> 枪口向 -perp 摆动（如压低/右摆）
+            const float invLen = 1.0f / perpLen;
+            const float uX = -perpX * invLen;
+            const float uY = -perpY * invLen;
+            const float uZ = -perpZ * invLen;
+            const float c = std::cos(deltaAngle);
+            const float s = std::sin(deltaAngle);
+            inOutParkedAimDir = norm3(
+                inOutParkedAimDir.x * c + uX * s,
+                inOutParkedAimDir.y * c + uY * s,
+                inOutParkedAimDir.z * c + uZ * s,
+                inOutParkedAimDir);
+        }
         return inOutParkedAimDir;
+    }
+
+    // Wave 13 / 14 纯数学函数：炮座/机身局部空间 (Mount-Local) 统一跟手枪尾杠杆瞄准 + 右摇杆席位视角旋转同步
+    //   - 彻底消除高速飞行固定翼飞机 (60 m/s) 空中 W1 机枪在世界空间锁存虚拟支点被甩在机尾后的卡死 bug；
+    //   - 玩家在 W1 席位使用右摇杆旋转 VR 视角 (deltaRigSnapTurnYawRad, +CCW/Left) 时，同步绕炮座局部 +Up 轴旋转
+    //     inOutLocalParkedAimDir 并清零 inOutPrevGripMask 触发零跳变离合重锁存，使机枪朝向与握持点无缝跟随玩家转身；
+    //   - Wave 14: 透传统一灵敏度倍率 aimSensitivity ([0.25, 4.00])，保证固定三脚架、战机副手、坦克/装甲车/船载支架机枪手感完全一致！
+    static inline DirectX::XMFLOAT3 ComputeMountLocalTripodPivotLeverAimDirection(
+        const DirectX::XMFLOAT4X4& mountRefFbLinearMat,
+        const DirectX::XMFLOAT3& rightHandWorldPos,
+        const DirectX::XMFLOAT3& leftHandWorldPos,
+        bool rightGripHeld,
+        bool leftGripHeld,
+        float dtSeconds,
+        float twoHandSmoothHz,
+        float deltaRigSnapTurnYawRad,
+        DirectX::XMFLOAT3& inOutLocalParkedAimDir,
+        bool& inOutHasLocalParkedAimDir,
+        DirectX::XMFLOAT3& inOutLocalVirtualPivot,
+        uint8_t& inOutPrevGripMask,
+        float aimSensitivity = 1.0f) noexcept
+    {
+        auto norm3 = [](float x, float y, float z, DirectX::XMFLOAT3 fallback) noexcept -> DirectX::XMFLOAT3 {
+            const float len = std::sqrt(x * x + y * y + z * z);
+            if (!std::isfinite(len) || len < 1e-4f) return fallback;
+            return DirectX::XMFLOAT3(x / len, y / len, z / len);
+        };
+
+        // 正交化寒霜 LinearTransform 局部基: L = row0 (+Left), U = row1 (+Up), F = cross(L, U) (+Forward, 与 row2 同向)
+        const DirectX::XMFLOAT3 L = norm3(
+            mountRefFbLinearMat._11, mountRefFbLinearMat._12, mountRefFbLinearMat._13,
+            { -1.0f, 0.0f, 0.0f });
+        const float dotUL =
+            mountRefFbLinearMat._21 * L.x +
+            mountRefFbLinearMat._22 * L.y +
+            mountRefFbLinearMat._23 * L.z;
+        const DirectX::XMFLOAT3 U = norm3(
+            mountRefFbLinearMat._21 - dotUL * L.x,
+            mountRefFbLinearMat._22 - dotUL * L.y,
+            mountRefFbLinearMat._23 - dotUL * L.z,
+            { 0.0f, 1.0f, 0.0f });
+        DirectX::XMFLOAT3 F = norm3(
+            L.y * U.z - L.z * U.y,
+            L.z * U.x - L.x * U.z,
+            L.x * U.y - L.y * U.x,
+            { 0.0f, 0.0f, 1.0f });
+        const float dotFRow2 =
+            F.x * mountRefFbLinearMat._31 +
+            F.y * mountRefFbLinearMat._32 +
+            F.z * mountRefFbLinearMat._33;
+        if (std::isfinite(dotFRow2) && dotFRow2 < -1e-4f) {
+            F.x = -F.x;
+            F.y = -F.y;
+            F.z = -F.z;
+        }
+
+        const float px = std::isfinite(mountRefFbLinearMat._41) ? mountRefFbLinearMat._41 : 0.0f;
+        const float py = std::isfinite(mountRefFbLinearMat._42) ? mountRefFbLinearMat._42 : 0.0f;
+        const float pz = std::isfinite(mountRefFbLinearMat._43) ? mountRefFbLinearMat._43 : 0.0f;
+
+        if (inOutHasLocalParkedAimDir &&
+            std::isfinite(deltaRigSnapTurnYawRad) &&
+            std::fabs(deltaRigSnapTurnYawRad) > 1e-5f)
+        {
+            // 在 (L=+X, U=+Y, F=+Z) 局部系中，+d (CCW/左转) 将 +Z (+Forward) 旋向 +X (+Left)
+            const float cd = std::cos(deltaRigSnapTurnYawRad);
+            const float sd = std::sin(deltaRigSnapTurnYawRad);
+            auto rotLocalY = [cd, sd](DirectX::XMFLOAT3& v) noexcept {
+                const float nx =  v.x * cd + v.z * sd;
+                const float nz = -v.x * sd + v.z * cd;
+                v.x = nx;
+                v.z = nz;
+            };
+            rotLocalY(inOutLocalParkedAimDir);
+            rotLocalY(inOutLocalVirtualPivot);
+            // 炮手眼位 (basePos) 往往位于枪架支点 (pivotWorld) 后方 ~0.45m，右摇杆旋转围绕 basePos 而非支点原点；
+            // 清零 inOutPrevGripMask 触发单帧零跳变离合重锁存，彻底消除按住握持键转身时的反向踢枪误差！
+            inOutPrevGripMask = 0u;
+        }
+
+        auto worldToLocal = [&](const DirectX::XMFLOAT3& w) noexcept -> DirectX::XMFLOAT3 {
+            const float dx = (std::isfinite(w.x) ? w.x : px) - px;
+            const float dy = (std::isfinite(w.y) ? w.y : py) - py;
+            const float dz = (std::isfinite(w.z) ? w.z : pz) - pz;
+            return DirectX::XMFLOAT3(
+                dx * L.x + dy * L.y + dz * L.z,
+                dx * U.x + dy * U.y + dz * U.z,
+                dx * F.x + dy * F.y + dz * F.z);
+        };
+
+        const DirectX::XMFLOAT3 rightLocal = worldToLocal(rightHandWorldPos);
+        const DirectX::XMFLOAT3 leftLocal  = worldToLocal(leftHandWorldPos);
+
+        const DirectX::XMFLOAT3 localAimDir = ComputeTripodPivotLeverAimDirection(
+            DirectX::XMFLOAT3(0.0f, 0.0f, 0.0f),
+            rightLocal,
+            leftLocal,
+            rightGripHeld,
+            leftGripHeld,
+            dtSeconds,
+            twoHandSmoothHz,
+            inOutLocalParkedAimDir,
+            inOutHasLocalParkedAimDir,
+            inOutLocalVirtualPivot,
+            inOutPrevGripMask,
+            aimSensitivity);
+
+        return norm3(
+            localAimDir.x * L.x + localAimDir.y * U.x + localAimDir.z * F.x,
+            localAimDir.x * L.y + localAimDir.y * U.y + localAimDir.z * F.y,
+            localAimDir.x * L.z + localAimDir.y * U.z + localAimDir.z * F.z,
+            F);
     }
 
     // Wave 5 纯数学函数：二阶临界阻尼后坐力弹簧解析步进（绝对稳定、零高频抖动、停火丝滑归零）
@@ -1692,6 +1906,30 @@ public:
         return hipRad + (minRad - hipRad) * smoothA;
     }
 
+    // Wave 13 纯函数：判定载具/战马席位 CWC 是否属于无 StanceFilter 门控的被动功能/维修/照明/补给挂件，
+    // 防止 Wing Repair / Flare Launcher / AmmoPouch 等挂件抢占主武器/航弹槽位！
+    static inline bool IsMountedPassiveUtilityWeaponName(const char* dmgName) noexcept {
+        if (!dmgName || dmgName[0] == '\0') {
+            return false;
+        }
+        return ContainsAsciiCaseInsensitive(dmgName, "wing repair") ||
+               ContainsAsciiCaseInsensitive(dmgName, "wingrepair") ||
+               ContainsAsciiCaseInsensitive(dmgName, "quick repair") ||
+               ContainsAsciiCaseInsensitive(dmgName, "quickrepair") ||
+               ContainsAsciiCaseInsensitive(dmgName, "emergency repair") ||
+               ContainsAsciiCaseInsensitive(dmgName, "speedboost") ||
+               ContainsAsciiCaseInsensitive(dmgName, "speed boost") ||
+               ContainsAsciiCaseInsensitive(dmgName, "smokescreen") ||
+               ContainsAsciiCaseInsensitive(dmgName, "smoke screen") ||
+               ContainsAsciiCaseInsensitive(dmgName, "flare launcher") ||
+               ContainsAsciiCaseInsensitive(dmgName, "flare_deploy") ||
+               ContainsAsciiCaseInsensitive(dmgName, "ammopouch") ||
+               ContainsAsciiCaseInsensitive(dmgName, "ammo pouch") ||
+               ContainsAsciiCaseInsensitive(dmgName, "ammocrate") ||
+               ContainsAsciiCaseInsensitive(dmgName, "bandages") ||
+               ContainsAsciiCaseInsensitive(dmgName, "medical");
+    }
+
     // Wave 6 零延迟坦克切弹种 UI 槽位选择器与仿真心跳驱动的 vt[44] 存活看门狗数据结构（纯逻辑，供运行时与 tests/test_math.cpp 共用）
     struct MountedSeatSlotCandidate {
         uintptr_t cwc = 0;
@@ -1702,6 +1940,7 @@ public:
         bool shootSpaceNearCam = false;
         bool cwcEcActive = false;
         bool hasWeaponFiring = false;
+        bool isPassiveUtility = false;
     };
 
     struct MountedSeatLivenessState {
@@ -1716,7 +1955,7 @@ public:
         uintptr_t provenCwc = 0;
     };
 
-    // Wave 6 纯函数：计算同席位所有武器槽位（entryPtr + 各槽位 cwc / StanceFilter / cwcActiveFlag / cwcEcActive）的 64 位 FNV-1a 状态签名。
+    // Wave 6 纯函数：计算同席位所有武器槽位（entryPtr + 各槽位 cwc / StanceFilter / cwcActiveFlag / cwcEcActive / isPassiveUtility）的 64 位 FNV-1a 状态签名。
     // 任意底层状态标志翻转即刻触发签名变化，用于在评分前零延迟清空历史降权锁存，彻底消除切回旧槽位时的 0.2s–0.4s UI 滞后！
     static inline uint64_t ComputeMountedSeatStateSignature(
         uintptr_t entryPtr,
@@ -1735,10 +1974,11 @@ public:
                 const MountedSeatSlotCandidate& c = candidates[i];
                 mix64(static_cast<uint64_t>(c.cwc));
                 const uint64_t flags =
-                    (c.hasStanceFilter ? 1ull : 0ull) |
-                    (c.stanceActive    ? 2ull : 0ull) |
-                    (c.cwcActiveFlag   ? 4ull : 0ull) |
-                    (c.cwcEcActive     ? 8ull : 0ull);
+                    (c.hasStanceFilter  ? 1ull  : 0ull) |
+                    (c.stanceActive     ? 2ull  : 0ull) |
+                    (c.cwcActiveFlag    ? 4ull  : 0ull) |
+                    (c.cwcEcActive      ? 8ull  : 0ull) |
+                    (c.isPassiveUtility ? 16ull : 0ull);
                 mix64(flags);
             }
         }
@@ -1751,7 +1991,8 @@ public:
     //      在评分前立即清空历史 demotedCwc / provenCwc / stallSimTicks，确保切回已降权武器在第 0 帧即刻生效；
     //   3) 当多武器席位中恰好有唯一一个槽位满足 cwcActiveFlag ([cwc + 0x28] & 0x04) 时，
     //      赋予 +220 / -120 的权威权重，即便 StanceFilter 偶发晚 1 tick 也能在 Frame 0 零延迟切对武器；
-    //   4) 仅当签名未变且多武器底层标志未能区分时，才启用后台 vt[44] 存活看门狗的 demotedCwc (-500) / provenCwc (+40) 兜底。
+    //   4) 当存在非被动功能武器时，对无 StanceFilter 门控的被动功能挂件施加 -260 降权，杜绝维修/照明弹/弹药包劫持主武器；
+    //   5) 仅当签名未变且多武器底层标志未能区分时，才启用后台 vt[44] 存活看门狗的 demotedCwc (-500) / provenCwc (+40) 兜底。
     static inline size_t SelectMountedWeaponSlotZeroLatency(
         uintptr_t entryPtr,
         const MountedSeatSlotCandidate* candidates,
@@ -1777,9 +2018,13 @@ public:
         }
 
         size_t activeFlagCount = 0;
+        bool hasNonUtilityCandidate = false;
         for (size_t i = 0; i < count; ++i) {
             if (candidates[i].cwcActiveFlag) {
                 ++activeFlagCount;
+            }
+            if (!candidates[i].isPassiveUtility) {
+                hasNonUtilityCandidate = true;
             }
         }
         const bool uniqueActiveFlag = (count >= 2u && activeFlagCount == 1u);
@@ -1810,6 +2055,9 @@ public:
             }
             if (c.hasWeaponFiring) {
                 score += 5;
+            }
+            if (hasNonUtilityCandidate && c.isPassiveUtility && !c.hasStanceFilter) {
+                score -= 260;
             }
             if (count >= 2u) {
                 if (inOutLiveness.demotedCwc != 0 && c.cwc == inOutLiveness.demotedCwc) {
@@ -1961,9 +2209,14 @@ public:
     }
 
     // 推进迫击炮“地面第一人称（随右摇杆绕炮座同步公转） <-> 空中炮弹跟随镜头”状态机与中心扩散虹膜过渡
-    // 修复：彻底移除基于 initialGroundCamPos 水平距离 dxzCam > 2.40m 的误判（原版地面环绕相机半径 ~2.6m，旋转 >60° 水平位移可达 ~5.2m），
+    //   - isVehicleIndirectArtillery == false (支援兵迫击炮)：
+    //       彻底移除基于 initialGroundCamPos 水平距离 dxzCam > 2.40m 的误判（原版地面环绕相机半径 ~2.6m，旋转 >60° 水平位移可达 ~5.2m），
     //       严格以相对炮座底盘的真实高度抬升 dby > 3.40m（或开火窗口内高度+三维距离联合抬升 / UavCamera）识别升空跟弹镜头，
     //       并在地面操炮期间每帧同步 mortarLiveYawRad 令玩家跪姿机位与视角围绕炮座平滑公转！
+    //   - isVehicleIndirectArtillery == true (陆海载具与固定重炮曲射火炮，如 Mark V 迫击炮坦克 / 火炮卡车迫击炮 / 装甲列车迫击炮 / BL 9.2)：
+    //       利用 state.initialGroundCamPos 存储实时 1P 席位相机相对车体底盘的基准偏移 restOffset = incomingCamPos - mortarBasePos，
+    //       爬坡/行驶百米始终同步更新 baseWorldPos 并平滑跟踪 restOffset（无论车体 2m 还是 12m 高，地面 elevAboveRest ≈ 0.0m），
+    //       开火升空跟弹与落地回舱均触发完整 0.095s 黑屏保持 + 0.38s 中心扩散虹膜渐出！
     static inline void StepMortarShellCameraAndBlinkState(
         MortarRuntimeState& state,
         uintptr_t entryPtr,
@@ -1973,7 +2226,8 @@ public:
         const DirectX::XMFLOAT3& mortarBasePos,
         float mortarLiveYawRad,
         float dtSeconds,
-        bool isUavOrProjectileCamera = false) noexcept
+        bool isUavOrProjectileCamera = false,
+        bool isVehicleIndirectArtillery = false) noexcept
     {
         const float dt = (std::isfinite(dtSeconds) && dtSeconds > 0.0f) ? (std::min)(dtSeconds, 0.20f) : 0.0111f;
 
@@ -2015,6 +2269,87 @@ public:
         }
 
         const bool sameEntry = state.latchedAnchor && (entryPtr != 0) && (state.entryPtr == entryPtr);
+        if (isVehicleIndirectArtillery) {
+            const DirectX::XMFLOAT3 curRestOffset(
+                incomingCamPos.x - mortarBasePos.x,
+                incomingCamPos.y - mortarBasePos.y,
+                incomingCamPos.z - mortarBasePos.z);
+            if (!sameEntry) {
+                state.entryPtr = entryPtr;
+                state.baseWorldPos = mortarBasePos;
+                state.initialGroundCamPos = curRestOffset;
+                state.baseYawRad = mortarLiveYawRad;
+                state.latchedAnchor = true;
+                state.inShellCamera = false;
+                state.timeSinceLastShotSec = 999.0f;
+                state.postFirePreBlinkTimerSec = 0.0f;
+            } else if (std::isfinite(mortarBasePos.x) && std::isfinite(mortarBasePos.y) && std::isfinite(mortarBasePos.z)) {
+                state.baseWorldPos = mortarBasePos;
+            }
+            state.entryGraceTimerSec = 0.45f;
+            if (firedShotThisTick) {
+                state.timeSinceLastShotSec = 0.0f;
+            } else {
+                state.timeSinceLastShotSec = (std::min)(999.0f, state.timeSinceLastShotSec + dt);
+            }
+
+            const DirectX::XMFLOAT3 restEyePos(
+                state.baseWorldPos.x + state.initialGroundCamPos.x,
+                state.baseWorldPos.y + state.initialGroundCamPos.y,
+                state.baseWorldPos.z + state.initialGroundCamPos.z);
+            const float rdx = incomingCamPos.x - restEyePos.x;
+            const float rdy = incomingCamPos.y - restEyePos.y;
+            const float rdz = incomingCamPos.z - restEyePos.z;
+            const float elevAboveRest = rdy;
+            const float dxzRest = std::hypot(rdx, rdz);
+            const float distRest = std::sqrt(rdx * rdx + rdy * rdy + rdz * rdz);
+
+            const bool recentShotWindow = (state.timeSinceLastShotSec <= 14.0f);
+            const bool prevShellCam = state.inShellCamera;
+            if (!state.inShellCamera) {
+                if (isUavOrProjectileCamera ||
+                    (recentShotWindow &&
+                     (elevAboveRest > 2.40f ||
+                      (elevAboveRest > 1.40f && (dxzRest > 3.80f || distRest > 4.40f)))) ||
+                    (elevAboveRest > 4.20f && distRest > 6.00f))
+                {
+                    state.inShellCamera = true;
+                }
+            } else {
+                if (!isUavOrProjectileCamera &&
+                    elevAboveRest < 1.30f &&
+                    dxzRest < 3.20f &&
+                    distRest < 3.60f)
+                {
+                    state.inShellCamera = false;
+                }
+            }
+
+            if (sameEntry && !state.inShellCamera && !firedShotThisTick && state.timeSinceLastShotSec > 0.35f) {
+                if (std::fabs(curRestOffset.y - state.initialGroundCamPos.y) < 1.30f) {
+                    const float alpha = std::clamp(dt * 4.0f, 0.0f, 0.35f);
+                    state.initialGroundCamPos.x += (curRestOffset.x - state.initialGroundCamPos.x) * alpha;
+                    state.initialGroundCamPos.y += (curRestOffset.y - state.initialGroundCamPos.y) * alpha;
+                    state.initialGroundCamPos.z += (curRestOffset.z - state.initialGroundCamPos.z) * alpha;
+                } else if (state.timeSinceLastShotSec > 15.0f) {
+                    state.initialGroundCamPos = curRestOffset;
+                }
+            }
+
+            if (!state.inShellCamera && std::isfinite(mortarLiveYawRad)) {
+                state.baseYawRad = mortarLiveYawRad;
+            }
+
+            if (state.inShellCamera != prevShellCam) {
+                triggerBlinkCut();
+            } else if (firedShotThisTick && !state.inShellCamera) {
+                state.postFirePreBlinkTimerSec = 0.14f;
+            }
+
+            stepBlinkTimers();
+            return;
+        }
+
         if (!sameEntry) {
             state.entryPtr = entryPtr;
             state.baseWorldPos = mortarBasePos;
@@ -2473,10 +2808,14 @@ public:
             ContainsAsciiCaseInsensitive(vehTypeStr, "salmson") ||
             ContainsAsciiCaseInsensitive(vehTypeStr, "gotha") ||
             ContainsAsciiCaseInsensitive(vehTypeStr, "caproni") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "dh10") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "dh_10") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "brandenburg") ||
             ContainsAsciiCaseInsensitive(vehTypeStr, "muromets") ||
             ContainsAsciiCaseInsensitive(vehTypeStr, "pigeon") ||
             ContainsAsciiCaseInsensitive(vehTypeStr, "ft17") ||
             ContainsAsciiCaseInsensitive(vehTypeStr, "ft_17") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "ft-17") ||
             ContainsAsciiCaseInsensitive(vehTypeStr, "piercearrow") ||
             ContainsAsciiCaseInsensitive(vehTypeStr, "artillerytruck") ||
             ContainsAsciiCaseInsensitive(vehTypeStr, "markv") ||
@@ -2485,10 +2824,13 @@ public:
             ContainsAsciiCaseInsensitive(vehTypeStr, "putilov") ||
             ContainsAsciiCaseInsensitive(vehTypeStr, "garford") ||
             ContainsAsciiCaseInsensitive(vehTypeStr, "char2c") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "char-2c") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "char_2c") ||
             ContainsAsciiCaseInsensitive(vehTypeStr, "armoredtrain") ||
             ContainsAsciiCaseInsensitive(vehTypeStr, "dreadnought") ||
             ContainsAsciiCaseInsensitive(vehTypeStr, "ironduke") ||
             ContainsAsciiCaseInsensitive(vehTypeStr, "destroyer") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "hms_lance") ||
             ContainsAsciiCaseInsensitive(vehTypeStr, "zeppelin") ||
             ContainsAsciiCaseInsensitive(vehTypeStr, "airship") ||
             ContainsAsciiCaseInsensitive(vehTypeStr, "astratorres"))
@@ -2570,7 +2912,335 @@ public:
         return false;
     }
 
-    // Wave 12 核心纯函数：从权威 EBX 元数据分类 9 大 VR 席位原型 (W1-W4 / D1-D3 + D4/D5 安全桩)
+    // Wave 13 纯函数：识别原版 3P 飞行信鸽（单人战役信鸽、相机信鸽、圣沙蒙炮击召唤信鸽），严格排除圣沙蒙/伊利亚重轰本体车壳
+    static inline bool IsWarPigeonVehicle(
+        const char* vehTypeStr,
+        const char* vehNameSid) noexcept
+    {
+        const bool hasPigeon =
+            ContainsAsciiCaseInsensitive(vehTypeStr, "pigeon") ||
+            ContainsAsciiCaseInsensitive(vehNameSid, "pigeon");
+        if (!hasPigeon) {
+            return false;
+        }
+        const bool isExcludedHull =
+            ContainsAsciiCaseInsensitive(vehTypeStr, "ilyamuromets") ||
+            ContainsAsciiCaseInsensitive(vehNameSid, "ilyamuromets") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "chamond") ||
+            ContainsAsciiCaseInsensitive(vehNameSid, "chamond");
+        return !isExcludedHull;
+    }
+
+    // Wave 13 纯函数：识别全部固定翼飞机（单座战斗机/双座攻击机/三座轰炸机/四座重轰炸机），
+    // 严格排除齐柏林/C 级飞艇（zeppelin/airship/astratorres）以及原版 3P 信鸽（IsWarPigeonVehicle）！
+    static inline bool IsFixedWingAircraftVehicle(
+        const char* vehCategoryIcon,
+        const char* vehTypeStr,
+        const char* vehNameSid,
+        const char* inputConceptName) noexcept
+    {
+        if (IsWarPigeonVehicle(vehTypeStr, vehNameSid)) {
+            return false;
+        }
+        const bool isAirship =
+            ContainsAsciiCaseInsensitive(vehCategoryIcon, "airship") ||
+            ContainsAsciiCaseInsensitive(vehCategoryIcon, "zeppelin") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "zeppelin") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "airship") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "astratorres") ||
+            ContainsAsciiCaseInsensitive(vehNameSid, "zeppelin") ||
+            ContainsAsciiCaseInsensitive(vehNameSid, "airship") ||
+            ContainsAsciiCaseInsensitive(vehNameSid, "astratorres");
+        if (isAirship) {
+            return false;
+        }
+        auto hasFixedWingToken = [](const char* s) noexcept -> bool {
+            return ContainsAsciiCaseInsensitive(s, "spad") ||
+                   ContainsAsciiCaseInsensitive(s, "camel") ||
+                   ContainsAsciiCaseInsensitive(s, "albatros") ||
+                   ContainsAsciiCaseInsensitive(s, "fokker") ||
+                   ContainsAsciiCaseInsensitive(s, "bristol") ||
+                   ContainsAsciiCaseInsensitive(s, "rumpler") ||
+                   ContainsAsciiCaseInsensitive(s, "halberstadt") ||
+                   ContainsAsciiCaseInsensitive(s, "salmson") ||
+                   ContainsAsciiCaseInsensitive(s, "gotha") ||
+                   ContainsAsciiCaseInsensitive(s, "caproni") ||
+                   ContainsAsciiCaseInsensitive(s, "dh10") ||
+                   ContainsAsciiCaseInsensitive(s, "dh_10") ||
+                   ContainsAsciiCaseInsensitive(s, "brandenburg") ||
+                   ContainsAsciiCaseInsensitive(s, "muromets") ||
+                   ContainsAsciiCaseInsensitive(s, "plane") ||
+                   ContainsAsciiCaseInsensitive(s, "fighter") ||
+                   ContainsAsciiCaseInsensitive(s, "bomber") ||
+                   ContainsAsciiCaseInsensitive(s, "attackplane");
+        };
+        return ContainsAsciiCaseInsensitive(inputConceptName, "airplane") ||
+               ContainsAsciiCaseInsensitive(vehCategoryIcon, "plane") ||
+               ContainsAsciiCaseInsensitive(vehCategoryIcon, "fighter") ||
+               ContainsAsciiCaseInsensitive(vehCategoryIcon, "bomber") ||
+               ContainsAsciiCaseInsensitive(vehCategoryIcon, "attackplane") ||
+               hasFixedWingToken(vehTypeStr) ||
+               hasFixedWingToken(vehNameSid);
+    }
+
+    // Wave 13 纯函数：判定固定翼飞机当前激活槽位是否为向下投弹武器（航弹/集束弹/战壕飞镖/空投水雷），
+    // 严格排除正前方鱼雷/轰炸机杀手火箭/机炮/机枪/照明弹/维修/加速/照相/补给槽！
+    static inline bool IsAircraftDownwardBombWeapon(const char* activeWeaponDmgName) noexcept {
+        if (!activeWeaponDmgName || activeWeaponDmgName[0] == '\0') {
+            return false;
+        }
+        if (ContainsAsciiCaseInsensitive(activeWeaponDmgName, "torpedo") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "killer") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "rocket") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "prieur") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "cannon") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "hmg") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "lmg") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "becker") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "flare") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "repair") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "speed") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "camera") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "supply") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, "_mg") ||
+            ContainsAsciiCaseInsensitive(activeWeaponDmgName, " mg"))
+        {
+            return false;
+        }
+        return ContainsAsciiCaseInsensitive(activeWeaponDmgName, "bomb") ||
+               ContainsAsciiCaseInsensitive(activeWeaponDmgName, "cluster") ||
+               ContainsAsciiCaseInsensitive(activeWeaponDmgName, "dart") ||
+               ContainsAsciiCaseInsensitive(activeWeaponDmgName, "250kg") ||
+               ContainsAsciiCaseInsensitive(activeWeaponDmgName, "125kg") ||
+               ContainsAsciiCaseInsensitive(activeWeaponDmgName, "50kg") ||
+               ContainsAsciiCaseInsensitive(activeWeaponDmgName, "10kg") ||
+               ContainsAsciiCaseInsensitive(activeWeaponDmgName, "navalmine");
+    }
+
+    // Wave 13 纯函数：判定固定翼飞机原版 Stance 2 腹部向下投弹镜相机 (#56) 是否激活：
+    //   - 相机 RegularView.Mesh != nullptr，或传入相机前向 (-row2) 相对机身局部 +Up (hullCam.row1) 剧烈俯视 (dot < -0.60f，
+    //     与飞机大坡度翻滚/筋斗无关，因为前向驾驶舱相机始终满足 dot(camFwd, hullUp) ≈ 0)。
+    static inline bool IsAircraftBellyBombCameraActive(
+        bool hasRegViewMesh,
+        const DirectX::XMFLOAT4X4& hullCamMat,
+        bool hasIncomingCam,
+        const DirectX::XMFLOAT4X4& incomingCamMat) noexcept
+    {
+        if (hasRegViewMesh) {
+            return true;
+        }
+        if (!hasIncomingCam) {
+            return false;
+        }
+        const float camFwdX = -incomingCamMat._31;
+        const float camFwdY = -incomingCamMat._32;
+        const float camFwdZ = -incomingCamMat._33;
+        const float camLen  = std::sqrt(camFwdX * camFwdX + camFwdY * camFwdY + camFwdZ * camFwdZ);
+
+        const float hullUpX = hullCamMat._21;
+        const float hullUpY = hullCamMat._22;
+        const float hullUpZ = hullCamMat._23;
+        const float hullLen = std::sqrt(hullUpX * hullUpX + hullUpY * hullUpY + hullUpZ * hullUpZ);
+
+        if (!std::isfinite(camLen) || camLen < 1e-4f || !std::isfinite(hullLen) || hullLen < 1e-4f) {
+            return false;
+        }
+        const float dotVal = (camFwdX * hullUpX + camFwdY * hullUpY + camFwdZ * hullUpZ) / (camLen * hullLen);
+        return std::isfinite(dotVal) && (dotVal < -0.60f);
+    }
+
+    // Wave 14 纯函数：判定是否应抑制寒霜载具相机自带 3D 黑筒/遮罩网格 (CameraComponentData::EnableCameraMesh = 0)
+    //   - D4 固定翼腹部投弹镜 #56 (isBellyBombCam) 激活全程（无论未按 LT 的 1P 座舱态，还是按住 LT 的 VR 圆形投弹镜态），
+    //     以及 D4/D3 向下投弹镜开启期间一律隐藏原版 3D 黑筒遮罩，防止未对齐的引擎 CameraMesh 遮挡 VRHudOverlay 圆形投弹观察窗！
+    static constexpr bool ShouldSuppressBombSightCameraMesh(
+        bool isFixedWingPilot,
+        bool isWarPigeon,
+        bool isBellyBombCam,
+        bool aircraftDownwardBombSightActive,
+        bool inHoverAirshipPilot,
+        bool airshipDownwardBombSightActive) noexcept
+    {
+        if (isWarPigeon) {
+            return false;
+        }
+        if (isFixedWingPilot && (isBellyBombCam || aircraftDownwardBombSightActive)) {
+            return true;
+        }
+        if (inHoverAirshipPilot && airshipDownwardBombSightActive) {
+            return true;
+        }
+        return false;
+    }
+
+    // Wave 13 纯函数：将世界坐标点投影至载具相机基底 (row0=+Right, row1=+Up, row2=+Back, row3=Origin) 局部坐标
+    static inline DirectX::XMFLOAT3 ExtractVehicleLocalPoint(
+        const DirectX::XMFLOAT4X4& hullCamMat,
+        const DirectX::XMFLOAT3& worldPt) noexcept
+    {
+        auto norm3 = [](float x, float y, float z, DirectX::XMFLOAT3 fallback) noexcept -> DirectX::XMFLOAT3 {
+            const float len = std::sqrt(x * x + y * y + z * z);
+            if (!std::isfinite(len) || len < 1e-4f) return fallback;
+            return DirectX::XMFLOAT3(x / len, y / len, z / len);
+        };
+        const DirectX::XMFLOAT3 R = norm3(hullCamMat._11, hullCamMat._12, hullCamMat._13, { 1.0f, 0.0f, 0.0f });
+        const float dotUR = hullCamMat._21 * R.x + hullCamMat._22 * R.y + hullCamMat._23 * R.z;
+        const DirectX::XMFLOAT3 U = norm3(
+            hullCamMat._21 - dotUR * R.x,
+            hullCamMat._22 - dotUR * R.y,
+            hullCamMat._23 - dotUR * R.z,
+            { 0.0f, 1.0f, 0.0f });
+        DirectX::XMFLOAT3 B = norm3(
+            R.y * U.z - R.z * U.y,
+            R.z * U.x - R.x * U.z,
+            R.x * U.y - R.y * U.x,
+            { 0.0f, 0.0f, 1.0f });
+        const float dotBRow2 = B.x * hullCamMat._31 + B.y * hullCamMat._32 + B.z * hullCamMat._33;
+        if (std::isfinite(dotBRow2) && dotBRow2 < -1e-4f) {
+            B.x = -B.x; B.y = -B.y; B.z = -B.z;
+        }
+        const float ox = std::isfinite(hullCamMat._41) ? hullCamMat._41 : 0.0f;
+        const float oy = std::isfinite(hullCamMat._42) ? hullCamMat._42 : 0.0f;
+        const float oz = std::isfinite(hullCamMat._43) ? hullCamMat._43 : 0.0f;
+        const float dx = (std::isfinite(worldPt.x) ? worldPt.x : ox) - ox;
+        const float dy = (std::isfinite(worldPt.y) ? worldPt.y : oy) - oy;
+        const float dz = (std::isfinite(worldPt.z) ? worldPt.z : oz) - oz;
+        return DirectX::XMFLOAT3(
+            dx * R.x + dy * R.y + dz * R.z,
+            dx * U.x + dy * U.y + dz * U.z,
+            dx * B.x + dy * B.y + dz * B.z);
+    }
+
+    // Wave 13 纯函数：将载具局部坐标点还原至世界坐标（使用正交化后的 hullCamMat 3x3 行基 + row3 原点）
+    static inline DirectX::XMFLOAT3 TransformVehicleLocalPointToWorld(
+        const DirectX::XMFLOAT4X4& hullCamMat,
+        const DirectX::XMFLOAT3& localPt) noexcept
+    {
+        auto norm3 = [](float x, float y, float z, DirectX::XMFLOAT3 fallback) noexcept -> DirectX::XMFLOAT3 {
+            const float len = std::sqrt(x * x + y * y + z * z);
+            if (!std::isfinite(len) || len < 1e-4f) return fallback;
+            return DirectX::XMFLOAT3(x / len, y / len, z / len);
+        };
+        const DirectX::XMFLOAT3 R = norm3(hullCamMat._11, hullCamMat._12, hullCamMat._13, { 1.0f, 0.0f, 0.0f });
+        const float dotUR = hullCamMat._21 * R.x + hullCamMat._22 * R.y + hullCamMat._23 * R.z;
+        const DirectX::XMFLOAT3 U = norm3(
+            hullCamMat._21 - dotUR * R.x,
+            hullCamMat._22 - dotUR * R.y,
+            hullCamMat._23 - dotUR * R.z,
+            { 0.0f, 1.0f, 0.0f });
+        DirectX::XMFLOAT3 B = norm3(
+            R.y * U.z - R.z * U.y,
+            R.z * U.x - R.x * U.z,
+            R.x * U.y - R.y * U.x,
+            { 0.0f, 0.0f, 1.0f });
+        const float dotBRow2 = B.x * hullCamMat._31 + B.y * hullCamMat._32 + B.z * hullCamMat._33;
+        if (std::isfinite(dotBRow2) && dotBRow2 < -1e-4f) {
+            B.x = -B.x; B.y = -B.y; B.z = -B.z;
+        }
+        const float ox = std::isfinite(hullCamMat._41) ? hullCamMat._41 : 0.0f;
+        const float oy = std::isfinite(hullCamMat._42) ? hullCamMat._42 : 0.0f;
+        const float oz = std::isfinite(hullCamMat._43) ? hullCamMat._43 : 0.0f;
+        const float lx = std::isfinite(localPt.x) ? localPt.x : 0.0f;
+        const float ly = std::isfinite(localPt.y) ? localPt.y : 0.0f;
+        const float lz = std::isfinite(localPt.z) ? localPt.z : 0.0f;
+        return DirectX::XMFLOAT3(
+            ox + lx * R.x + ly * U.x + lz * B.x,
+            oy + lx * R.y + ly * U.y + lz * B.y,
+            oz + lx * R.z + ly * U.z + lz * B.z);
+    }
+
+    // Wave 13 纯函数：判定骑兵当前激活武器是否为马刀/长枪近战武器
+    static inline bool IsCavalryMeleeWeaponName(const char* activeWeaponDmgName) noexcept {
+        if (!activeWeaponDmgName || activeWeaponDmgName[0] == '\0') {
+            return false;
+        }
+        return ContainsAsciiCaseInsensitive(activeWeaponDmgName, "saber") ||
+               ContainsAsciiCaseInsensitive(activeWeaponDmgName, "sabre") ||
+               ContainsAsciiCaseInsensitive(activeWeaponDmgName, "sword") ||
+               ContainsAsciiCaseInsensitive(activeWeaponDmgName, "lance") ||
+               ContainsAsciiCaseInsensitive(activeWeaponDmgName, "melee");
+    }
+
+    // Wave 13 纯函数：将骑兵相对马身的左摇杆 (stickX, stickY) 逆旋至 ClientAimEntity 当前水平瞄准偏航空间，
+    // 抵消原版 camrelativecontrol_horse 以瞄准/相机朝向解释 (ConceptMoveLR, ConceptMoveFB) 引起的侧向跑偏！
+    static inline void TransformCavalryStickToAimRelative(
+        float stickX,
+        float stickY,
+        float horseYawRad,
+        float activeAimYawRad,
+        float& outMoveLR,
+        float& outMoveFB) noexcept
+    {
+        const float sx = std::isfinite(stickX) ? std::clamp(stickX, -1.0f, 1.0f) : 0.0f;
+        const float sy = std::isfinite(stickY) ? std::clamp(stickY, -1.0f, 1.0f) : 0.0f;
+        const float delta = (std::isfinite(horseYawRad) && std::isfinite(activeAimYawRad))
+            ? (horseYawRad - activeAimYawRad)
+            : 0.0f;
+        const float c = std::cos(delta);
+        const float s = std::sin(delta);
+        outMoveLR = std::clamp(sx * c - sy * s, -1.0f, 1.0f);
+        outMoveFB = std::clamp(sx * s + sy * c, -1.0f, 1.0f);
+    }
+
+    // Wave 13 纯函数：计算战马第一人称防奔跑颠簸马鞍眼位锚点（严格脱离 ~3.5m 后的 3pstatichorsecamera！）
+    //   - EBX 实锤 Horse_Aiming BaseOffset=(0,0,0) 位于马蹄地面高度，Entry[0] 马鞍位于 +1.95058m（骑手眼位 ≈ +2.25m）；
+    //   - 优先使用 vehicleHullTransform（+0.18m 沿马身前向，+2.25m 竖直高度），回退 mountBaseTransform 同样使用 +0.18m / +2.25m；
+    //   - 竖直 Y 使用 4.5 Hz 低通滤波（剥离 3 Hz ±0.20m 疾驰颠簸，同时平滑跟坡/跳跃；换座或跳变 >1.80m 时瞬间对齐）。
+    static inline DirectX::XMFLOAT3 ComputeCavalrySaddleEyeWorldPos(
+        bool hasMountBase,
+        const DirectX::XMFLOAT4X4& mountBaseTransform,
+        bool hasVehicleHull,
+        const DirectX::XMFLOAT4X4& vehicleHullTransform,
+        float horseYawRad,
+        float dtSeconds,
+        bool resetFilter,
+        float& inOutSmoothedY) noexcept
+    {
+        const float safeYaw = std::isfinite(horseYawRad) ? horseYawRad : 0.0f;
+        // 相机水平朝向约定 (XMMatrixRotationY(yaw)): Forward = -Row2 = (-sin(yaw), 0, -cos(yaw))
+        const float horseFwdX = -std::sin(safeYaw);
+        const float horseFwdZ = -std::cos(safeYaw);
+
+        const bool mountBaseValid =
+            hasMountBase &&
+            std::isfinite(mountBaseTransform._41) &&
+            std::isfinite(mountBaseTransform._42) &&
+            std::isfinite(mountBaseTransform._43);
+        const bool hullValid =
+            hasVehicleHull &&
+            std::isfinite(vehicleHullTransform._41) &&
+            std::isfinite(vehicleHullTransform._42) &&
+            std::isfinite(vehicleHullTransform._43);
+
+        float anchorX = 0.0f;
+        float anchorZ = 0.0f;
+        float rawTargetY = 2.25f;
+        if (hullValid) {
+            anchorX = vehicleHullTransform._41 + horseFwdX * 0.18f;
+            anchorZ = vehicleHullTransform._43 + horseFwdZ * 0.18f;
+            rawTargetY = vehicleHullTransform._42 + 2.25f;
+        } else if (mountBaseValid) {
+            anchorX = mountBaseTransform._41 + horseFwdX * 0.18f;
+            anchorZ = mountBaseTransform._43 + horseFwdZ * 0.18f;
+            rawTargetY = mountBaseTransform._42 + 2.25f;
+        }
+
+        const float safeDt = (std::isfinite(dtSeconds) && dtSeconds > 0.0f)
+            ? std::clamp(dtSeconds, 0.001f, 0.10f)
+            : 0.0111f;
+        if (resetFilter || !std::isfinite(inOutSmoothedY) || std::fabs(rawTargetY - inOutSmoothedY) > 1.80f) {
+            inOutSmoothedY = rawTargetY;
+        } else {
+            const float alphaY = 1.0f - std::exp(-4.5f * safeDt);
+            inOutSmoothedY += (rawTargetY - inOutSmoothedY) * alphaY;
+        }
+
+        return DirectX::XMFLOAT3(anchorX, inOutSmoothedY, anchorZ);
+    }
+
+    // Wave 12 / 12.1 / 13 核心纯函数：从权威 EBX 元数据与 1P 枪械/双手可见性分类 9 大 VR 席位原型 (W1-W4 / D1-D5)
+    //   - W1_OpenPintle 仅在 hasVisible1pGunAndHands == true（即 AnimatedSoldierCamera && Show1pSoldierInEntry）且 !isDamped 时入选；
+    //   - 全部封闭式/无 3D 枪械模型炮位（StaticCamera 或 !Show1pSoldierInEntry，含 Mark V/A7V/圣沙蒙/装甲车/普季洛夫/Char 2C/列车/舰船机枪与 AA）
+    //     无论射速高低一律归入 W2_DampedTurret（右摇杆连续瞄准，绝不误走手部握把杠杆）！
     static inline VehicleSeatArchetype ClassifyVehicleSeatArchetype(
         const char* vehCategoryIcon,
         const char* vehTypeStr,
@@ -2581,15 +3251,16 @@ public:
         int32_t seatWeaponCount,
         bool isDamped,
         bool hasIndirectFireWeapon,
-        int32_t /*maxPlayers*/) noexcept
+        int32_t /*maxPlayers*/,
+        bool hasVisible1pGunAndHands = true) noexcept
     {
-        // 1. 战马骑兵 (Horse) 严格归入 D5_CavalryRider_Stub，绝不误判为固定武器或坦克！
+        // 1. 战马骑兵 (Horse) 严格归入 D5_CavalryRider，绝不误判为固定武器或坦克！
         if (ContainsAsciiCaseInsensitive(vehCategoryIcon, "horse") ||
             ContainsAsciiCaseInsensitive(vehTypeStr, "horse") ||
             ContainsAsciiCaseInsensitive(vehNameSid, "horse") ||
             ContainsAsciiCaseInsensitive(inputConceptName, "horse"))
         {
-            return VehicleSeatArchetype::D5_CavalryRider_Stub;
+            return VehicleSeatArchetype::D5_CavalryRider;
         }
 
         // 2. 权威固定阵地/部署武器 (Vickers/Maxim/Becker/QF1/FK96/Fortress/SK45/Support Mortar/BL9.2/305mm)
@@ -2599,7 +3270,7 @@ public:
             if (hasIndirectFireWeapon) {
                 return VehicleSeatArchetype::W3_IndirectArtillery;
             }
-            return isDamped
+            return (isDamped || !hasVisible1pGunAndHands)
                 ? VehicleSeatArchetype::W2_DampedTurret
                 : VehicleSeatArchetype::W1_OpenPintle;
         }
@@ -2629,39 +3300,18 @@ public:
                 return VehicleSeatArchetype::D3_HoverAirshipPilot;
             }
 
-            // 4b. D4 固定翼飞机飞行员安全桩 (全部单座战斗机/双座攻击机/三座轰炸机/四座重轰炸机/信鸽)
-            const bool isFixedWing =
-                ContainsAsciiCaseInsensitive(inputConceptName, "airplane") ||
-                ContainsAsciiCaseInsensitive(vehCategoryIcon, "plane") ||
-                ContainsAsciiCaseInsensitive(vehCategoryIcon, "fighter") ||
-                ContainsAsciiCaseInsensitive(vehCategoryIcon, "bomber") ||
-                ContainsAsciiCaseInsensitive(vehTypeStr, "plane") ||
-                ContainsAsciiCaseInsensitive(vehTypeStr, "fighter") ||
-                ContainsAsciiCaseInsensitive(vehTypeStr, "bomber") ||
-                ContainsAsciiCaseInsensitive(vehTypeStr, "spad") ||
-                ContainsAsciiCaseInsensitive(vehTypeStr, "camel") ||
-                ContainsAsciiCaseInsensitive(vehTypeStr, "albatros") ||
-                ContainsAsciiCaseInsensitive(vehTypeStr, "fokker") ||
-                ContainsAsciiCaseInsensitive(vehTypeStr, "bristol") ||
-                ContainsAsciiCaseInsensitive(vehTypeStr, "rumpler") ||
-                ContainsAsciiCaseInsensitive(vehTypeStr, "halberstadt") ||
-                ContainsAsciiCaseInsensitive(vehTypeStr, "salmson") ||
-                ContainsAsciiCaseInsensitive(vehTypeStr, "gotha") ||
-                ContainsAsciiCaseInsensitive(vehTypeStr, "caproni") ||
-                ContainsAsciiCaseInsensitive(vehTypeStr, "muromets") ||
-                ContainsAsciiCaseInsensitive(vehTypeStr, "pigeon") ||
-                ContainsAsciiCaseInsensitive(vehNameSid, "fighter") ||
-                ContainsAsciiCaseInsensitive(vehNameSid, "bomber") ||
-                ContainsAsciiCaseInsensitive(vehNameSid, "attackplane") ||
-                ContainsAsciiCaseInsensitive(vehNameSid, "pigeon");
-            if (isFixedWing) {
-                return VehicleSeatArchetype::D4_FixedWingPilot_Stub;
+            // 4b. D4 固定翼飞机飞行员 / 原版 3P 信鸽 (全部单座战斗机/双座攻击机/三座轰炸机/四座重轰炸机/信鸽)
+            if (IsFixedWingAircraftVehicle(vehCategoryIcon, vehTypeStr, vehNameSid, inputConceptName) ||
+                IsWarPigeonVehicle(vehTypeStr, vehNameSid))
+            {
+                return VehicleSeatArchetype::D4_FixedWingPilot;
             }
 
             // 4c. D2 主战装甲/巨舰驾驶位 (全系坦克/火炮装甲车/普季洛夫/驱逐舰/装甲列车/无畏舰/Char 2C)
             const bool isCombatDriverVehicle =
                 ContainsAsciiCaseInsensitive(vehTypeStr, "ft17") ||
                 ContainsAsciiCaseInsensitive(vehTypeStr, "ft_17") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "ft-17") ||
                 ContainsAsciiCaseInsensitive(vehTypeStr, "markv") ||
                 ContainsAsciiCaseInsensitive(vehTypeStr, "a7v") ||
                 ContainsAsciiCaseInsensitive(vehTypeStr, "chamond") ||
@@ -2670,7 +3320,10 @@ public:
                 ContainsAsciiCaseInsensitive(vehTypeStr, "putilov") ||
                 ContainsAsciiCaseInsensitive(vehTypeStr, "garford") ||
                 ContainsAsciiCaseInsensitive(vehTypeStr, "char2c") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "char-2c") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "char_2c") ||
                 ContainsAsciiCaseInsensitive(vehTypeStr, "destroyer") ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "hms_lance") ||
                 ContainsAsciiCaseInsensitive(vehTypeStr, "armoredtrain") ||
                 ContainsAsciiCaseInsensitive(vehTypeStr, "dreadnought") ||
                 ContainsAsciiCaseInsensitive(vehTypeStr, "ironduke") ||
@@ -2679,6 +3332,7 @@ public:
                 ContainsAsciiCaseInsensitive(vehNameSid, "armoredtrain") ||
                 ContainsAsciiCaseInsensitive(vehNameSid, "dreadnought") ||
                 ContainsAsciiCaseInsensitive(vehNameSid, "char2c") ||
+                ContainsAsciiCaseInsensitive(vehNameSid, "char-2c") ||
                 ContainsAsciiCaseInsensitive(vehNameSid, "putilov");
 
             const bool isCarConcept =
@@ -2704,6 +3358,7 @@ public:
                  ContainsAsciiCaseInsensitive(vehTypeStr, "37-95") ||
                  ContainsAsciiCaseInsensitive(vehTypeStr, "rollsroyce") ||
                  ContainsAsciiCaseInsensitive(vehTypeStr, "rnas") ||
+                 ContainsAsciiCaseInsensitive(vehTypeStr, "ehrhardt") ||
                  ContainsAsciiCaseInsensitive(vehTypeStr, "ev4") ||
                  ContainsAsciiCaseInsensitive(vehTypeStr, "romfell") ||
                  ContainsAsciiCaseInsensitive(vehTypeStr, "fiat") ||
@@ -2725,7 +3380,7 @@ public:
         if (hasIndirectFireWeapon) {
             return VehicleSeatArchetype::W3_IndirectArtillery;
         }
-        return isDamped
+        return (isDamped || !hasVisible1pGunAndHands)
             ? VehicleSeatArchetype::W2_DampedTurret
             : VehicleSeatArchetype::W1_OpenPintle;
     }
@@ -2756,6 +3411,22 @@ public:
             return hasOpticalScope
                 ? VehicleOpticalSightShape::DownwardBombSight
                 : VehicleOpticalSightShape::None;
+        }
+
+        if (archetype == VehicleSeatArchetype::D4_FixedWingPilot) {
+            if (IsWarPigeonVehicle(vehTypeStr, nullptr)) {
+                return VehicleOpticalSightShape::None;
+            }
+            if (airshipBombSlotActive || IsAircraftDownwardBombWeapon(activeWeaponDmgName)) {
+                return VehicleOpticalSightShape::DownwardBombSight;
+            }
+            return hasOpticalScope
+                ? VehicleOpticalSightShape::CircularTelescopic
+                : VehicleOpticalSightShape::None;
+        }
+
+        if (archetype == VehicleSeatArchetype::D5_CavalryRider) {
+            return VehicleOpticalSightShape::None;
         }
 
         if (!hasOpticalScope) {
@@ -2883,6 +3554,81 @@ public:
         }
     }
 
+    // Wave 12.2 纯函数：验证候选载具车体世界矩阵为有效右手正交矩阵且平移坐标合理，
+    //   100% 剔除 ComponentCollection 内的局部 (0,0,0) Identity 矩阵（曾导致 A7V / Mark V / 圣沙蒙车体偏航锁死 0° 世界正北！）
+    //   以及偏离参考世界位置超过 maxDistMeters（默认 140m，完整覆盖 200m 齐柏林飞艇 / 无畏舰 / 装甲列车车体）的异常世界原点。
+    static inline bool IsPlausibleVehicleWorldTransform(
+        const DirectX::XMFLOAT4X4& cand,
+        const DirectX::XMFLOAT3* refWorldPos = nullptr,
+        float maxDistMeters = 140.0f) noexcept
+    {
+        if (!std::isfinite(cand._11) || !std::isfinite(cand._12) || !std::isfinite(cand._13) ||
+            !std::isfinite(cand._21) || !std::isfinite(cand._22) || !std::isfinite(cand._23) ||
+            !std::isfinite(cand._31) || !std::isfinite(cand._32) || !std::isfinite(cand._33) ||
+            !std::isfinite(cand._41) || !std::isfinite(cand._42) || !std::isfinite(cand._43))
+        {
+            return false;
+        }
+
+        const float l0 = cand._11 * cand._11 + cand._12 * cand._12 + cand._13 * cand._13;
+        const float l1 = cand._21 * cand._21 + cand._22 * cand._22 + cand._23 * cand._23;
+        const float l2 = cand._31 * cand._31 + cand._32 * cand._32 + cand._33 * cand._33;
+        if (std::fabs(l0 - 1.0f) >= 0.08f ||
+            std::fabs(l1 - 1.0f) >= 0.08f ||
+            std::fabs(l2 - 1.0f) >= 0.08f)
+        {
+            return false;
+        }
+
+        const float d01 = cand._11 * cand._21 + cand._12 * cand._22 + cand._13 * cand._23;
+        const float d02 = cand._11 * cand._31 + cand._12 * cand._32 + cand._13 * cand._33;
+        const float d12 = cand._21 * cand._31 + cand._22 * cand._32 + cand._23 * cand._33;
+        if (std::fabs(d01) >= 0.08f || std::fabs(d02) >= 0.08f || std::fabs(d12) >= 0.08f) {
+            return false;
+        }
+
+        // 右手正交行列式 det = row0 · (row1 × row2) ∈ [0.85, 1.15]
+        const float c0 = cand._22 * cand._33 - cand._23 * cand._32;
+        const float c1 = cand._23 * cand._31 - cand._21 * cand._33;
+        const float c2 = cand._21 * cand._32 - cand._22 * cand._31;
+        const float det = cand._11 * c0 + cand._12 * c1 + cand._13 * c2;
+        if (!std::isfinite(det) || det < 0.85f || det > 1.15f) {
+            return false;
+        }
+
+        if (refWorldPos != nullptr &&
+            std::isfinite(refWorldPos->x) &&
+            std::isfinite(refWorldPos->y) &&
+            std::isfinite(refWorldPos->z))
+        {
+            const float refLenSq =
+                refWorldPos->x * refWorldPos->x +
+                refWorldPos->y * refWorldPos->y +
+                refWorldPos->z * refWorldPos->z;
+            const float candLenSq =
+                cand._41 * cand._41 +
+                cand._42 * cand._42 +
+                cand._43 * cand._43;
+            if (refLenSq > 16.0f && candLenSq < 0.25f) {
+                return false;
+            }
+            const float dx = cand._41 - refWorldPos->x;
+            const float dy = cand._42 - refWorldPos->y;
+            const float dz = cand._43 - refWorldPos->z;
+            const float distSq = dx * dx + dy * dy + dz * dz;
+            if (!std::isfinite(distSq)) {
+                return false;
+            }
+            if (std::isfinite(maxDistMeters) && maxDistMeters > 0.0f &&
+                distSq > maxDistMeters * maxDistMeters)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     // Wave 12 纯函数：寒霜车体 LinearTransform (row0=+Left, row1=+Up, row2=+Fwd) -> OpenXR/相机基底 (row0=+Right, row1=+Up, row2=+Back)
     static inline DirectX::XMFLOAT4X4 ConvertFrostbiteLinearToCameraMatrix(
         const DirectX::XMFLOAT4X4& fbMat) noexcept
@@ -2920,16 +3666,151 @@ public:
         return out;
     }
 
-    // Wave 12 纯函数：将移动载具真实车体三维姿态 (hullCam: OpenXR/相机约定 row0=+Right, row1=+Up, row2=+Back)
-    // 与炮塔观察相机 (incomingCam) 的水平相对方位角合成——严格保留车体三维纵坡俯仰与侧倾平面，彻底剔除炮管高仰角 (+45°..+85° AA/主炮) 对 VR 地平线的错误倾转！
-    //   - 当 incomingCam 接近天顶/天底 (|projBack|^2 < 0.04) 时，无缝回退至 camRight 投影求方位角，零奇点抖动；
-    //   - 普季洛夫·加福德后炮塔槽激活且 cos(turretRelYaw) > 0.707 时自动叠加 180° 后向翻转，且避免对已朝后相机二次翻转；
-    //   - 输出矩阵平移采用 incomingCam 眼位，行基严格正交右手 (det = +1)。
-    static inline DirectX::XMFLOAT4X4 ComposeHullAttitudeWithTurretAzimuth(
+    // Wave 12.1 纯函数：判定该席位是否属于物理上可 360°（或宽角炮塔穹顶）旋转的炮塔/平台。
+    //   - 返回 true：FT-17 旋转炮塔版（排除 75mm Howitzer 炮廓）、Char 2C 0/1 号炮塔、装甲车 1 号顶炮塔、
+    //     火炮卡车 2 号后炮塔、普季洛夫 2 号 76mm 后炮塔、装甲列车各炮塔、L 级驱逐舰/无畏舰旋转舰炮塔、
+    //     以及所有固定阵地重炮/曲射迫击炮 (FK 96 / 要塞炮 / SK 45 / 305mm / 支援兵迫击炮 / BL 9.2)；
+    //   - 返回 false：全部固定观察窗/限定射界车体席位（D1/D3 驾驶、A7V 全席、Mark V 驾驶/侧炮/舷窗机枪、
+    //     圣沙蒙全席、装甲车 0/2..4 号位、火炮卡车 1 号驾驶室、普季洛夫 1 号驾驶室与 1..2 号侧机枪、Char 2C 2..4 号车体机枪）。
+    static inline bool IsFull360RotatingTurretSeat(
+        VehicleSeatArchetype archetype,
+        const char* vehTypeStr,
+        const char* vehNameSid,
+        int32_t entryOrder,
+        int32_t activeWeaponSlot = 0,
+        const char* activeWeaponDmgName = nullptr,
+        bool activeWeaponIsCannon = false,
+        bool activeWeaponIsIndirectFire = false,
+        bool isStationaryMount = false,
+        bool seatHasLimitedCasemateArc = false) noexcept
+    {
+        if (archetype == VehicleSeatArchetype::None ||
+            archetype == VehicleSeatArchetype::W1_OpenPintle ||
+            archetype == VehicleSeatArchetype::W4_InfantryPassenger ||
+            archetype == VehicleSeatArchetype::D1_TransportDriver ||
+            archetype == VehicleSeatArchetype::D3_HoverAirshipPilot ||
+            archetype == VehicleSeatArchetype::D4_FixedWingPilot ||
+            archetype == VehicleSeatArchetype::D5_CavalryRider)
+        {
+            return false;
+        }
+
+        const bool stationary = isStationaryMount ||
+            IsAuthoritativeStationaryVehicleMetadata(nullptr, vehTypeStr, vehNameSid, false);
+        if (stationary) {
+            return (archetype == VehicleSeatArchetype::W2_DampedTurret ||
+                    archetype == VehicleSeatArchetype::W3_IndirectArtillery);
+        }
+
+        // 明确为固定观察窗/炮廓的履带重坦与突击坦克：全车所有席位一律锁定车体观察窗方向！
+        if (ContainsAsciiCaseInsensitive(vehTypeStr, "a7v") ||
+            ContainsAsciiCaseInsensitive(vehNameSid, "a7v") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "markv") ||
+            ContainsAsciiCaseInsensitive(vehNameSid, "markv") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "chamond") ||
+            ContainsAsciiCaseInsensitive(vehNameSid, "chamond"))
+        {
+            return false;
+        }
+
+        // FT-17 轻型坦克：Close Support (37mm) / Flanker (20mm) 为 360° 旋转炮塔；Howitzer (75mm) 为 ±50° 固定炮廓！
+        if (ContainsAsciiCaseInsensitive(vehTypeStr, "ft17") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "ft_17") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "ft-17") ||
+            ContainsAsciiCaseInsensitive(vehNameSid, "ft17") ||
+            ContainsAsciiCaseInsensitive(vehNameSid, "ft_17") ||
+            ContainsAsciiCaseInsensitive(vehNameSid, "ft-17"))
+        {
+            if (entryOrder != 0) return false;
+            const bool isHowitzerCasemate =
+                seatHasLimitedCasemateArc ||
+                ContainsAsciiCaseInsensitive(vehTypeStr, "howitzer") ||
+                ContainsAsciiCaseInsensitive(vehNameSid, "howitzer") ||
+                ContainsAsciiCaseInsensitive(activeWeaponDmgName, "howitzer") ||
+                ContainsAsciiCaseInsensitive(activeWeaponDmgName, "75mm");
+            return !isHowitzerCasemate;
+        }
+
+        // Char 2C 巨型坦克：Entry[0] 前炮塔 (±140°) 与 Entry[1] 后炮塔 (-131°..+124°) 旋转；Entry[2..4] 车体机枪口固定！
+        if (ContainsAsciiCaseInsensitive(vehTypeStr, "char2c") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "char-2c") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "char_2c") ||
+            ContainsAsciiCaseInsensitive(vehNameSid, "char2c") ||
+            ContainsAsciiCaseInsensitive(vehNameSid, "char-2c"))
+        {
+            return (entryOrder == 0 || entryOrder == 1);
+        }
+
+        // 火炮卡车 (PierceArrow，注意其资产路径含 "armoredcar"，必须在通用装甲车前判定！)：
+        // 仅 2 号后部火炮/AA/迫击炮 360° 炮台旋转；1 号驾驶室前机枪固定向前！
+        if (ContainsAsciiCaseInsensitive(vehTypeStr, "piercearrow") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "artillerytruck") ||
+            ContainsAsciiCaseInsensitive(vehNameSid, "artillerytruck") ||
+            ContainsAsciiCaseInsensitive(vehNameSid, "piercearrow"))
+        {
+            if (entryOrder != 0) return false;
+            return (activeWeaponSlot == 1) ||
+                   activeWeaponIsCannon ||
+                   activeWeaponIsIndirectFire ||
+                   ContainsAsciiCaseInsensitive(activeWeaponDmgName, "cannon") ||
+                   ContainsAsciiCaseInsensitive(activeWeaponDmgName, "13pdr") ||
+                   ContainsAsciiCaseInsensitive(activeWeaponDmgName, "qf1") ||
+                   ContainsAsciiCaseInsensitive(activeWeaponDmgName, "aa") ||
+                   ContainsAsciiCaseInsensitive(activeWeaponDmgName, "flak") ||
+                   ContainsAsciiCaseInsensitive(activeWeaponDmgName, "mortar") ||
+                   ContainsAsciiCaseInsensitive(activeWeaponDmgName, "shell");
+        }
+
+        // 普季洛夫·加福德突击车：仅 Entry[0] 2 号车尾 76mm 旋转炮塔 (±143°) 旋转；
+        // Entry[0] 1 号驾驶室机枪与 Entry[1..2] 侧舷机枪口一律锁定车体观察窗！
+        if (ContainsAsciiCaseInsensitive(vehTypeStr, "putilov") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "garford") ||
+            ContainsAsciiCaseInsensitive(vehNameSid, "putilov") ||
+            ContainsAsciiCaseInsensitive(vehNameSid, "garford"))
+        {
+            if (entryOrder != 0) return false;
+            return (activeWeaponSlot == 1) ||
+                   activeWeaponIsCannon ||
+                   ContainsAsciiCaseInsensitive(activeWeaponDmgName, "76mm") ||
+                   ContainsAsciiCaseInsensitive(activeWeaponDmgName, "cannon") ||
+                   ContainsAsciiCaseInsensitive(activeWeaponDmgName, "shell") ||
+                   ContainsAsciiCaseInsensitive(activeWeaponDmgName, "shrapnel");
+        }
+
+        // 装甲车 (Rolls-Royce / RNAS / Ehrhardt EV4 / Romfell / Fiat Terni)：
+        // 仅 Entry[1] 顶部 360° 机枪炮塔旋转；Entry[0] 主驾与 Entry[2..4] 车体机枪口一律固定！
+        if (ContainsAsciiCaseInsensitive(vehTypeStr, "rollsroyce") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "rnas") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "ehrhardt") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "ev4") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "romfell") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "fiat") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "armoredcar") ||
+            ContainsAsciiCaseInsensitive(vehNameSid, "armoredcar"))
+        {
+            return (entryOrder == 1);
+        }
+
+        // 装甲列车全席炮塔、L 级驱逐舰甲板炮塔、无畏舰主炮与防空炮塔：均为 360° / 宽角旋转炮塔
+        if (ContainsAsciiCaseInsensitive(vehTypeStr, "armoredtrain") ||
+            ContainsAsciiCaseInsensitive(vehNameSid, "armoredtrain") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "destroyer") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "hms_lance") ||
+            ContainsAsciiCaseInsensitive(vehNameSid, "destroyer") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "dreadnought") ||
+            ContainsAsciiCaseInsensitive(vehTypeStr, "ironduke") ||
+            ContainsAsciiCaseInsensitive(vehNameSid, "dreadnought"))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    // Wave 12.1 纯函数：计算观察/炮座相机矩阵 (seatCam) 相对车体三维基底 (hullCam) 的局部水平偏航角（弧度，绕 hullUp 旋转）。
+    static inline float ExtractHullRelativeYawRad(
         const DirectX::XMFLOAT4X4& hullCam,
-        const DirectX::XMFLOAT4X4& incomingCam,
-        bool isPutilovGarford = false,
-        bool isRearCannonActive = false) noexcept
+        const DirectX::XMFLOAT4X4& seatCam) noexcept
     {
         using namespace DirectX;
         XMVECTOR hRight = XMVectorSet(hullCam._11, hullCam._12, hullCam._13, 0.0f);
@@ -2957,57 +3838,81 @@ public:
         } else {
             hBack = XMVector3Normalize(hBack);
         }
-        hUp = XMVector3Normalize(XMVector3Cross(hBack, hRight));
 
-        // 投影炮塔相机 Back (row2) 至车体局部水平面 (hRight, hBack)；接近天顶/天底时回退至 camRight (row0)
-        float turretRelYaw = 0.0f;
-        const XMVECTOR cBack = XMVectorSet(incomingCam._31, incomingCam._32, incomingCam._33, 0.0f);
-        const XMVECTOR cRight = XMVectorSet(incomingCam._11, incomingCam._12, incomingCam._13, 0.0f);
+        const XMVECTOR cBack  = XMVectorSet(seatCam._31, seatCam._32, seatCam._33, 0.0f);
+        const XMVECTOR cRight = XMVectorSet(seatCam._11, seatCam._12, seatCam._13, 0.0f);
         const bool cBackValid =
-            std::isfinite(incomingCam._31) && std::isfinite(incomingCam._32) && std::isfinite(incomingCam._33) &&
+            std::isfinite(seatCam._31) && std::isfinite(seatCam._32) && std::isfinite(seatCam._33) &&
             XMVectorGetX(XMVector3LengthSq(cBack)) > 1e-6f;
         const bool cRightValid =
-            std::isfinite(incomingCam._11) && std::isfinite(incomingCam._12) && std::isfinite(incomingCam._13) &&
+            std::isfinite(seatCam._11) && std::isfinite(seatCam._12) && std::isfinite(seatCam._13) &&
             XMVectorGetX(XMVector3LengthSq(cRight)) > 1e-6f;
 
         if (cBackValid) {
             const XMVECTOR cBackN = XMVector3Normalize(cBack);
             const float projR = XMVectorGetX(XMVector3Dot(cBackN, hRight));
             const float projB = XMVectorGetX(XMVector3Dot(cBackN, hBack));
-            const float projLenSq = projR * projR + projB * projB;
-            if (projLenSq >= 0.04f) {
-                turretRelYaw = std::atan2(projR, projB);
-            } else if (cRightValid) {
-                const XMVECTOR cRightN = XMVector3Normalize(cRight);
-                const float rProjR = XMVectorGetX(XMVector3Dot(cRightN, hRight));
-                const float rProjB = XMVectorGetX(XMVector3Dot(cRightN, hBack));
-                if (rProjR * rProjR + rProjB * rProjB > 1e-6f) {
-                    turretRelYaw = std::atan2(-rProjB, rProjR);
-                }
+            if (projR * projR + projB * projB >= 0.04f) {
+                return std::atan2(projR, projB);
             }
-        } else if (cRightValid) {
+        }
+        if (cRightValid) {
             const XMVECTOR cRightN = XMVector3Normalize(cRight);
             const float rProjR = XMVectorGetX(XMVector3Dot(cRightN, hRight));
             const float rProjB = XMVectorGetX(XMVector3Dot(cRightN, hBack));
             if (rProjR * rProjR + rProjB * rProjB > 1e-6f) {
-                turretRelYaw = std::atan2(-rProjB, rProjR);
+                return std::atan2(-rProjB, rProjR);
             }
         }
+        return 0.0f;
+    }
 
-        if (isPutilovGarford && isRearCannonActive && std::cos(turretRelYaw) > 0.707f) {
-            turretRelYaw += XM_PI;
+    // Wave 12.1 纯函数：将车体三维姿态 (hullCam) 绕局部车体法向 hullUp 旋转固定观察窗偏航角 fixedHullRelYawRad，
+    //   平移优先取 eyeWorldPos（否则取 hullCam 平移），输出严格正交右手相机基底 (det = +1)。
+    static inline DirectX::XMFLOAT4X4 ComposeHullAttitudeWithFixedYawOffset(
+        const DirectX::XMFLOAT4X4& hullCam,
+        float fixedHullRelYawRad,
+        const DirectX::XMFLOAT3* eyeWorldPos = nullptr) noexcept
+    {
+        using namespace DirectX;
+        XMVECTOR hRight = XMVectorSet(hullCam._11, hullCam._12, hullCam._13, 0.0f);
+        XMVECTOR hUp    = XMVectorSet(hullCam._21, hullCam._22, hullCam._23, 0.0f);
+        if (!std::isfinite(hullCam._11) || !std::isfinite(hullCam._12) || !std::isfinite(hullCam._13) ||
+            XMVectorGetX(XMVector3LengthSq(hRight)) < 1e-6f)
+        {
+            hRight = XMVectorSet(1.0f, 0.0f, 0.0f, 0.0f);
+        } else {
+            hRight = XMVector3Normalize(hRight);
+        }
+        if (!std::isfinite(hullCam._21) || !std::isfinite(hullCam._22) || !std::isfinite(hullCam._23) ||
+            XMVectorGetX(XMVector3LengthSq(hUp)) < 1e-6f)
+        {
+            hUp = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+        } else {
+            hUp = XMVector3Normalize(hUp);
+        }
+        XMVECTOR hBack = XMVector3Cross(hRight, hUp);
+        if (XMVectorGetX(XMVector3LengthSq(hBack)) < 1e-5f) {
+            const XMVECTOR fallbackUp = (std::fabs(XMVectorGetY(hRight)) < 0.9f)
+                ? XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f)
+                : XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f);
+            hBack = XMVector3Normalize(XMVector3Cross(hRight, fallbackUp));
+        } else {
+            hBack = XMVector3Normalize(hBack);
         }
 
-        const float c = std::cos(turretRelYaw);
-        const float s = std::sin(turretRelYaw);
+        const float yaw = std::isfinite(fixedHullRelYawRad) ? fixedHullRelYawRad : 0.0f;
+        const float c = std::cos(yaw);
+        const float s = std::sin(yaw);
         const XMVECTOR outRight = XMVector3Normalize(XMVectorSubtract(XMVectorScale(hRight, c), XMVectorScale(hBack, s)));
         const XMVECTOR outBack  = XMVector3Normalize(XMVectorAdd(XMVectorScale(hRight, s), XMVectorScale(hBack, c)));
         const XMVECTOR outUp    = XMVector3Normalize(XMVector3Cross(outBack, outRight));
 
-        const bool useCamPos =
-            std::isfinite(incomingCam._41) && std::isfinite(incomingCam._42) && std::isfinite(incomingCam._43);
-        const XMVECTOR outPos = useCamPos
-            ? XMVectorSet(incomingCam._41, incomingCam._42, incomingCam._43, 1.0f)
+        const bool useEyePos =
+            eyeWorldPos != nullptr &&
+            std::isfinite(eyeWorldPos->x) && std::isfinite(eyeWorldPos->y) && std::isfinite(eyeWorldPos->z);
+        const XMVECTOR outPos = useEyePos
+            ? XMVectorSet(eyeWorldPos->x, eyeWorldPos->y, eyeWorldPos->z, 1.0f)
             : XMVectorSet(hullCam._41, hullCam._42, hullCam._43, 1.0f);
 
         XMFLOAT4X4 out{};
@@ -3017,6 +3922,27 @@ public:
             XMVectorSetW(outBack,  0.0f),
             outPos));
         return out;
+    }
+
+    // Wave 12 纯函数：将移动载具真实车体三维姿态 (hullCam: OpenXR/相机约定 row0=+Right, row1=+Up, row2=+Back)
+    // 与炮塔观察相机 (incomingCam) 的水平相对方位角合成——严格保留车体三维纵坡俯仰与侧倾平面，彻底剔除炮管高仰角 (+45°..+85° AA/主炮) 对 VR 地平线的错误倾转！
+    //   - 当 incomingCam 接近天顶/天底 (|projBack|^2 < 0.04) 时，无缝回退至 camRight 投影求方位角，零奇点抖动；
+    //   - 普季洛夫·加福德后炮塔槽激活且 cos(turretRelYaw) > 0.707 时自动叠加 180° 后向翻转，且避免对已朝后相机二次翻转；
+    //   - 输出矩阵平移采用 incomingCam 眼位，行基严格正交右手 (det = +1)。
+    static inline DirectX::XMFLOAT4X4 ComposeHullAttitudeWithTurretAzimuth(
+        const DirectX::XMFLOAT4X4& hullCam,
+        const DirectX::XMFLOAT4X4& incomingCam,
+        bool isPutilovGarford = false,
+        bool isRearCannonActive = false) noexcept
+    {
+        float turretRelYaw = ExtractHullRelativeYawRad(hullCam, incomingCam);
+        if (isPutilovGarford && isRearCannonActive && std::cos(turretRelYaw) > 0.707f) {
+            turretRelYaw += DirectX::XM_PI;
+        }
+        const bool useCamPos =
+            std::isfinite(incomingCam._41) && std::isfinite(incomingCam._42) && std::isfinite(incomingCam._43);
+        const DirectX::XMFLOAT3 camPos(incomingCam._41, incomingCam._42, incomingCam._43);
+        return ComposeHullAttitudeWithFixedYawOffset(hullCam, turretRelYaw, useCamPos ? &camPos : nullptr);
     }
 
     // Wave 12 纯函数：从 OpenXR/相机基底矩阵 (row0=+Right, row1=+Up, row2=+Back) 提取车体纵坡俯仰角与横滚侧倾角（弧度）
@@ -3076,10 +4002,18 @@ public:
                        ContainsAsciiCaseInsensitive(damageGiverName, "spot"))
             {
                 chosen = "SPOT";
-            } else if (ContainsAsciiCaseInsensitive(damageGiverName, "bomb")) {
-                chosen = "BOMB";
             } else if (ContainsAsciiCaseInsensitive(damageGiverName, "torpedo")) {
                 chosen = "TORP";
+            } else if (ContainsAsciiCaseInsensitive(damageGiverName, "rocket") ||
+                       ContainsAsciiCaseInsensitive(damageGiverName, "prieur"))
+            {
+                chosen = "ROCKET";
+            } else if (ContainsAsciiCaseInsensitive(damageGiverName, "dart")) {
+                chosen = "DART";
+            } else if (ContainsAsciiCaseInsensitive(damageGiverName, "speed")) {
+                chosen = "BOOST";
+            } else if (IsAircraftDownwardBombWeapon(damageGiverName)) {
+                chosen = "BOMB";
             } else if (ContainsAsciiCaseInsensitive(damageGiverName, "flame")) {
                 chosen = "FLAME";
             } else if (ContainsAsciiCaseInsensitive(damageGiverName, "grenade")) {
@@ -3099,6 +4033,256 @@ public:
         FormatMountedFireTypeLabel(damageGiverName, activeWeaponIsCannon, isStationaryMount, outLabel);
     }
 
+    // Wave 13.2: 防穿墙黑屏射线构造（起点严格锚定于地面以上 >= soldierFeetY + 0.22m 且绝不向下指向地板，
+    // 彻底根治卧倒 ~0.25m 眼高时旧 chestPos = hmdY - 0.35m 落入地底 -0.10m 反向命中地板触发 100% 全黑遮罩的 Bug！）
+    static inline bool ComputeHeadWallRaySegment(
+        const DirectX::XMFLOAT3& soldierFeetPos,
+        const DirectX::XMFLOAT3& hmdPos,
+        float localEyeHeightMeters,
+        DirectX::XMFLOAT3& outRayOrigin,
+        DirectX::XMFLOAT3& outRayDirUnit,
+        float& outAnchorToHmdDist) noexcept
+    {
+        outRayOrigin = soldierFeetPos;
+        outRayDirUnit = DirectX::XMFLOAT3(0.0f, 0.0f, -1.0f);
+        outAnchorToHmdDist = 0.0f;
+
+        if (!std::isfinite(soldierFeetPos.x) || !std::isfinite(soldierFeetPos.y) || !std::isfinite(soldierFeetPos.z) ||
+            !std::isfinite(hmdPos.x) || !std::isfinite(hmdPos.y) || !std::isfinite(hmdPos.z))
+        {
+            return false;
+        }
+
+        const float clampedEyeH = std::isfinite(localEyeHeightMeters)
+            ? std::clamp(localEyeHeightMeters, 0.12f, 2.10f)
+            : 1.56f;
+        const float soldierFeetY = soldierFeetPos.y;
+        const float soldierEyeY  = soldierFeetY + clampedEyeH;
+        const float minSafeFloorEyeY = soldierFeetY + 0.22f;
+
+        // 水平探墙为主；仅当玩家物理向上抬头顶天花板 (hmdPos.y > anchorY) 时允许射线带正仰角，绝不允许 dy < 0 扎向地面！
+        const float anchorY = (std::max)((std::min)(hmdPos.y, soldierEyeY), minSafeFloorEyeY);
+        const float targetY = (std::max)(hmdPos.y, anchorY);
+
+        const DirectX::XMFLOAT3 anchor(soldierFeetPos.x, anchorY, soldierFeetPos.z);
+        const float dx = hmdPos.x - anchor.x;
+        const float dy = targetY - anchor.y;
+        const float dz = hmdPos.z - anchor.z;
+        const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (!std::isfinite(dist) || dist <= 0.06f || dist >= 1.80f) {
+            return false;
+        }
+
+        const float invDist = 1.0f / dist;
+        outRayOrigin = anchor;
+        outRayDirUnit = DirectX::XMFLOAT3(dx * invDist, dy * invDist, dz * invDist);
+        outAnchorToHmdDist = dist;
+        return true;
+    }
+
+    // Wave 13.2: 仅非地面法线 (normalY < 0.72f，即垂直墙面/斜墙/天花板) 才触发入墙渐黑；可站立/爬行地面与斜坡绝不误判为墙体
+    static inline bool IsHeadWallSurfaceNormalBlocking(float hitNormalY) noexcept {
+        return std::isfinite(hitNormalY) && (hitNormalY < 0.72f);
+    }
+
+    // Wave 13.2: 构造头显正下方地形高度向下探测射线（卧倒时从 <= soldierFeetY + 0.42m 起射，确保钻卡车底盘/木桌下爬行时绝不误中桌面）
+    static inline bool BuildProneGroundProbeRay(
+        const DirectX::XMFLOAT3& soldierFeetPos,
+        const DirectX::XMFLOAT3& hmdPos,
+        float localEyeHeightMeters,
+        DirectX::XMFLOAT3& outOrigin,
+        float& outMaxDownDistMeters) noexcept
+    {
+        outOrigin = hmdPos;
+        outMaxDownDistMeters = 0.0f;
+        if (!std::isfinite(soldierFeetPos.y) ||
+            !std::isfinite(hmdPos.x) || !std::isfinite(hmdPos.y) || !std::isfinite(hmdPos.z))
+        {
+            return false;
+        }
+
+        const float clampedEyeH = std::isfinite(localEyeHeightMeters)
+            ? std::clamp(localEyeHeightMeters, 0.12f, 2.10f)
+            : 1.56f;
+        const float soldierFeetY = soldierFeetPos.y;
+        const float soldierEyeY  = soldierFeetY + clampedEyeH;
+        const float probeStartY = (clampedEyeH < 0.80f)
+            ? (std::min)(soldierFeetY + 0.42f, (std::max)(soldierEyeY + 0.16f, soldierFeetY + 0.34f))
+            : (std::min)(soldierFeetY + 1.15f, (std::max)(hmdPos.y + 0.15f, soldierFeetY + 0.65f));
+
+        outOrigin = DirectX::XMFLOAT3(hmdPos.x, probeStartY, hmdPos.z);
+        outMaxDownDistMeters = (std::max)(1.20f, (probeStartY - soldierFeetY) + 0.85f);
+        return true;
+    }
+
+    static inline bool EvaluateProneGroundProbeHit(
+        float soldierFeetY,
+        float localEyeHeightMeters,
+        float hitPosY,
+        float hitNormalY,
+        float& outValidGroundY) noexcept
+    {
+        outValidGroundY = soldierFeetY;
+        if (!std::isfinite(soldierFeetY) || !std::isfinite(hitPosY) || !std::isfinite(hitNormalY)) {
+            return false;
+        }
+        if (hitNormalY < 0.35f) {
+            return false; // 排除近似垂直墙体侧面
+        }
+        const float clampedEyeH = std::isfinite(localEyeHeightMeters)
+            ? std::clamp(localEyeHeightMeters, 0.12f, 2.10f)
+            : 1.56f;
+        const float maxAllowedStepUp = (clampedEyeH < 0.80f) ? 0.38f : 0.65f;
+        if (hitPosY < soldierFeetY - 0.50f || hitPosY > soldierFeetY + maxAllowedStepUp) {
+            return false; // 排除桌面/车底盘顶部等悬空遮挡物或深坑异常值
+        }
+        outValidGroundY = hitPosY;
+        return true;
+    }
+
+    // Wave 13.2: 强制步兵第一人称中心眼世界高度 >= authoritativeGroundY + minEyeAboveGroundMeters (默认 0.28m)，
+    // 返回需叠加到 adjustedBasePos.y 的托底抬升量（>= 0.0f），使双眼立体视差与双手 6DoF 机械瞄具同步刚性抬升！
+    static inline float ComputeInfantryAboveGroundBasePosLift(
+        float soldierBaseEyeWorldY,
+        float localEyeHeightMeters,
+        float stanceHeightCompMeters,
+        float centerHeadStageDeltaY,
+        bool hasLiveGroundUnderHmd,
+        float liveGroundUnderHmdY,
+        float minEyeAboveGroundMeters = 0.28f) noexcept
+    {
+        if (!std::isfinite(soldierBaseEyeWorldY)) {
+            return 0.0f;
+        }
+        const float clampedLocalEye = std::isfinite(localEyeHeightMeters)
+            ? std::clamp(localEyeHeightMeters, 0.12f, 2.10f)
+            : 1.56f;
+        const float safeComp = std::isfinite(stanceHeightCompMeters) ? stanceHeightCompMeters : 0.0f;
+        const float safeStageDelta = std::isfinite(centerHeadStageDeltaY) ? centerHeadStageDeltaY : 0.0f;
+        const float safeMinClearance = std::isfinite(minEyeAboveGroundMeters)
+            ? std::clamp(minEyeAboveGroundMeters, 0.15f, 0.80f)
+            : 0.28f;
+
+        const float soldierFeetY = soldierBaseEyeWorldY - clampedLocalEye;
+        float authoritativeGroundY = soldierFeetY;
+        if (hasLiveGroundUnderHmd &&
+            std::isfinite(liveGroundUnderHmdY) &&
+            liveGroundUnderHmdY >= soldierFeetY - 0.35f &&
+            liveGroundUnderHmdY <= soldierFeetY + 0.45f)
+        {
+            authoritativeGroundY = (std::max)(authoritativeGroundY, liveGroundUnderHmdY);
+        }
+
+        float minTargetCenterEyeY = authoritativeGroundY + safeMinClearance;
+        if (clampedLocalEye < 0.72f && safeStageDelta < 0.0f) {
+            minTargetCenterEyeY = (std::max)(minTargetCenterEyeY, soldierBaseEyeWorldY);
+        }
+
+        const float unclampedCenterEyeY = soldierBaseEyeWorldY + safeComp + safeStageDelta;
+        if (unclampedCenterEyeY < minTargetCenterEyeY) {
+            return minTargetCenterEyeY - unclampedCenterEyeY;
+        }
+        return 0.0f;
+    }
+
+    // Wave 13.2: 从寒霜 Build 3779779 AimAssist::m_yaw (formula=1: yaw = atan2(m._31, -m._33)) 直接还原士兵物理移动水平基底，
+    // 确保医疗复活起身、上下马/上下车、翻越等过渡帧即便 m_fpsAimer 与相机短时分离，左摇杆仍 100% 沿真实头显朝向移动！
+    static inline bool ComputeFrostbiteAimSimBodyBasisXZ(
+        float aimAssistYawRad,
+        DirectX::XMFLOAT2& outBodyRightXZ,
+        DirectX::XMFLOAT2& outBodyFwdXZ) noexcept
+    {
+        if (!std::isfinite(aimAssistYawRad) || std::fabs(aimAssistYawRad) > 1.0e5f) {
+            return false;
+        }
+        const float s = std::sin(aimAssistYawRad);
+        const float c = std::cos(aimAssistYawRad);
+        outBodyFwdXZ   = DirectX::XMFLOAT2(-s,  c);
+        outBodyRightXZ = DirectX::XMFLOAT2(-c, -s);
+        return true;
+    }
+
+    // Wave 14 纯函数：多核 AI 并发零污染克隆隔离常量与辅助函数 (Bug 3: 彻底禁止原地写共享 .ebx SWCD / WCD)
+    //   - SoldierWeaponsComponentData: sizeof = 0x900, align = 16 (info_va 0x143E91EF8), AimDir = +0x70, UseExternalAimDir = +0x8F0
+    //   - WeaponComponentData:         sizeof = 0x170, align = 16 (info_va 0x143F39BA8), Shootspace = +0x90, OverrideShootspace = +0x15D
+    static constexpr size_t kSizeofSoldierWeaponsCompData = 0x900;
+    static constexpr size_t kOffSwcDataAimDirPublic       = 0x0070;
+    static constexpr size_t kOffSwcDataUseExtAimDirPublic = 0x08F0;
+    static constexpr size_t kSizeofWeaponCompData         = 0x170;
+    static constexpr size_t kOffWcdShootspacePublic       = 0x0090;
+    static constexpr size_t kOffWcdOverrideShootspacePub  = 0x015D;
+
+    // 并发读 m_data (+0x10) 时解包临时克隆指针：若 PrepareViews 恰好撞上 TID_Sim vt[44] 的 ~50us 克隆窗口，
+    // 立即还原为真实共享 .ebx 原指针，绝不把私有克隆地址锁存为长期指针！
+    static constexpr uintptr_t UnwrapClonedDataPtr(
+        uintptr_t observedDataPtr,
+        uintptr_t cloneAddr,
+        uintptr_t savedOrigPtr) noexcept
+    {
+        if (cloneAddr != 0 && observedDataPtr == cloneAddr) {
+            return (savedOrigPtr != cloneAddr) ? savedOrigPtr : 0u;
+        }
+        return observedDataPtr;
+    }
+
+    // 零共享资产写入：将原版 SoldierWeaponsComponentData 完整镜像至私有 16B 对齐克隆缓冲区，
+    // 仅在私有克隆内覆写 AimDir (+0x70) 与 UseExternalAimDir (+0x8F0 = 1)，对 srcOrigSwcd 保持 0 字节写入！
+    static inline bool PatchSwcdCloneForExternalAimDir(
+        const void* srcOrigSwcd,
+        void* dstCloneSwcd,
+        size_t bufferBytes,
+        const DirectX::XMFLOAT4X4& fbMuzzleLinearMat) noexcept
+    {
+        if (!srcOrigSwcd || !dstCloneSwcd || srcOrigSwcd == dstCloneSwcd ||
+            bufferBytes < kSizeofSoldierWeaponsCompData)
+        {
+            return false;
+        }
+        auto* dstBytes = static_cast<uint8_t*>(dstCloneSwcd);
+        std::memcpy(dstBytes, srcOrigSwcd, kSizeofSoldierWeaponsCompData);
+
+        DirectX::XMFLOAT4X4 lt = fbMuzzleLinearMat;
+        lt._14 = 0.0f;
+        lt._24 = 0.0f;
+        lt._34 = 0.0f;
+        lt._44 = 0.0f;
+        std::memcpy(dstBytes + kOffSwcDataAimDirPublic, &lt, sizeof(lt));
+        dstBytes[kOffSwcDataUseExtAimDirPublic] = 1u;
+        return true;
+    }
+
+    // 零共享资产写入：将原版 WeaponComponentData 完整镜像至私有 16B 对齐克隆缓冲区，
+    // 仅在私有克隆内覆写 Shootspace (+0x90) 与 OverrideShootspace (+0x15D = 1)，对 srcOrigWcd 保持 0 字节写入！
+    static inline bool PatchWcdCloneForOverrideShootspace(
+        const void* srcOrigWcd,
+        void* dstCloneWcd,
+        size_t bufferBytes,
+        const DirectX::XMFLOAT4X4& fbShootSpaceMat) noexcept
+    {
+        if (!srcOrigWcd || !dstCloneWcd || srcOrigWcd == dstCloneWcd ||
+            bufferBytes < kSizeofWeaponCompData)
+        {
+            return false;
+        }
+        auto* dstBytes = static_cast<uint8_t*>(dstCloneWcd);
+        std::memcpy(dstBytes, srcOrigWcd, kSizeofWeaponCompData);
+
+        DirectX::XMFLOAT4X4 lt = fbShootSpaceMat;
+        lt._14 = 0.0f;
+        lt._24 = 0.0f;
+        lt._34 = 0.0f;
+        lt._44 = 0.0f;
+        std::memcpy(dstBytes + kOffWcdShootspacePublic, &lt, sizeof(lt));
+        dstBytes[kOffWcdOverrideShootspacePub] = 1u;
+        return true;
+    }
+
+    // Wave 13.2: 容忍 AimAssist::m_yaw 多圈未归一化累计值 (|curYaw| <= 1e5f)，彻底移除旧 <= 10.0f (573°) 静默断写阈值！
+    static inline bool IsValidAimAssistSlotReadback(float curYawRad, float curPitchRad) noexcept {
+        return std::isfinite(curYawRad) && (std::fabs(curYawRad) <= 1.0e5f) &&
+               std::isfinite(curPitchRad) && (std::fabs(curPitchRad) <= 4.0f);
+    }
+
 private:
     struct SavedWeaponOverrides {
         uintptr_t aimingDataPtr = 0;
@@ -3108,6 +4292,7 @@ private:
         uintptr_t firingFuncDataPtr = 0;
         uint8_t origForceSpawnToCamera = 1;
         uint8_t origActiveForceSpawnToCamera = 1;
+        uint8_t origSpawnVisualAtBone = 0;
         DirectX::XMFLOAT4 origInitialPosition{ 0.0f, 0.0f, 0.0f, 0.0f };
         DirectX::XMFLOAT4 origInitialDirection{ 0.0f, 0.0f, 1.0f, 0.0f };
         bool firingDataPatched = false;
@@ -3129,6 +4314,11 @@ private:
         uintptr_t mountedRegViewCamDataPtr = 0;
         uint8_t origRegViewLockMesh = 0;
         bool mountedRegViewLockPatched = false;
+
+        // Wave 13: D4 固定翼腹部投弹镜 #56 EnableCameraMesh 抑制锁存还原（仅未按 LT 时隐藏，按 LT/离机/换座 100% 恢复）
+        uintptr_t mountedBombCamMeshDataPtr = 0;
+        uint8_t origEnableCameraMesh = 1;
+        bool mountedBombCamMeshPatched = false;
     };
 
     void RestoreWeaponOverrides();

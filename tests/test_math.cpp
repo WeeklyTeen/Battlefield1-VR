@@ -5071,18 +5071,19 @@ static void TestWave12Phase1VehiclesChordsAttitudeOpticsAndSeats() {
         assert(FloatNear(bombCam._41, 50.032f, 1e-5f) && FloatNear(bombCam._42, 120.0f, 1e-5f) && FloatNear(bombCam._43, -30.0f, 1e-5f));
     }
 
-    // 7. Presenter Pure Helpers: Room-Scale Seat Leash Radii & A-Button Fire-Type Cycling (2-slot vs 3-shell BL 9.2)
+    // 7. Presenter Pure Helpers: Wave 12.1 Room-Scale Seat Leash Radii (0.30m seats / 0.45m Support Mortar / 0.0m aerial shell cam) & A-Button Cycling
     {
-        // Drivers / damped turrets / mobile artillery -> 0.20m
-        assert(FloatNear(VRGamePresenter::ComputeVehicleSeatLeashRadiusMeters(true, false, false, false, false, false, false, false), 0.20f, 1e-5f));
-        assert(FloatNear(VRGamePresenter::ComputeVehicleSeatLeashRadiusMeters(false, true, true, false, false, false, false, false), 0.20f, 1e-5f));
-        assert(FloatNear(VRGamePresenter::ComputeVehicleSeatLeashRadiusMeters(false, true, true, true, false, false, false, false), 0.20f, 1e-5f));
-        // Moving open pintle (W1) & W4 passenger -> 0.25m
-        assert(FloatNear(VRGamePresenter::ComputeVehicleSeatLeashRadiusMeters(false, true, false, false, false, false, false, false), 0.25f, 1e-5f));
-        assert(FloatNear(VRGamePresenter::ComputeVehicleSeatLeashRadiusMeters(false, false, false, false, true, false, false, false), 0.25f, 1e-5f));
-        // Stationary Support Mortar -> 0.65m; Stationary ground Vickers open pintle -> 0.0m (unleashed)
-        assert(FloatNear(VRGamePresenter::ComputeVehicleSeatLeashRadiusMeters(false, true, true, true, false, true, true, false), 0.65f, 1e-5f));
-        assert(FloatNear(VRGamePresenter::ComputeVehicleSeatLeashRadiusMeters(false, true, false, false, false, true, false, false), 0.0f, 1e-5f));
+        // All controlled vehicle seats (D1/D2/D3, W1/W2/W3 mobile & stationary) & W4 passengers -> 0.30m
+        assert(FloatNear(VRGamePresenter::ComputeVehicleSeatLeashRadiusMeters(true, false, false, false, false, false, false, false), 0.30f, 1e-5f));
+        assert(FloatNear(VRGamePresenter::ComputeVehicleSeatLeashRadiusMeters(false, true, true, false, false, false, false, false), 0.30f, 1e-5f));
+        assert(FloatNear(VRGamePresenter::ComputeVehicleSeatLeashRadiusMeters(false, true, true, true, false, false, false, false), 0.30f, 1e-5f));
+        assert(FloatNear(VRGamePresenter::ComputeVehicleSeatLeashRadiusMeters(false, true, false, false, false, false, false, false), 0.30f, 1e-5f));
+        assert(FloatNear(VRGamePresenter::ComputeVehicleSeatLeashRadiusMeters(false, false, false, false, true, false, false, false), 0.30f, 1e-5f));
+        assert(FloatNear(VRGamePresenter::ComputeVehicleSeatLeashRadiusMeters(false, true, false, false, false, true, false, false), 0.30f, 1e-5f));
+        // Stationary Support Mortar kneeling -> 0.45m; Aerial mortar shell camera -> 0.0m; Pure infantry -> 0.0m
+        assert(FloatNear(VRGamePresenter::ComputeVehicleSeatLeashRadiusMeters(false, true, true, true, false, true, true, false), 0.45f, 1e-5f));
+        assert(FloatNear(VRGamePresenter::ComputeVehicleSeatLeashRadiusMeters(false, true, true, true, false, true, true, true), 0.0f, 1e-5f));
+        assert(FloatNear(VRGamePresenter::ComputeVehicleSeatLeashRadiusMeters(false, false, false, false, false, false, false, false), 0.0f, 1e-5f));
 
         // 2-weapon tank toggles 0 <-> 1; 3-shell BL 9.2 indirect artillery cycles 0 -> 1 -> 2 -> 0
         assert(VRGamePresenter::ComputeNextVehicleFireTypeSlot(0, 0, false, false, 4, true) == 1);
@@ -5400,6 +5401,1537 @@ static void TestControllerPitchPresetsAndViveWandPartition() {
     std::cout << "[PASS] TestControllerPitchPresetsAndViveWandPartition" << std::endl;
 }
 
+static void TestWave12_1CabinClampLeashAndVehicleXInputRouting() {
+    // 1. 0.22m Hard Spherical Cabin Clamp preserving exact stereo IPD vector (rightEye - leftEye) & 360-deg rotation
+    {
+        const XrVector3f recenterPos{ 1.0f, 1.50f, -2.0f };
+        const XrQuaternionf headRot = YawQuat(1.23f);
+
+        // 1a. Inside 0.22m sphere (0.15m offset) -> 100% untouched
+        {
+            const XrVector3f headInside{ 1.12f, 1.59f, -2.0f }; // dist = 0.15m <= 0.22m
+            const XrPosef leftIn{  headRot, { headInside.x - 0.0315f, headInside.y, headInside.z + 0.005f } };
+            const XrPosef rightIn{ headRot, { headInside.x + 0.0315f, headInside.y, headInside.z - 0.005f } };
+            const XrPosef leftOut  = ClampEyeStagePoseToHeadSphere(leftIn,  headInside, recenterPos, 0.22f);
+            const XrPosef rightOut = ClampEyeStagePoseToHeadSphere(rightIn, headInside, recenterPos, 0.22f);
+            assert(FloatNear(leftOut.position.x,  leftIn.position.x,  1e-6f));
+            assert(FloatNear(leftOut.position.y,  leftIn.position.y,  1e-6f));
+            assert(FloatNear(leftOut.position.z,  leftIn.position.z,  1e-6f));
+            assert(FloatNear(rightOut.position.x, rightIn.position.x, 1e-6f));
+            assert(FloatNear(rightOut.position.y, rightIn.position.y, 1e-6f));
+            assert(FloatNear(rightOut.position.z, rightIn.position.z, 1e-6f));
+        }
+
+        // 1b. Outside 0.22m sphere (0.50m lean out of tank) -> head center clamped to exact 0.22m, IPD preserved bit-for-bit!
+        {
+            const XrVector3f headFar{ 1.30f, 1.50f, -2.40f }; // offset = (+0.30, 0, -0.40), dist = 0.50m > 0.22m
+            const XrVector3f ipdHalf{ 0.025f, 0.003f, -0.020f };
+            const XrPosef leftIn{  headRot, { headFar.x - ipdHalf.x, headFar.y - ipdHalf.y, headFar.z - ipdHalf.z } };
+            const XrPosef rightIn{ headRot, { headFar.x + ipdHalf.x, headFar.y + ipdHalf.y, headFar.z + ipdHalf.z } };
+
+            const XrPosef leftOut  = ClampEyeStagePoseToHeadSphere(leftIn,  headFar, recenterPos, 0.22f);
+            const XrPosef rightOut = ClampEyeStagePoseToHeadSphere(rightIn, headFar, recenterPos, 0.22f);
+
+            const float midX = 0.5f * (leftOut.position.x + rightOut.position.x) - recenterPos.x;
+            const float midY = 0.5f * (leftOut.position.y + rightOut.position.y) - recenterPos.y;
+            const float midZ = 0.5f * (leftOut.position.z + rightOut.position.z) - recenterPos.z;
+            const float clampedDist = std::sqrt(midX * midX + midY * midY + midZ * midZ);
+            assert(FloatNear(clampedDist, 0.22f, 1e-5f));
+            assert(FloatNear(midX,  0.22f * (0.30f / 0.50f), 1e-5f));
+            assert(FloatNear(midY,  0.0f, 1e-5f));
+            assert(FloatNear(midZ, -0.22f * (0.40f / 0.50f), 1e-5f));
+
+            // Exact stereo IPD vector preserved
+            assert(FloatNear(rightOut.position.x - leftOut.position.x, rightIn.position.x - leftIn.position.x, 1e-6f));
+            assert(FloatNear(rightOut.position.y - leftOut.position.y, rightIn.position.y - leftIn.position.y, 1e-6f));
+            assert(FloatNear(rightOut.position.z - leftOut.position.z, rightIn.position.z - leftIn.position.z, 1e-6f));
+            // Rotation preserved untouched
+            assert(FloatNear(leftOut.orientation.y, headRot.y, 1e-6f) && FloatNear(leftOut.orientation.w, headRot.w, 1e-6f));
+
+            // Cross-check ComputeClampedStageRecenterOrigin produces identical eye-world positions as ClampEyeStagePoseToHeadSphere!
+            const XrVector3f effOrigin = ComputeClampedStageRecenterOrigin(headFar, recenterPos, 0.22f);
+            const XMFLOAT3 basePos{ 10.0f, 3.0f, -5.0f };
+            const XMMATRIX mViaOriginL = FrostbiteRenderView::ComposeEyeWorldMatrix(leftIn,  effOrigin,   0.4f, 0.0f, basePos, 0.8f);
+            const XMMATRIX mViaPoseL   = FrostbiteRenderView::ComposeEyeWorldMatrix(leftOut, recenterPos, 0.4f, 0.0f, basePos, 0.8f);
+            const XMMATRIX mViaOriginR = FrostbiteRenderView::ComposeEyeWorldMatrix(rightIn, effOrigin,   0.4f, 0.0f, basePos, 0.8f);
+            const XMMATRIX mViaPoseR   = FrostbiteRenderView::ComposeEyeWorldMatrix(rightOut,recenterPos, 0.4f, 0.0f, basePos, 0.8f);
+            for (int r = 0; r < 4; ++r) {
+                for (int c = 0; c < 4; ++c) {
+                    assert(FloatNear(mViaOriginL.r[r].m128_f32[c], mViaPoseL.r[r].m128_f32[c], 1e-4f));
+                    assert(FloatNear(mViaOriginR.r[r].m128_f32[c], mViaPoseR.r[r].m128_f32[c], 1e-4f));
+                }
+            }
+            // Verify world-space binocular IPD distance == original physical IPD
+            const XMVECTOR worldDelta = XMVectorSubtract(mViaOriginR.r[3], mViaOriginL.r[3]);
+            const float origIpd = 2.0f * std::sqrt(ipdHalf.x * ipdHalf.x + ipdHalf.y * ipdHalf.y + ipdHalf.z * ipdHalf.z);
+            assert(FloatNear(XMVectorGetX(XMVector3Length(worldDelta)), origIpd, 1e-4f));
+        }
+    }
+
+    // 2. Vehicle XInput Trigger & Smooth Analog Driving Routing (D1_TransportDriver vs D2/D3/W1/W2/W3 vs W4 vs Infantry)
+    {
+        // Case A: D1_TransportDriver (InputConcepts_Car) forward gas + steer + fire -> RT=gas, LT=0, LX=antiDeadzone(steer), LY=0, LB=fire
+        {
+            VirtualGamepadFrameState pad{};
+            VRGamePresenter::PopulateDirectHmdXInputDriveAndTriggers(
+                VehicleSeatArchetype::D1_TransportDriver, true, false, /*xinputPolled=*/true,
+                /*bodyMoveX=*/0.50f, /*bodyMoveY=*/0.80f, /*fireAllowed=*/true, /*zoom=*/false, pad);
+            assert(pad.thumbLX > 0.50f && pad.thumbLX < 1.0f);
+            assert(FloatNear(pad.thumbLY, 0.0f, 1e-6f));
+            assert(FloatNear(pad.rightTrigger, 0.80f, 1e-5f));
+            assert(FloatNear(pad.leftTrigger,  0.0f,  1e-5f));
+            assert((pad.heldButtons & kXInputBtnLeftShoulder) != 0);
+        }
+
+        // Case A2: D1_TransportDriver reverse/brake without fire -> RT=0, LT=0.65, LB=0
+        {
+            VirtualGamepadFrameState pad{};
+            VRGamePresenter::PopulateDirectHmdXInputDriveAndTriggers(
+                VehicleSeatArchetype::D1_TransportDriver, true, false, /*xinputPolled=*/true,
+                /*bodyMoveX=*/-0.40f, /*bodyMoveY=*/-0.65f, /*fireAllowed=*/false, /*zoom=*/true, pad);
+            assert(pad.thumbLX < -0.40f);
+            assert(FloatNear(pad.thumbLY, 0.0f, 1e-6f));
+            assert(FloatNear(pad.rightTrigger, 0.0f,  1e-5f));
+            assert(FloatNear(pad.leftTrigger,  0.65f, 1e-5f));
+            assert((pad.heldButtons & kXInputBtnLeftShoulder) == 0);
+        }
+
+        // Case B: D2_CombatDriver, D3_HoverAirshipPilot, W1_OpenPintle, W2_DampedTurret, W3_IndirectArtillery -> RT=fire, LT=zoom, LX/LY=analog drive
+        const VehicleSeatArchetype caseBArchetypes[] = {
+            VehicleSeatArchetype::D2_CombatDriver,
+            VehicleSeatArchetype::D3_HoverAirshipPilot,
+            VehicleSeatArchetype::W1_OpenPintle,
+            VehicleSeatArchetype::W2_DampedTurret,
+            VehicleSeatArchetype::W3_IndirectArtillery,
+        };
+        for (VehicleSeatArchetype arch : caseBArchetypes) {
+            VirtualGamepadFrameState pad{};
+            VRGamePresenter::PopulateDirectHmdXInputDriveAndTriggers(
+                arch, true, false, /*xinputPolled=*/true,
+                /*bodyMoveX=*/-0.50f, /*bodyMoveY=*/0.75f, /*fireAllowed=*/true, /*zoom=*/true, pad);
+            assert(FloatNear(pad.rightTrigger, 1.0f, 1e-5f));
+            assert(FloatNear(pad.leftTrigger,  1.0f, 1e-5f));
+            assert(pad.thumbLX < -0.50f);
+            assert(pad.thumbLY >  0.75f);
+            assert((pad.heldButtons & kXInputBtnLeftShoulder) == 0);
+        }
+
+        // Case C: Controlled vehicle seat when xinputPolled == false -> zeros XInput triggers & sticks (IKeyboard fallback owns drive)
+        {
+            VirtualGamepadFrameState pad{};
+            VRGamePresenter::PopulateDirectHmdXInputDriveAndTriggers(
+                VehicleSeatArchetype::D2_CombatDriver, true, false, /*xinputPolled=*/false,
+                0.50f, 0.80f, true, true, pad);
+            assert(FloatNear(pad.rightTrigger, 0.0f, 1e-6f));
+            assert(FloatNear(pad.leftTrigger,  0.0f, 1e-6f));
+            assert(FloatNear(pad.thumbLX,      0.0f, 1e-6f));
+            assert(FloatNear(pad.thumbLY,      0.0f, 1e-6f));
+        }
+
+        // Case D: W4 passenger -> thumbLX/LY == 0, RT=fire, LT=zoom
+        {
+            VirtualGamepadFrameState pad{};
+            VRGamePresenter::PopulateDirectHmdXInputDriveAndTriggers(
+                VehicleSeatArchetype::W4_InfantryPassenger, false, true, /*xinputPolled=*/true,
+                0.50f, 0.80f, true, true, pad);
+            assert(FloatNear(pad.thumbLX, 0.0f, 1e-6f));
+            assert(FloatNear(pad.thumbLY, 0.0f, 1e-6f));
+            assert(FloatNear(pad.rightTrigger, 1.0f, 1e-5f));
+            assert(FloatNear(pad.leftTrigger,  1.0f, 1e-5f));
+        }
+    }
+
+    // 3. StaticCamera / !hasVisible1pGunAndHands Enclosed Vehicle MGs -> W2_DampedTurret vs AnimatedSoldierCamera Open Pintles -> W1_OpenPintle
+    {
+        // Enclosed / StaticCamera MGs (hasVisible1pGunAndHands = false) MUST classify as W2_DampedTurret even when raw isDamped == false!
+        assert(FrostbiteWeaponBridge::ClassifyVehicleSeatArchetype(
+            "Tank", "Gameplay/Vehicles/MarkV/MarkV", "ID_P_VNAME_MARKV",
+            false, 3, "VeniceGunnerInputConcepts", 1, /*isDamped=*/false, false, 5, /*hasVisible1pGunAndHands=*/false)
+            == VehicleSeatArchetype::W2_DampedTurret);
+        assert(FrostbiteWeaponBridge::ClassifyVehicleSeatArchetype(
+            "Tank", "Gameplay/Vehicles/A7V/A7V", "ID_P_VNAME_A7V",
+            false, 2, "VeniceGunnerInputConcepts", 1, /*isDamped=*/false, false, 6, /*hasVisible1pGunAndHands=*/false)
+            == VehicleSeatArchetype::W2_DampedTurret);
+        assert(FrostbiteWeaponBridge::ClassifyVehicleSeatArchetype(
+            "ArmoredCar", "Gameplay/Vehicles/RollsRoyce/ArmoredCar", "ID_P_VNAME_ARMOREDCAR",
+            false, 1, "VeniceGunnerInputConcepts", 1, /*isDamped=*/false, false, 4, /*hasVisible1pGunAndHands=*/false)
+            == VehicleSeatArchetype::W2_DampedTurret);
+        assert(FrostbiteWeaponBridge::ClassifyVehicleSeatArchetype(
+            "ArmoredCar", "Gameplay/Vehicles/Ehrhardt/ArmoredCar", "ID_P_VNAME_ARMOREDCAR",
+            false, 3, "VeniceGunnerInputConcepts", 1, /*isDamped=*/false, false, 4, /*hasVisible1pGunAndHands=*/false)
+            == VehicleSeatArchetype::W2_DampedTurret);
+        assert(FrostbiteWeaponBridge::ClassifyVehicleSeatArchetype(
+            "Train", "Gameplay/Vehicles/ArmoredTrain/Train", "ID_P_VNAME_TRAIN",
+            false, 2, "VeniceGunnerInputConcepts", 1, /*isDamped=*/false, false, 6, /*hasVisible1pGunAndHands=*/false)
+            == VehicleSeatArchetype::W2_DampedTurret);
+
+        // Open pintles with visible 3D spade-grips & 1P hands (AnimatedSoldierCamera && Show1pSoldierInEntry -> hasVisible1pGunAndHands = true) stay W1_OpenPintle!
+        assert(FrostbiteWeaponBridge::ClassifyVehicleSeatArchetype(
+            "Stationary", "Gameplay/Vehicles/VickersHMG/Vickers", "ID_P_VNAME_VICKERS",
+            true, 0, "VeniceGunnerInputConcepts", 1, /*isDamped=*/false, false, 1, /*hasVisible1pGunAndHands=*/true)
+            == VehicleSeatArchetype::W1_OpenPintle);
+        assert(FrostbiteWeaponBridge::ClassifyVehicleSeatArchetype(
+            "Car", "Gameplay/Vehicles/ScoutCar/ScoutCar", "ID_P_VNAME_SCOUTCAR",
+            false, 1, "VeniceGunnerInputConcepts", 1, /*isDamped=*/false, false, 3, /*hasVisible1pGunAndHands=*/true)
+            == VehicleSeatArchetype::W1_OpenPintle);
+        assert(FrostbiteWeaponBridge::ClassifyVehicleSeatArchetype(
+            "Boat", "Gameplay/Vehicles/MAS15/MAS15", "ID_P_VNAME_TORPEDOBOAT",
+            false, 1, "VeniceGunnerInputConcepts", 1, /*isDamped=*/false, false, 4, /*hasVisible1pGunAndHands=*/true)
+            == VehicleSeatArchetype::W1_OpenPintle);
+        assert(FrostbiteWeaponBridge::ClassifyVehicleSeatArchetype(
+            "Airship", "Gameplay/Vehicles/ZeppelinL30/ger_zeppelin_l30", "ID_P_VNAME_AIRSHIP",
+            false, 2, "VeniceGunnerInputConcepts", 1, /*isDamped=*/false, false, 6, /*hasVisible1pGunAndHands=*/true)
+            == VehicleSeatArchetype::W1_OpenPintle);
+    }
+
+    // 4. IsFull360RotatingTurretSeat + Fixed Observation-Window Yaw Lock (ComposeHullAttitudeWithFixedYawOffset)
+    {
+        // Fixed-window / casemate / port seats -> MUST return false!
+        assert(!FrostbiteWeaponBridge::IsFull360RotatingTurretSeat(VehicleSeatArchetype::D2_CombatDriver, "Gameplay/Vehicles/A7V/A7V", "", 0));
+        assert(!FrostbiteWeaponBridge::IsFull360RotatingTurretSeat(VehicleSeatArchetype::W2_DampedTurret, "Gameplay/Vehicles/A7V/A7V", "", 2));
+        assert(!FrostbiteWeaponBridge::IsFull360RotatingTurretSeat(VehicleSeatArchetype::D2_CombatDriver, "Gameplay/Vehicles/MarkV/MarkV", "", 0));
+        assert(!FrostbiteWeaponBridge::IsFull360RotatingTurretSeat(VehicleSeatArchetype::W2_DampedTurret, "Gameplay/Vehicles/MarkV/MarkV", "", 1)); // left sponson
+        assert(!FrostbiteWeaponBridge::IsFull360RotatingTurretSeat(VehicleSeatArchetype::W2_DampedTurret, "Gameplay/Vehicles/MarkV/MarkV", "", 3)); // hull port MG
+        assert(!FrostbiteWeaponBridge::IsFull360RotatingTurretSeat(VehicleSeatArchetype::D2_CombatDriver, "Gameplay/Vehicles/StChamond/StChamond", "", 0));
+        assert(!FrostbiteWeaponBridge::IsFull360RotatingTurretSeat(VehicleSeatArchetype::W2_DampedTurret, "Gameplay/Vehicles/StChamond/StChamond", "", 2));
+        assert(!FrostbiteWeaponBridge::IsFull360RotatingTurretSeat(VehicleSeatArchetype::D1_TransportDriver, "Gameplay/Vehicles/RollsRoyce/ArmoredCar", "", 0));
+        assert(!FrostbiteWeaponBridge::IsFull360RotatingTurretSeat(VehicleSeatArchetype::W2_DampedTurret, "Gameplay/Vehicles/RollsRoyce/ArmoredCar", "", 2)); // hull port
+        assert(!FrostbiteWeaponBridge::IsFull360RotatingTurretSeat(VehicleSeatArchetype::W2_DampedTurret, "Gameplay/Vehicles/Char2C/Char_2C", "", 3)); // hull MG
+        assert(!FrostbiteWeaponBridge::IsFull360RotatingTurretSeat(VehicleSeatArchetype::D2_CombatDriver, "Gameplay/Vehicles/FT17/FT_17", "", 0, 0, "75mm Howitzer", true, false, false, false));
+        assert(!FrostbiteWeaponBridge::IsFull360RotatingTurretSeat(VehicleSeatArchetype::D2_CombatDriver, "Gameplay/Vehicles/PierceArrow/ArtilleryTruck", "", 0, /*slot=*/0, "Cab MG", false, false, false, false));
+        assert(!FrostbiteWeaponBridge::IsFull360RotatingTurretSeat(VehicleSeatArchetype::D2_CombatDriver, "Gameplay/Vehicles/PutilovGarford/Putilov", "", 0, /*slot=*/0, "Cab MG", false, false, false, false));
+        assert(!FrostbiteWeaponBridge::IsFull360RotatingTurretSeat(VehicleSeatArchetype::W2_DampedTurret, "Gameplay/Vehicles/PutilovGarford/Putilov", "", 1));
+
+        // True 360-deg rotating turrets & stationary 360-deg mounts -> MUST return true!
+        assert(FrostbiteWeaponBridge::IsFull360RotatingTurretSeat(VehicleSeatArchetype::D2_CombatDriver, "Gameplay/Vehicles/FT17/FT_17", "", 0, 0, "37mm Cannon", true, false, false, false));
+        assert(FrostbiteWeaponBridge::IsFull360RotatingTurretSeat(VehicleSeatArchetype::W2_DampedTurret, "Gameplay/Vehicles/RollsRoyce/ArmoredCar", "", 1)); // top turret
+        assert(FrostbiteWeaponBridge::IsFull360RotatingTurretSeat(VehicleSeatArchetype::D2_CombatDriver, "Gameplay/Vehicles/Char2C/Char_2C", "", 0)); // front turret
+        assert(FrostbiteWeaponBridge::IsFull360RotatingTurretSeat(VehicleSeatArchetype::W2_DampedTurret, "Gameplay/Vehicles/Char2C/Char_2C", "", 1)); // rear turret
+        assert(FrostbiteWeaponBridge::IsFull360RotatingTurretSeat(VehicleSeatArchetype::D2_CombatDriver, "Gameplay/Vehicles/PierceArrow/ArtilleryTruck", "", 0, /*slot=*/1, "Cannon", true, false, false, false));
+        assert(FrostbiteWeaponBridge::IsFull360RotatingTurretSeat(VehicleSeatArchetype::D2_CombatDriver, "Gameplay/Vehicles/PutilovGarford/Putilov", "", 0, /*slot=*/1, "76mm Cannon", true, false, false, false));
+        assert(FrostbiteWeaponBridge::IsFull360RotatingTurretSeat(VehicleSeatArchetype::W2_DampedTurret, "Gameplay/Vehicles/ArmoredTrain/Train", "", 1));
+        assert(FrostbiteWeaponBridge::IsFull360RotatingTurretSeat(VehicleSeatArchetype::W2_DampedTurret, "Gameplay/Vehicles/FK96/FK96", "", 0, 0, nullptr, true, false, /*isStationaryMount=*/true, false));
+
+        // Verify fixed port yaw composition locks cabin yaw to port normal (+90 deg) independent of gun aim swing
+        XMFLOAT4X4 hullMat{};
+        XMStoreFloat4x4(&hullMat, XMMatrixRotationY(0.40f) * XMMatrixTranslation(20.0f, 3.0f, -15.0f));
+        const XMFLOAT3 eyePos(21.0f, 4.2f, -15.5f);
+        const XMFLOAT4X4 fixedPortMat = FrostbiteWeaponBridge::ComposeHullAttitudeWithFixedYawOffset(
+            hullMat, DirectX::XM_PIDIV2, &eyePos);
+        const float relYaw = FrostbiteWeaponBridge::ExtractHullRelativeYawRad(hullMat, fixedPortMat);
+        assert(FloatNear(relYaw, DirectX::XM_PIDIV2, 1e-4f));
+        assert(FloatNear(fixedPortMat._41, eyePos.x, 1e-5f) &&
+               FloatNear(fixedPortMat._42, eyePos.y, 1e-5f) &&
+               FloatNear(fixedPortMat._43, eyePos.z, 1e-5f));
+    }
+
+    std::cout << "[PASS] TestWave12_1CabinClampLeashAndVehicleXInputRouting" << std::endl;
+}
+
+static void TestWave12_2HullYawDampingTurnVignetteAndVehicleMortarShellCam() {
+    using namespace DirectX;
+    constexpr float kDegToRad = XM_PI / 180.0f;
+
+    // 1. FrostbiteWeaponBridge::IsPlausibleVehicleWorldTransform
+    {
+        const XMFLOAT3 refPos(220.0f, 65.0f, -140.0f);
+
+        // Local (0,0,0) Identity MUST be rejected when refPos is away from world origin (>4m)
+        const XMFLOAT4X4 localIdentity = MakeIdentityFloat4x4();
+        assert(!FrostbiteWeaponBridge::IsPlausibleVehicleWorldTransform(localIdentity, &refPos, 140.0f));
+
+        // Near-origin (<0.5m) rotated matrix MUST also be rejected when refPos is far from origin
+        XMFLOAT4X4 nearOriginRot{};
+        XMStoreFloat4x4(&nearOriginRot, XMMatrixRotationY(0.8f) * XMMatrixTranslation(0.1f, 0.2f, -0.1f));
+        assert(!FrostbiteWeaponBridge::IsPlausibleVehicleWorldTransform(nearOriginRot, &refPos, 140.0f));
+
+        // Bogus far origin (>140m away from refPos) MUST be rejected
+        XMFLOAT4X4 farBogus{};
+        XMStoreFloat4x4(&farBogus, XMMatrixRotationY(0.5f) * XMMatrixTranslation(520.0f, 65.0f, -140.0f));
+        assert(!FrostbiteWeaponBridge::IsPlausibleVehicleWorldTransform(farBogus, &refPos, 140.0f));
+
+        // Left-handed / non-orthonormal 3x3 MUST be rejected even when near refPos
+        XMFLOAT4X4 leftHanded{};
+        XMStoreFloat4x4(&leftHanded, XMMatrixScaling(-1.0f, 1.0f, 1.0f) * XMMatrixTranslation(221.0f, 65.0f, -139.0f));
+        assert(!FrostbiteWeaponBridge::IsPlausibleVehicleWorldTransform(leftHanded, &refPos, 140.0f));
+
+        // Valid nearby right-handed orthonormal hull transform MUST be accepted (including 95m Airship/Train hull offset <= 140m)
+        XMFLOAT4X4 validNear{};
+        XMStoreFloat4x4(&validNear, XMMatrixRotationZ(0.12f) * XMMatrixRotationX(0.08f) * XMMatrixRotationY(1.15f) * XMMatrixTranslation(222.5f, 64.8f, -138.2f));
+        assert(FrostbiteWeaponBridge::IsPlausibleVehicleWorldTransform(validNear, &refPos, 140.0f));
+
+        XMFLOAT4X4 validAirship{};
+        XMStoreFloat4x4(&validAirship, XMMatrixRotationY(-0.75f) * XMMatrixTranslation(310.0f, 85.0f, -140.0f)); // ~92.2m <= 140m
+        assert(FrostbiteWeaponBridge::IsPlausibleVehicleWorldTransform(validAirship, &refPos, 140.0f));
+    }
+
+    // 2. SmoothedVehicleAttitudeState: ~4.5 Hz (0.22s) yaw follow, <= 12 deg max lag clamp, 3D pitch/roll accuracy & 180 deg Putilov snap
+    {
+        SmoothedVehicleAttitudeState att{};
+        const float dt = 1.0f / 90.0f;
+
+        // Initialize facing 0.0 rad
+        XMFLOAT4X4 m0{};
+        XMStoreFloat4x4(&m0, XMMatrixRotationY(0.0f));
+        const XMFLOAT4X4 outInit = att.Update(m0, false, 0x3001, 1, dt);
+        assert(FloatNear(SmoothedVehicleAttitudeState::ExtractHorizontalYawFromRotation(XMLoadFloat4x4(&outInit)), 0.0f, 1e-4f));
+        assert(FloatNear(att.lastYawRateRadPerSec, 0.0f, 1e-6f));
+
+        // 2a. Step target yaw to +0.20 rad (~11.46 deg, inside 12 deg clamp): 1 tick at 4.5 Hz lags smoothly (~4.9% step, NOT 90%!)
+        XMFLOAT4X4 mStep{};
+        XMStoreFloat4x4(&mStep, XMMatrixRotationY(0.20f));
+        const XMFLOAT4X4 outStep1 = att.Update(mStep, false, 0x3001, 1, dt);
+        const float yaw1 = SmoothedVehicleAttitudeState::ExtractHorizontalYawFromRotation(XMLoadFloat4x4(&outStep1));
+        assert(yaw1 > 0.005f && yaw1 < 0.030f);
+
+        // After ~0.22s (20 ticks total), yaw should be ~63% of 0.20 rad (~0.126 rad), smoothly approaching target
+        XMFLOAT4X4 outMid = outStep1;
+        for (int i = 1; i < 20; ++i) {
+            outMid = att.Update(mStep, false, 0x3001, 1, dt);
+        }
+        const float yawMid = SmoothedVehicleAttitudeState::ExtractHorizontalYawFromRotation(XMLoadFloat4x4(&outMid));
+        assert(yawMid > 0.10f && yawMid < 0.16f);
+
+        // 2b. Sustained 90 deg/s hard turn for 1.5s -> lag MUST stay clamped <= 12.1 deg on EVERY tick, and yawRate rises smoothly
+        att.Reset();
+        XMStoreFloat4x4(&m0, XMMatrixRotationY(0.0f));
+        att.Update(m0, false, 0x3002, 1, dt);
+        const float hardTurnRate = 90.0f * kDegToRad; // 1.5708 rad/s
+        float curTargetYaw = 0.0f;
+        float maxObservedLagDeg = 0.0f;
+        for (int i = 0; i < 135; ++i) {
+            curTargetYaw = SmoothedVehicleAttitudeState::WrapAngleSignedPi(curTargetYaw + hardTurnRate * dt);
+            XMFLOAT4X4 mTurn{};
+            XMStoreFloat4x4(&mTurn, XMMatrixRotationY(curTargetYaw));
+            const XMFLOAT4X4 outTurn = att.Update(mTurn, false, 0x3002, 1, dt);
+            const float outYaw = SmoothedVehicleAttitudeState::ExtractHorizontalYawFromRotation(XMLoadFloat4x4(&outTurn));
+            const float lagDeg = std::fabs(SmoothedVehicleAttitudeState::WrapAngleSignedPi(curTargetYaw - outYaw)) / kDegToRad;
+            assert(lagDeg <= 12.1f);
+            if (lagDeg > maxObservedLagDeg) {
+                maxObservedLagDeg = lagDeg;
+            }
+        }
+        assert(maxObservedLagDeg >= 11.5f && maxObservedLagDeg <= 12.1f); // actively engaged the 12 deg clamp
+        assert(att.lastYawRateRadPerSec > 1.30f && att.lastYawRateRadPerSec < 1.75f);
+
+        // 2c. 180-deg single-tick Putilov-Garford slot flip -> snaps immediately to rear yaw with lastYawRateRadPerSec == 0.0f!
+        const float flippedYaw = SmoothedVehicleAttitudeState::WrapAngleSignedPi(curTargetYaw + XM_PI);
+        XMFLOAT4X4 mFlip{};
+        XMStoreFloat4x4(&mFlip, XMMatrixRotationY(flippedYaw));
+        const XMFLOAT4X4 outFlip = att.Update(mFlip, false, 0x3002, 1, dt);
+        const float yawAfterFlip = SmoothedVehicleAttitudeState::ExtractHorizontalYawFromRotation(XMLoadFloat4x4(&outFlip));
+        assert(std::fabs(SmoothedVehicleAttitudeState::WrapAngleSignedPi(flippedYaw - yawAfterFlip)) < 1e-3f);
+        assert(FloatNear(att.lastYawRateRadPerSec, 0.0f, 1e-6f));
+
+        // 2d. Combined 3D pitch (14 deg) + roll (18 deg) + yaw (1.10 rad) convergence accuracy without gimbal lock
+        att.Reset();
+        XMStoreFloat4x4(&m0, XMMatrixRotationY(0.20f));
+        att.Update(m0, false, 0x3003, 1, dt);
+        const float tgtPitch = 14.0f * kDegToRad;
+        const float tgtRoll  = 18.0f * kDegToRad;
+        const float tgtYaw   = 1.10f;
+        XMFLOAT4X4 m3D{};
+        XMStoreFloat4x4(&m3D, XMMatrixRotationZ(tgtRoll) * XMMatrixRotationX(tgtPitch) * XMMatrixRotationY(tgtYaw));
+        XMFLOAT4X4 out3D{};
+        for (int i = 0; i < 200; ++i) { // ~2.22s convergence
+            out3D = att.Update(m3D, false, 0x3003, 1, dt);
+        }
+        float convPitch = 0.0f, convRoll = 0.0f;
+        FrostbiteWeaponBridge::ExtractPitchRollFromCameraMatrix(out3D, convPitch, convRoll);
+        const float convYaw = SmoothedVehicleAttitudeState::ExtractHorizontalYawFromRotation(XMLoadFloat4x4(&out3D));
+        assert(FloatNear(convYaw,   tgtYaw,   0.01f));
+        assert(FloatNear(convPitch, tgtPitch, 0.01f));
+        assert(FloatNear(convRoll,  tgtRoll,  0.01f));
+    }
+
+    // 3. ComputeVehicleRollComfortVignette: slow turn 0.0f, fast turn smooth ramp <= 0.82f, steep roll 1.0f
+    {
+        assert(FloatNear(ComputeVehicleRollComfortVignette(0.0f, 0.0f, 0.20f), 0.0f, 1e-6f));
+        assert(FloatNear(ComputeVehicleRollComfortVignette(0.0f, 0.0f, 0.35f), 0.0f, 1e-6f));
+        const float vFastTurn = ComputeVehicleRollComfortVignette(0.0f, 0.0f, 0.95f);
+        assert(vFastTurn > 0.45f && vFastTurn <= 0.82f);
+        const float vMaxTurn = ComputeVehicleRollComfortVignette(0.0f, 0.0f, 2.00f);
+        assert(FloatNear(vMaxTurn, 0.82f, 1e-5f));
+        assert(FloatNear(ComputeVehicleRollComfortVignette(25.0f * kDegToRad, 0.0f, 0.20f), 1.0f, 1e-5f));
+    }
+
+    // 4. StepMortarShellCameraAndBlinkState with isVehicleIndirectArtillery = true (Mortar Landship / Artillery Truck)
+    {
+        FrostbiteWeaponBridge::MortarRuntimeState st{};
+        const uintptr_t entryPtr = 0x77001122ULL;
+        const float dt = 1.0f / 60.0f;
+
+        // 4a. Drive Mortar Landship 80m horizontally while climbing a +12m hill -> MUST NOT false-trigger inShellCamera!
+        XMFLOAT3 hullPos(100.0f, 10.0f, -50.0f);
+        XMFLOAT3 seatCamPos(100.0f, 12.1f, -50.0f);
+        for (int i = 0; i <= 120; ++i) {
+            const float frac = static_cast<float>(i) / 120.0f;
+            hullPos    = XMFLOAT3(100.0f + 80.0f * frac, 10.0f + 12.0f * frac, -50.0f);
+            seatCamPos = XMFLOAT3(hullPos.x, hullPos.y + 2.1f, hullPos.z);
+            FrostbiteWeaponBridge::StepMortarShellCameraAndBlinkState(
+                st, entryPtr, /*inDeployedMortar=*/true, /*firedShotThisTick=*/false,
+                seatCamPos, hullPos, 0.4f, dt, /*isUavOrProjectileCamera=*/false, /*isVehicleIndirectArtillery=*/true);
+            assert(!st.inShellCamera);
+            assert(FloatNear(st.blinkFadeAlpha, 0.0f, 1e-5f));
+        }
+
+        // 4b. Fire a mortar round -> shell camera climbs > 3.5m above rest eye -> enters inShellCamera + blinkFadeAlpha == 1.0f!
+        FrostbiteWeaponBridge::StepMortarShellCameraAndBlinkState(
+            st, entryPtr, true, /*firedShotThisTick=*/true,
+            seatCamPos, hullPos, 0.4f, dt, false, true);
+        const XMFLOAT3 aerialCamPos(hullPos.x + 8.0f, seatCamPos.y + 6.5f, hullPos.z + 12.0f);
+        FrostbiteWeaponBridge::StepMortarShellCameraAndBlinkState(
+            st, entryPtr, true, false,
+            aerialCamPos, hullPos, 0.4f, dt, /*isUavOrProjectileCamera=*/false, true);
+        assert(st.inShellCamera);
+        assert(FloatNear(st.blinkFadeAlpha, 1.0f, 1e-5f));
+
+        // Step through 0.095s hold + 0.38s iris-open decay -> smooth monotonic decay to 0.0f while remaining inShellCamera
+        float prevAlpha = st.blinkFadeAlpha;
+        bool sawMidDecay = false;
+        for (int i = 0; i < 40; ++i) { // ~0.67s > 0.095 + 0.38s
+            FrostbiteWeaponBridge::StepMortarShellCameraAndBlinkState(
+                st, entryPtr, true, false,
+                XMFLOAT3(hullPos.x + 15.0f + i * 0.5f, seatCamPos.y + 18.0f, hullPos.z + 25.0f),
+                hullPos, 0.4f, dt, /*isUavOrProjectileCamera=*/true, true);
+            assert(st.inShellCamera);
+            assert(st.blinkFadeAlpha <= prevAlpha + 1e-5f);
+            if (st.blinkFadeAlpha > 0.15f && st.blinkFadeAlpha < 0.85f) {
+                sawMidDecay = true;
+            }
+            prevAlpha = st.blinkFadeAlpha;
+        }
+        assert(sawMidDecay);
+        assert(FloatNear(st.blinkFadeAlpha, 0.0f, 1e-5f));
+
+        // 4c. Return to 1P cabin -> triggers exit blink cut (blinkFadeAlpha == 1.0f) and exits inShellCamera!
+        FrostbiteWeaponBridge::StepMortarShellCameraAndBlinkState(
+            st, entryPtr, true, false,
+            seatCamPos, hullPos, 0.4f, dt, /*isUavOrProjectileCamera=*/false, true);
+        assert(!st.inShellCamera);
+        assert(FloatNear(st.blinkFadeAlpha, 1.0f, 1e-5f));
+
+        // Exit iris decays cleanly back to 0.0f in cabin
+        for (int i = 0; i < 40; ++i) {
+            FrostbiteWeaponBridge::StepMortarShellCameraAndBlinkState(
+                st, entryPtr, true, false,
+                seatCamPos, hullPos, 0.4f, dt, false, true);
+        }
+        assert(!st.inShellCamera);
+        assert(FloatNear(st.blinkFadeAlpha, 0.0f, 1e-5f));
+    }
+
+    std::cout << "[PASS] TestWave12_2HullYawDampingTurnVignetteAndVehicleMortarShellCam" << std::endl;
+}
+
+static void TestWave13FixedWingSquareGateAirframeLoopPigeonAndCavalry() {
+    using namespace bf1vr;
+    using namespace bf1vr::input;
+    using namespace bf1vr::bf1;
+    using namespace bf1vr::render;
+    using namespace DirectX;
+    constexpr float kDegToRad = XM_PI / 180.0f;
+
+    // 1. VRInputMapper::MapCircularStickToSquareGate (45 deg = 100% rudder + 100% throttle, zero cardinal bleed)
+    {
+        const XrVector2f c0 = VRInputMapper::MapCircularStickToSquareGate({ 0.0f, 0.0f });
+        assert(FloatNear(c0.x, 0.0f, 1e-6f) && FloatNear(c0.y, 0.0f, 1e-6f));
+
+        const XrVector2f north = VRInputMapper::MapCircularStickToSquareGate({ 0.0f, 1.0f });
+        assert(FloatNear(north.x, 0.0f, 1e-5f) && FloatNear(north.y, 1.0f, 1e-5f));
+
+        const XrVector2f east = VRInputMapper::MapCircularStickToSquareGate({ 1.0f, 0.0f });
+        assert(FloatNear(east.x, 1.0f, 1e-5f) && FloatNear(east.y, 0.0f, 1e-5f));
+
+        const XrVector2f diag45 = VRInputMapper::MapCircularStickToSquareGate({ 0.70710678f, 0.70710678f });
+        assert(FloatNear(diag45.x, 1.0f, 1e-4f) && FloatNear(diag45.y, 1.0f, 1e-4f));
+
+        const XrVector2f diag135 = VRInputMapper::MapCircularStickToSquareGate({ -0.70710678f, 0.70710678f });
+        assert(FloatNear(diag135.x, -1.0f, 1e-4f) && FloatNear(diag135.y, 1.0f, 1e-4f));
+
+        const XrVector2f diag225 = VRInputMapper::MapCircularStickToSquareGate({ -0.70710678f, -0.70710678f });
+        assert(FloatNear(diag225.x, -1.0f, 1e-4f) && FloatNear(diag225.y, -1.0f, 1e-4f));
+
+        // Verify D4 Fixed-Wing Pilot end-to-end mapper: 45-deg Left Stick -> (1, 1) AND Right Stick has zero 0.40x LT attenuation!
+        VRConfig cfg{};
+        VRInputMapper mapper;
+        VRInputFrameInput in{};
+        in.deltaTimeSeconds = 1.0f / 90.0f;
+        in.hmdPose = XrPosef{ { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 1.55f, 0.0f } };
+        in.hmdPoseValid = true;
+        in.inVehicleOrTurret = true;
+        in.inVehicleDriver = true;
+        in.inFixedWingPilot = true;
+        in.mountedWeaponHasOpticalScope = true;
+        in.leftInput.thumbstick = { 0.70710678f, 0.70710678f };
+        in.rightInput.thumbstick = { 1.0f, 0.0f };
+        in.leftInput.trigger = 0.0f;
+        const auto outNoLt = mapper.Update(in, cfg);
+        assert(FloatNear(outNoLt.vehicleDriveStick.x, 1.0f, 1e-4f));
+        assert(FloatNear(outNoLt.vehicleDriveStick.y, 1.0f, 1e-4f));
+        assert(FloatNear(outNoLt.turretAimStick.x, 1.0f, 1e-4f));
+
+        in.leftInput.trigger = 0.95f; // holding LT gunsight must NOT attenuate flight stick by 0.40x
+        const auto outWithLt = mapper.Update(in, cfg);
+        assert(FloatNear(outWithLt.turretAimStick.x, 1.0f, 1e-4f));
+        assert(outWithLt.opticalScopeActive == true);
+        assert(outWithLt.aircraftDownwardBombSightActive == false);
+    }
+
+    // 2. VRInputMapper::UpdateAircraftDownwardBombSightLatch (Wave 13.1 pure-LT default + optional requireHeadLookDown hysteresis)
+    {
+        // Default (requireHeadLookDown == false): pure LT-gated, zero head-down pitch requirement!
+        assert(VRInputMapper::UpdateAircraftDownwardBombSightLatch(false, true, /*lt=*/true, /*pitchDeg=*/0.0f));
+        assert(!VRInputMapper::UpdateAircraftDownwardBombSightLatch(false, true, /*lt=*/false, /*pitchDeg=*/-35.0f));
+        assert(!VRInputMapper::UpdateAircraftDownwardBombSightLatch(true, false, /*lt=*/true, /*pitchDeg=*/0.0f));
+
+        // Optional requireHeadLookDown == true preserves legacy pitch hysteresis (-28 deg engage / -20 deg release)
+        assert(!VRInputMapper::UpdateAircraftDownwardBombSightLatch(false, true, /*lt=*/true, /*pitchDeg=*/0.0f, -28.0f, -20.0f, true));
+        assert(!VRInputMapper::UpdateAircraftDownwardBombSightLatch(false, true, /*lt=*/false, /*pitchDeg=*/-35.0f, -28.0f, -20.0f, true));
+        assert(VRInputMapper::UpdateAircraftDownwardBombSightLatch(false, true, /*lt=*/true, /*pitchDeg=*/-35.0f, -28.0f, -20.0f, true));
+        assert(VRInputMapper::UpdateAircraftDownwardBombSightLatch(true, true, /*lt=*/true, /*pitchDeg=*/-24.0f, -28.0f, -20.0f, true));
+        assert(!VRInputMapper::UpdateAircraftDownwardBombSightLatch(true, true, /*lt=*/true, /*pitchDeg=*/-19.0f, -28.0f, -20.0f, true));
+        assert(!VRInputMapper::UpdateAircraftDownwardBombSightLatch(true, true, /*lt=*/false, /*pitchDeg=*/-40.0f, -28.0f, -20.0f, true));
+        assert(!VRInputMapper::UpdateAircraftDownwardBombSightLatch(true, false, /*lt=*/true, /*pitchDeg=*/-40.0f, -28.0f, -20.0f, true));
+    }
+
+    // 3. FrostbiteWeaponBridge: Fixed-Wing D4, Airborne W1 Becker, Airship D3 exclusion, 3P War Pigeon, Cavalry D5 & Weapon Predicates
+    {
+        // Fixed-wing aircraft pilot seats -> D4_FixedWingPilot & IsFixedWingAircraftVehicle == true
+        assert(FrostbiteWeaponBridge::IsFixedWingAircraftVehicle("Plane", "Gameplay/Vehicles/SPAD/SPAD_S_XIII", "ID_P_VNAME_FIGHTER", "InputConcepts_Airplane"));
+        assert(FrostbiteWeaponBridge::ClassifyVehicleSeatArchetype(
+            "Plane", "Gameplay/Vehicles/SPAD/SPAD_S_XIII", "ID_P_VNAME_FIGHTER",
+            false, 0, "InputConcepts_Airplane", 2, false, false, 1, true)
+            == VehicleSeatArchetype::D4_FixedWingPilot);
+        assert(FrostbiteWeaponBridge::ClassifyVehicleSeatArchetype(
+            "Plane", "Gameplay/Vehicles/Rumpler/Rumpler_C_I", "ID_P_VNAME_ATTACKPLANE",
+            false, 0, "InputConcepts_Airplane", 2, false, false, 2, true)
+            == VehicleSeatArchetype::D4_FixedWingPilot);
+        assert(FrostbiteWeaponBridge::ClassifyVehicleSeatArchetype(
+            "Plane", "Gameplay/Vehicles/Gotha/Gotha_G_IV", "ID_P_VNAME_BOMBER",
+            false, 0, "InputConcepts_Airplane", 2, false, false, 3, true)
+            == VehicleSeatArchetype::D4_FixedWingPilot);
+        assert(FrostbiteWeaponBridge::ClassifyVehicleSeatArchetype(
+            "Plane", "Gameplay/Vehicles/IlyaMuromets/IlyaMuromets", "ID_P_VNAME_HEAVYBOMBER",
+            false, 0, "InputConcepts_Airplane", 2, false, false, 4, true)
+            == VehicleSeatArchetype::D4_FixedWingPilot);
+
+        // Bomber open 20mm Becker pintle (hasVisible1pGunAndHands = true, isDamped = false) -> W1_OpenPintle!
+        assert(FrostbiteWeaponBridge::ClassifyVehicleSeatArchetype(
+            "Plane", "Gameplay/Vehicles/Gotha/Gotha_G_IV", "ID_P_VNAME_BOMBER",
+            false, 1, "VeniceGunnerInputConcepts", 1, /*isDamped=*/false, false, 3, /*hasVisible1pGunAndHands=*/true)
+            == VehicleSeatArchetype::W1_OpenPintle);
+
+        // C-Class Airship uses InputConcepts_Airplane -> MUST remain D3_HoverAirshipPilot (NOT D4!) & IsFixedWingAircraftVehicle == false!
+        assert(!FrostbiteWeaponBridge::IsFixedWingAircraftVehicle("Airship", "Gameplay/Vehicles/CClassAirship/c_class_airship", "ID_P_VNAME_AIRSHIP", "InputConcepts_Airplane"));
+        assert(FrostbiteWeaponBridge::ClassifyVehicleSeatArchetype(
+            "Airship", "Gameplay/Vehicles/CClassAirship/c_class_airship", "ID_P_VNAME_AIRSHIP",
+            false, 0, "InputConcepts_Airplane", 2, false, false, 4, true)
+            == VehicleSeatArchetype::D3_HoverAirshipPilot);
+
+        // 3P War Pigeon (pigeon_sp & pigeon_camera) -> IsWarPigeonVehicle == true, IsFixedWingAircraftVehicle == false, optical sight == None!
+        assert(FrostbiteWeaponBridge::IsWarPigeonVehicle("gameplay/vehicles/pigeon/pigeon_sp", "ID_P_VNAME_PIGEON"));
+        assert(FrostbiteWeaponBridge::IsWarPigeonVehicle("xpack4/gameplay/gadgets/camerapigeon/pigeon_camera", ""));
+        assert(!FrostbiteWeaponBridge::IsWarPigeonVehicle("Gameplay/Vehicles/StChamond/StChamond", "ID_P_VNAME_CHAMOND"));
+        assert(!FrostbiteWeaponBridge::IsFixedWingAircraftVehicle("Plane", "gameplay/vehicles/pigeon/pigeon_sp", "ID_P_VNAME_PIGEON", "InputConcepts_Airplane"));
+        assert(FrostbiteWeaponBridge::ClassifyVehicleOpticalSightShape(
+            VehicleSeatArchetype::D4_FixedWingPilot, true, 32.0f, "gameplay/vehicles/pigeon/pigeon_sp", "pigeon", false)
+            == VehicleOpticalSightShape::None);
+
+        // Cavalry Horse (horse & horse_gasmask) -> D5_CavalryRider & optical sight == None!
+        assert(FrostbiteWeaponBridge::ClassifyVehicleSeatArchetype(
+            "Horse", "Gameplay/Vehicles/Horse/horse", "ID_P_VNAME_HORSE",
+            false, 0, "InputConcepts_HorseV2", 4, false, false, 1, true)
+            == VehicleSeatArchetype::D5_CavalryRider);
+        assert(FrostbiteWeaponBridge::ClassifyVehicleSeatArchetype(
+            "Horse", "Gameplay/Vehicles/Horse/horse_gasmask", "ID_P_VNAME_HORSE",
+            false, 0, "InputConcepts_HorseV2", 4, false, false, 1, true)
+            == VehicleSeatArchetype::D5_CavalryRider);
+        assert(FrostbiteWeaponBridge::ClassifyVehicleOpticalSightShape(
+            VehicleSeatArchetype::D5_CavalryRider, true, 35.0f, "Gameplay/Vehicles/Horse/horse", "winchester", false)
+            == VehicleOpticalSightShape::None);
+
+        // Aircraft downward bomb predicate vs forward weapons/gadgets
+        assert(FrostbiteWeaponBridge::IsAircraftDownwardBombWeapon("airplane_50kg_bomb_firing"));
+        assert(FrostbiteWeaponBridge::IsAircraftDownwardBombWeapon("airplane_cluster_bombs"));
+        assert(FrostbiteWeaponBridge::IsAircraftDownwardBombWeapon("airplane_ranken_darts_firing"));
+        assert(FrostbiteWeaponBridge::IsAircraftDownwardBombWeapon("airplane_navalmine_firing"));
+        assert(!FrostbiteWeaponBridge::IsAircraftDownwardBombWeapon("bomber_torpedo_firing"));
+        assert(!FrostbiteWeaponBridge::IsAircraftDownwardBombWeapon("airplane_prieur_rocket_firing"));
+        assert(!FrostbiteWeaponBridge::IsAircraftDownwardBombWeapon("airplane_20mmbecker_firing_bomber"));
+        assert(!FrostbiteWeaponBridge::IsAircraftDownwardBombWeapon("airplane_flare_spotting"));
+        assert(!FrostbiteWeaponBridge::IsAircraftDownwardBombWeapon("airplane_quick_repair"));
+        assert(!FrostbiteWeaponBridge::IsAircraftDownwardBombWeapon("airplane_speed_boost"));
+
+        // Cavalry melee weapon predicate
+        assert(FrostbiteWeaponBridge::IsCavalryMeleeWeaponName("cavalry_saber"));
+        assert(FrostbiteWeaponBridge::IsCavalryMeleeWeaponName("cavalry_lance_charge"));
+        assert(FrostbiteWeaponBridge::IsCavalryMeleeWeaponName("ottoman_sword"));
+        assert(!FrostbiteWeaponBridge::IsCavalryMeleeWeaponName("winchester_1895_cavalry"));
+    }
+
+    // 4. SmoothedVehicleAttitudeState with isFull3DAirframe = true: full 360-deg vertical pitch loop crossing +90 deg zenith with ZERO 180-deg yaw flip!
+    {
+        SmoothedVehicleAttitudeState airAtt{};
+        const float dt = 1.0f / 90.0f;
+        XMFLOAT4X4 mInit{};
+        XMStoreFloat4x4(&mInit, XMMatrixRotationX(0.0f));
+        XMFLOAT4X4 prevOut = airAtt.Update(
+            mInit, false, 0x4100, 1, dt,
+            SmoothedVehicleAttitudeState::kDefaultSmoothHz,
+            SmoothedVehicleAttitudeState::kDefaultYawSmoothHz,
+            /*isFull3DAirframe=*/true);
+        XMVECTOR prevQ = XMQuaternionNormalize(XMLoadFloat4(&airAtt.smoothedQuat));
+        XMVECTOR prevFwd = XMVectorSet(-prevOut._31, -prevOut._32, -prevOut._33, 0.0f);
+
+        bool sawInvertedVignette = false;
+        // Sweep 0 -> 360 deg pitch loop in 1-deg steps (explicitly crossing 60 -> 89 -> 90 -> 91 -> 180 -> 270 -> 360)
+        for (int deg = 1; deg <= 360; ++deg) {
+            const float pitchRad = static_cast<float>(deg) * kDegToRad;
+            XMFLOAT4X4 mTarget{};
+            XMStoreFloat4x4(&mTarget, XMMatrixRotationX(pitchRad));
+            const XMFLOAT4X4 outMat = airAtt.Update(
+                mTarget, false, 0x4100, 1, dt,
+                SmoothedVehicleAttitudeState::kDefaultSmoothHz,
+                SmoothedVehicleAttitudeState::kDefaultYawSmoothHz,
+                /*isFull3DAirframe=*/true);
+
+            // Verify right-handed orthonormal 3x3
+            const XMVECTOR r0 = XMVectorSet(outMat._11, outMat._12, outMat._13, 0.0f);
+            const XMVECTOR r1 = XMVectorSet(outMat._21, outMat._22, outMat._23, 0.0f);
+            const XMVECTOR r2 = XMVectorSet(outMat._31, outMat._32, outMat._33, 0.0f);
+            const float det = XMVectorGetX(XMVector3Dot(r0, XMVector3Cross(r1, r2)));
+            assert(FloatNear(det, 1.0f, 1e-3f));
+
+            // Right wing vector must remain +X (1, 0, 0) throughout the entire loop — ZERO 180-deg yaw flip across +-90 deg zenith!
+            assert(FloatNear(outMat._11, 1.0f, 1e-3f));
+            assert(std::fabs(outMat._12) < 1e-3f && std::fabs(outMat._13) < 1e-3f);
+
+            // Quaternion geodesic & forward continuity on every tick
+            const XMVECTOR curQ = XMQuaternionNormalize(XMLoadFloat4(&airAtt.smoothedQuat));
+            const float qDotAbs = std::fabs(XMVectorGetX(XMVector4Dot(prevQ, curQ)));
+            assert(qDotAbs > 0.995f);
+            const XMVECTOR curFwd = XMVector3Normalize(XMVectorSet(-outMat._31, -outMat._32, -outMat._33, 0.0f));
+            const float fwdDot = XMVectorGetX(XMVector3Dot(prevFwd, curFwd));
+            assert(fwdDot > 0.99f);
+
+            // Near top of loop (inverted: 170..190 deg), inverted bank + turn rate MUST engage comfort vignette
+            if (deg >= 170 && deg <= 190) {
+                const float vig = ComputeVehicleRollComfortVignette(
+                    std::fabs(airAtt.lastRawRollRad),
+                    airAtt.lastRollRateRadPerSec,
+                    airAtt.lastYawRateRadPerSec);
+                assert(vig > 0.80f);
+                sawInvertedVignette = true;
+            }
+
+            prevQ = curQ;
+            prevFwd = curFwd;
+        }
+        assert(sawInvertedVignette);
+        assert(std::isfinite(airAtt.lastYawRateRadPerSec) && airAtt.lastYawRateRadPerSec > 0.5f);
+        assert(std::isfinite(airAtt.lastRollRateRadPerSec) && airAtt.lastRollRateRadPerSec > 0.5f);
+    }
+
+    // 5. ComputeCavalrySaddleEyeWorldPos, EvaluateCavalryMeleeSwingTrigger, Leash & XInput D4/D5 Routing
+    {
+        // 5a. Cavalry anti-bobbing saddle vertical filter: strips 3 Hz +-0.20m gallop bounce while tracking XZ at +2.25m eye height
+        float smoothedY = 0.0f;
+        const float dt = 1.0f / 90.0f;
+        const float horseYaw = 0.0f; // facing -Z
+        XMFLOAT4X4 hullMat = MakeIdentityFloat4x4();
+        hullMat._41 = 10.0f;
+        hullMat._42 = 5.0f;
+        hullMat._43 = -20.0f;
+        XMFLOAT4X4 saddleMat = hullMat;
+
+        const XMFLOAT3 initEye = FrostbiteWeaponBridge::ComputeCavalrySaddleEyeWorldPos(
+            true, saddleMat, true, hullMat, horseYaw, dt, /*resetFilter=*/true, smoothedY);
+        assert(FloatNear(initEye.x, 10.0f, 1e-4f));
+        assert(FloatNear(initEye.y, 7.25f, 1e-4f));  // hoof Y=5.0 + 2.25m rider eye height
+        assert(FloatNear(initEye.z, -20.18f, 1e-4f)); // +0.18m along horse fwd (0, 0, -1)
+
+        float minY = 1e9f, maxY = -1e9f;
+        for (int i = 1; i <= 180; ++i) { // 2.0 seconds of 3 Hz +-0.20m gallop bounce while galloping forward
+            const float t = static_cast<float>(i) * dt;
+            const float bounce = 0.20f * std::sin(XM_2PI * 3.0f * t);
+            hullMat._41 = 10.0f;
+            hullMat._42 = 5.0f + bounce;
+            hullMat._43 = -20.0f - 8.0f * t;
+            saddleMat = hullMat;
+            const XMFLOAT3 eye = FrostbiteWeaponBridge::ComputeCavalrySaddleEyeWorldPos(
+                true, saddleMat, true, hullMat, horseYaw, dt, /*resetFilter=*/false, smoothedY);
+            assert(FloatNear(eye.x, hullMat._41, 1e-4f));
+            assert(FloatNear(eye.z, hullMat._43 - 0.18f, 1e-4f));
+            if (i >= 45) { // steady-state after initial 0.5s transient
+                minY = (std::min)(minY, eye.y);
+                maxY = (std::max)(maxY, eye.y);
+            }
+        }
+        // Raw bounce is 0.40m peak-to-peak; 4.5 Hz LPF on 3 Hz sine must attenuate peak-to-peak well below 0.15m!
+        const float filteredPeakToPeak = maxY - minY;
+        assert(filteredPeakToPeak > 0.01f && filteredPeakToPeak < 0.15f);
+
+        // 5b. Physical saber swing detector
+        assert(VRInputMapper::EvaluateCavalryMeleeSwingTrigger(1.85f, 1.0f, /*melee=*/true, /*rGrip=*/false, 0.0f, true));
+        assert(VRInputMapper::EvaluateCavalryMeleeSwingTrigger(1.30f, 5.0f, /*melee=*/true, /*rGrip=*/false, 0.0f, true));
+        assert(!VRInputMapper::EvaluateCavalryMeleeSwingTrigger(1.10f, 2.0f, /*melee=*/true, /*rGrip=*/false, 0.0f, true));
+        assert(!VRInputMapper::EvaluateCavalryMeleeSwingTrigger(2.50f, 6.0f, /*melee=*/false, /*rGrip=*/false, 0.0f, true));
+        assert(!VRInputMapper::EvaluateCavalryMeleeSwingTrigger(2.50f, 6.0f, /*melee=*/true, /*rGrip=*/true, 0.0f, true));   // chord active
+        assert(!VRInputMapper::EvaluateCavalryMeleeSwingTrigger(2.50f, 6.0f, /*melee=*/true, /*rGrip=*/false, 0.15f, true)); // cooldown active
+        assert(!VRInputMapper::EvaluateCavalryMeleeSwingTrigger(2.50f, 6.0f, /*melee=*/true, /*rGrip=*/false, 0.0f, false)); // not re-armed
+
+        // 5c. Seat leash radius: 0.0f on 3P War Pigeon, 0.30f on D4 aircraft & D5 cavalry
+        assert(FloatNear(VRGamePresenter::ComputeVehicleSeatLeashRadiusMeters(
+            true, false, false, false, false, false, false, false, /*isWarPigeon3P=*/true), 0.0f, 1e-6f));
+        assert(FloatNear(VRGamePresenter::ComputeVehicleSeatLeashRadiusMeters(
+            true, false, false, false, false, false, false, false, /*isWarPigeon3P=*/false), 0.30f, 1e-6f));
+
+        // 5d. XInput routing for D4_FixedWingPilot & D5_CavalryRider (including Gallop Sprint L3)
+        {
+            VirtualGamepadFrameState padD4{};
+            VRGamePresenter::PopulateDirectHmdXInputDriveAndTriggers(
+                VehicleSeatArchetype::D4_FixedWingPilot, true, false, /*xinputPolled=*/true,
+                1.0f, 1.0f, /*fireAllowed=*/true, /*zoom=*/true, padD4, false);
+            assert(FloatNear(padD4.thumbLX, 1.0f, 1e-5f));
+            assert(FloatNear(padD4.thumbLY, 1.0f, 1e-5f));
+            assert(FloatNear(padD4.rightTrigger, 1.0f, 1e-5f));
+            assert(FloatNear(padD4.leftTrigger,  1.0f, 1e-5f));
+            assert((padD4.heldButtons & kXInputBtnLeftThumb) == 0);
+
+            VirtualGamepadFrameState padD5{};
+            VRGamePresenter::PopulateDirectHmdXInputDriveAndTriggers(
+                VehicleSeatArchetype::D5_CavalryRider, true, false, /*xinputPolled=*/true,
+                0.25f, 0.95f, /*fireAllowed=*/true, /*zoom=*/true, padD5, /*cavalrySprintHeld=*/true);
+            assert(padD5.thumbLX > 0.25f && padD5.thumbLY > 0.95f);
+            assert(FloatNear(padD5.rightTrigger, 1.0f, 1e-5f));
+            assert(FloatNear(padD5.leftTrigger,  1.0f, 1e-5f));
+            assert((padD5.heldButtons & kXInputBtnLeftThumb) != 0);
+        }
+    }
+
+    std::cout << "[PASS] TestWave13FixedWingSquareGateAirframeLoopPigeonAndCavalry" << std::endl;
+}
+
+static void TestWave13_1CavalrySaddleSteeringAircraftBombsightAndAirborneW1LocalLever() {
+    using namespace bf1vr;
+    using namespace bf1vr::input;
+    using namespace bf1vr::bf1;
+    using namespace bf1vr::render;
+    using namespace DirectX;
+    constexpr float kDegToRad = XM_PI / 180.0f;
+
+    // 1. Cavalry (D5) Saddle Height (+2.25m on hull AND hoof-level mountBase fallback) & camrelativecontrol_horse Counter-Rotation
+    {
+        XMFLOAT4X4 hoofMountBase = MakeIdentityFloat4x4();
+        hoofMountBase._41 = 4.0f;
+        hoofMountBase._42 = 10.0f;
+        hoofMountBase._43 = -6.0f;
+
+        XMFLOAT4X4 horseHull = MakeIdentityFloat4x4();
+        horseHull._41 = 4.0f;
+        horseHull._42 = 10.0f;
+        horseHull._43 = -6.0f;
+
+        float smoothedY = 0.0f;
+        const XMFLOAT3 eyeWithHull = FrostbiteWeaponBridge::ComputeCavalrySaddleEyeWorldPos(
+            /*hasMountBase=*/true, hoofMountBase,
+            /*hasVehicleHull=*/true, horseHull,
+            /*horseYawRad=*/0.0f, 1.0f / 90.0f, /*resetFilter=*/true, smoothedY);
+        assert(FloatNear(eyeWithHull.y, 12.25f, 1e-4f)); // MUST be +2.25m, NOT 10.24m!
+        assert(FloatNear(eyeWithHull.z, -6.18f, 1e-4f));
+
+        // Fallback when hasVehicleHull == false, hasMountBase == true at hoof height MUST ALSO yield +2.25m!
+        float smoothedFallbackY = 0.0f;
+        const XMFLOAT3 eyeFallback = FrostbiteWeaponBridge::ComputeCavalrySaddleEyeWorldPos(
+            /*hasMountBase=*/true, hoofMountBase,
+            /*hasVehicleHull=*/false, MakeIdentityFloat4x4(),
+            /*horseYawRad=*/0.0f, 1.0f / 90.0f, /*resetFilter=*/true, smoothedFallbackY);
+        assert(FloatNear(eyeFallback.y, 12.25f, 1e-4f));
+        assert(FloatNear(eyeFallback.z, -6.18f, 1e-4f));
+
+        // Counter-rotation exactness across 0 deg, -90 deg (aiming East while horse faces North), +90 deg (West), and 180 deg (backward)
+        const float horseYaw = 0.0f; // Horse faces North: horseRight=(+1,0,0), horseFwd=(0,0,-1)
+        const float aimAnglesDeg[] = { 0.0f, -90.0f, +90.0f, 180.0f };
+        const XrVector2f testSticks[] = {
+            { 0.0f,  1.0f }, // forward
+            { 1.0f,  0.0f }, // right
+            {-0.6f,  0.8f }, // diagonal
+        };
+        for (float aimDeg : aimAnglesDeg) {
+            const float aimYaw = aimDeg * kDegToRad;
+            const float horseRightX = std::cos(horseYaw);
+            const float horseRightZ = -std::sin(horseYaw);
+            const float horseFwdX   = -std::sin(horseYaw);
+            const float horseFwdZ   = -std::cos(horseYaw);
+
+            const float aimRightX = std::cos(aimYaw);
+            const float aimRightZ = -std::sin(aimYaw);
+            const float aimFwdX   = -std::sin(aimYaw);
+            const float aimFwdZ   = -std::cos(aimYaw);
+
+            for (const XrVector2f& st : testSticks) {
+                float outLR = 0.0f, outFB = 0.0f;
+                FrostbiteWeaponBridge::TransformCavalryStickToAimRelative(
+                    st.x, st.y, horseYaw, aimYaw, outLR, outFB);
+
+                const float expectedWorldX = st.x * horseRightX + st.y * horseFwdX;
+                const float expectedWorldZ = st.x * horseRightZ + st.y * horseFwdZ;
+                const float reconWorldX    = outLR * aimRightX  + outFB * aimFwdX;
+                const float reconWorldZ    = outLR * aimRightZ  + outFB * aimFwdZ;
+                assert(FloatNear(reconWorldX, expectedWorldX, 1e-5f));
+                assert(FloatNear(reconWorldZ, expectedWorldZ, 1e-5f));
+            }
+        }
+
+        // Single-rotation invariant across XInput vs BorderInputNode paths:
+        // RouteControlledVehicleDriveStick rotates XInput/IKB ONCE while keeping Native BorderInputNode raw
+        // so FrostbiteWeaponBridge rotates cont.moveLR/FB ONCE -> identical output on both paths!
+        float xinputX = 0.0f, xinputY = 0.0f, nativeX = 0.0f, nativeY = 0.0f;
+        const float aimEastRad = -90.0f * kDegToRad;
+        VRGamePresenter::RouteControlledVehicleDriveStick(
+            XrVector2f{ 0.0f, 1.0f },
+            /*inCavalryRider=*/true,
+            /*hasMountHullTransform=*/true,
+            /*hasCavalryAimYaw=*/true,
+            /*mountHullYawRad=*/0.0f,
+            /*cavalryAimYawRad=*/aimEastRad,
+            xinputX, xinputY, nativeX, nativeY);
+        // Aiming East (+X) while pushing horse forward (-Z = Left of East): XInput gets (-1, 0) ONCE
+        assert(FloatNear(xinputX, -1.0f, 1e-5f) && FloatNear(xinputY, 0.0f, 1e-5f));
+        // Native BorderInputNode stays raw (0, +1) until FrostbiteWeaponBridge applies TransformCavalryStickToAimRelative ONCE
+        assert(FloatNear(nativeX, 0.0f, 1e-5f) && FloatNear(nativeY, 1.0f, 1e-5f));
+        float bridgeBorderLR = 0.0f, bridgeBorderFB = 0.0f;
+        FrostbiteWeaponBridge::TransformCavalryStickToAimRelative(
+            nativeX, nativeY, 0.0f, aimEastRad, bridgeBorderLR, bridgeBorderFB);
+        assert(FloatNear(bridgeBorderLR, xinputX, 1e-5f));
+        assert(FloatNear(bridgeBorderFB, xinputY, 1e-5f));
+    }
+
+    // 2. StanceFilter & Passive Utility Demotion (Wing Repair / Flare Launcher / AmmoPouch NEVER hijack active weapons!)
+    {
+        assert(FrostbiteWeaponBridge::IsMountedPassiveUtilityWeaponName("Wing Repair"));
+        assert(FrostbiteWeaponBridge::IsMountedPassiveUtilityWeaponName("Flare Launcher"));
+        assert(FrostbiteWeaponBridge::IsMountedPassiveUtilityWeaponName("AmmoPouch"));
+        assert(FrostbiteWeaponBridge::IsMountedPassiveUtilityWeaponName("Bandages"));
+        assert(FrostbiteWeaponBridge::IsMountedPassiveUtilityWeaponName("Emergency Repair"));
+        assert(!FrostbiteWeaponBridge::IsMountedPassiveUtilityWeaponName("50KG Bomb"));
+        assert(!FrostbiteWeaponBridge::IsMountedPassiveUtilityWeaponName("Winchester1895"));
+        assert(!FrostbiteWeaponBridge::IsMountedPassiveUtilityWeaponName("Cavalry_Saber"));
+
+        FrostbiteWeaponBridge::MountedSeatLivenessState live{};
+        FrostbiteWeaponBridge::MountedSeatSlotCandidate slots[4]{};
+        // Passive utility gadgets with no StanceFilter but cwcActiveFlag=true at indices 0..2
+        slots[0].cwc = 0xA001; slots[0].isPassiveUtility = true;  slots[0].hasStanceFilter = false; slots[0].cwcActiveFlag = true; slots[0].cwcEcActive = true; slots[0].hasShootSpace = true; slots[0].shootSpaceNearCam = true;
+        slots[1].cwc = 0xA002; slots[1].isPassiveUtility = true;  slots[1].hasStanceFilter = false; slots[1].cwcActiveFlag = true; slots[1].cwcEcActive = true;
+        slots[2].cwc = 0xA003; slots[2].isPassiveUtility = true;  slots[2].hasStanceFilter = false; slots[2].cwcActiveFlag = true;
+        // Active stance weapon (50KG Bomb or Winchester1895) at index 3
+        slots[3].cwc = 0xA004; slots[3].isPassiveUtility = false; slots[3].hasStanceFilter = true;  slots[3].stanceActive = true; slots[3].cwcActiveFlag = false;
+        assert(FrostbiteWeaponBridge::SelectMountedWeaponSlotZeroLatency(0xB001, slots, 4, live) == 3u);
+    }
+
+    // 3. Aircraft (D4) Pure LT Bomb Sight & 1P Cockpit Preservation
+    {
+        // Pure LT bomb sight latch: LT off -> false even at -45 deg; LT on -> true even at 0 deg (looking straight ahead); LT release -> false
+        assert(!VRInputMapper::UpdateAircraftDownwardBombSightLatch(false, true, /*leftTriggerHeld=*/false, -45.0f));
+        assert( VRInputMapper::UpdateAircraftDownwardBombSightLatch(false, true, /*leftTriggerHeld=*/true,   0.0f));
+        assert(!VRInputMapper::UpdateAircraftDownwardBombSightLatch(true,  true, /*leftTriggerHeld=*/false,  0.0f));
+
+        // End-to-end VRInputMapper on D4 in bomb slot with level HMD (0 deg pitch)
+        VRConfig cfg{};
+        VRInputMapper mapper;
+        VRInputFrameInput d4{};
+        d4.deltaTimeSeconds = 1.0f / 90.0f;
+        d4.hmdPose = XrPosef{ { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 1.55f, 0.0f } };
+        d4.hmdPoseValid = true;
+        d4.inVehicleOrTurret = true;
+        d4.inVehicleDriver = true;
+        d4.inFixedWingPilot = true;
+        d4.aircraftBombSlotActive = true;
+
+        d4.leftInput.trigger = 0.0f;
+        const auto oNoLt = mapper.Update(d4, cfg);
+        assert(!oNoLt.aircraftDownwardBombSightActive);
+
+        d4.leftInput.trigger = 0.95f;
+        const auto oLt = mapper.Update(d4, cfg);
+        assert(oLt.aircraftDownwardBombSightActive);
+        assert(oLt.engineSecondaryUseHeld);
+
+        d4.leftInput.trigger = 0.0f;
+        const auto oRel = mapper.Update(d4, cfg);
+        assert(!oRel.aircraftDownwardBombSightActive);
+
+        // IsAircraftBellyBombCameraActive + ExtractVehicleLocalPoint / TransformVehicleLocalPointToWorld across 45 deg bank & 30 deg pitch
+        const XMMATRIX hullM =
+            XMMatrixRotationZ(45.0f * kDegToRad) *
+            XMMatrixRotationX(30.0f * kDegToRad) *
+            XMMatrixRotationY(25.0f * kDegToRad) *
+            XMMatrixTranslation(120.0f, 240.0f, -80.0f);
+        XMFLOAT4X4 hullCamMat{};
+        XMStoreFloat4x4(&hullCamMat, hullM);
+
+        // Forward 1P cockpit camera shares aircraft forward axis -> dot(camFwd, hullUp) == 0 -> NOT belly bomb cam!
+        XMFLOAT4X4 cockpitCamMat = hullCamMat;
+        const XMFLOAT3 expectedCockpitOffset(0.0f, 0.79f, 0.68f);
+        const XMFLOAT3 cockpitWorldPos = FrostbiteWeaponBridge::TransformVehicleLocalPointToWorld(hullCamMat, expectedCockpitOffset);
+        cockpitCamMat._41 = cockpitWorldPos.x;
+        cockpitCamMat._42 = cockpitWorldPos.y;
+        cockpitCamMat._43 = cockpitWorldPos.z;
+        assert(!FrostbiteWeaponBridge::IsAircraftBellyBombCameraActive(false, hullCamMat, true, cockpitCamMat));
+
+        // Belly bomb camera looks straight down relative to hull (-hullUp -> camRow2 = +hullUp) -> dot(camFwd, hullUp) == -1.0 < -0.60!
+        const XMMATRIX bellyLocalM = XMMatrixRotationX(-90.0f * kDegToRad);
+        XMFLOAT4X4 bellyCamMat{};
+        XMStoreFloat4x4(&bellyCamMat, bellyLocalM * hullM);
+        assert(FrostbiteWeaponBridge::IsAircraftBellyBombCameraActive(false, hullCamMat, true, bellyCamMat));
+        assert(FrostbiteWeaponBridge::IsAircraftBellyBombCameraActive(true,  hullCamMat, true, cockpitCamMat));
+
+        // Round-trip 1P cockpit local point extraction & world reconstruction across a new banked/pitched airframe pose
+        const XMFLOAT3 extractedLocal = FrostbiteWeaponBridge::ExtractVehicleLocalPoint(hullCamMat, cockpitWorldPos);
+        assert(FloatNear(extractedLocal.x, expectedCockpitOffset.x, 1e-4f));
+        assert(FloatNear(extractedLocal.y, expectedCockpitOffset.y, 1e-4f));
+        assert(FloatNear(extractedLocal.z, expectedCockpitOffset.z, 1e-4f));
+
+        const XMMATRIX hullM2 =
+            XMMatrixRotationZ(-35.0f * kDegToRad) *
+            XMMatrixRotationX(-20.0f * kDegToRad) *
+            XMMatrixRotationY(115.0f * kDegToRad) *
+            XMMatrixTranslation(250.0f, 310.0f, -210.0f);
+        XMFLOAT4X4 hullCamMat2{};
+        XMStoreFloat4x4(&hullCamMat2, hullM2);
+        const XMFLOAT3 reconWorld2 = FrostbiteWeaponBridge::TransformVehicleLocalPointToWorld(hullCamMat2, extractedLocal);
+        const XMVECTOR exactWorld2 = XMVector4Transform(
+            XMVectorSet(expectedCockpitOffset.x, expectedCockpitOffset.y, expectedCockpitOffset.z, 1.0f),
+            hullM2);
+        assert(FloatNear(reconWorld2.x, XMVectorGetX(exactWorld2), 1e-4f));
+        assert(FloatNear(reconWorld2.y, XMVectorGetY(exactWorld2), 1e-4f));
+        assert(FloatNear(reconWorld2.z, XMVectorGetZ(exactWorld2), 1e-4f));
+    }
+
+    // 4. Airborne W1 Mount-Local Pivot-Lever Aiming at 65 m/s + Right-Stick Seat View Snap Turn (360 deg & Clamped)
+    {
+        auto BuildFrostbiteAirframeMat = [](float yawRad, float rollRad, const XMFLOAT3& pos) -> XMFLOAT4X4 {
+            // Camera basis (Right, Up, Back) -> Frostbite LinearTransform (L = -Right, U = +Up, F = -Back)
+            const XMMATRIX camM = XMMatrixRotationZ(rollRad) * XMMatrixRotationY(yawRad);
+            XMFLOAT4X4 c{};
+            XMStoreFloat4x4(&c, camM);
+            XMFLOAT4X4 fb{};
+            fb._11 = -c._11; fb._12 = -c._12; fb._13 = -c._13; fb._14 = 0.0f;
+            fb._21 =  c._21; fb._22 =  c._22; fb._23 =  c._23; fb._24 = 0.0f;
+            fb._31 = -c._31; fb._32 = -c._32; fb._33 = -c._33; fb._34 = 0.0f;
+            fb._41 = pos.x;  fb._42 = pos.y;  fb._43 = pos.z;  fb._44 = 1.0f;
+            return fb;
+        };
+        auto LocalToWorldFb = [](const XMFLOAT4X4& fb, const XMFLOAT3& loc) -> XMFLOAT3 {
+            return XMFLOAT3(
+                fb._41 + loc.x * fb._11 + loc.y * fb._21 + loc.z * fb._31,
+                fb._42 + loc.x * fb._12 + loc.y * fb._22 + loc.z * fb._32,
+                fb._43 + loc.x * fb._13 + loc.y * fb._23 + loc.z * fb._33);
+        };
+
+        const float dt = 1.0f / 90.0f;
+        XMFLOAT3 localParkedAim{ 0.0f, 0.0f, 1.0f }; // +F in mount-local space
+        bool hasLocalParkedAim = true;
+        XMFLOAT3 localVirtualPivot{ 0.0f, 0.0f, 0.0f };
+        uint8_t prevGripMask = 0u;
+
+        // Hand positioned 0.45m behind gun pivot along -F in cockpit
+        const XMFLOAT3 handRestLocal{ 0.0f, 0.0f, -0.45f };
+
+        // Simulate 2.0s (180 ticks) at 65 m/s (+130m world travel), banking 0 -> 40 deg, turning 0 -> 90 deg, hand held still in cockpit
+        XMFLOAT4X4 finalFbMat{};
+        XMFLOAT3 worldAim{ 0.0f, 0.0f, 1.0f };
+        for (int i = 0; i <= 180; ++i) {
+            const float t = static_cast<float>(i) * dt;
+            const float frac = t / 2.0f;
+            const float yawRad  = frac * (90.0f * kDegToRad);
+            const float rollRad = frac * (40.0f * kDegToRad);
+            const XMFLOAT3 planePos(0.0f, 180.0f, -65.0f * t); // +130m translation over 2.0s!
+            finalFbMat = BuildFrostbiteAirframeMat(yawRad, rollRad, planePos);
+            const XMFLOAT3 rHandW = LocalToWorldFb(finalFbMat, handRestLocal);
+            worldAim = FrostbiteWeaponBridge::ComputeMountLocalTripodPivotLeverAimDirection(
+                finalFbMat, rHandW, rHandW,
+                /*rightGripHeld=*/true, /*leftGripHeld=*/false,
+                dt, 8.5f, /*deltaRigSnapTurnYawRad=*/0.0f,
+                localParkedAim, hasLocalParkedAim, localVirtualPivot, prevGripMask);
+        }
+        // Stationary hand in cockpit MUST produce 0.00 deg drift relative to live airframe +F!
+        const float dotForward = worldAim.x * finalFbMat._31 + worldAim.y * finalFbMat._32 + worldAim.z * finalFbMat._33;
+        assert(dotForward > 0.9999f);
+        assert(FloatNear(localParkedAim.x, 0.0f, 1e-4f));
+        assert(FloatNear(localParkedAim.y, 0.0f, 1e-4f));
+        assert(FloatNear(localParkedAim.z, 1.0f, 1e-4f));
+
+        // Now deflect rear spade-grip hand 0.15m right (-L in cockpit) -> muzzle lever swings ~18.43 deg Left (+L)!
+        const XMFLOAT3 handDeflectedLocal{ -0.15f, 0.0f, -0.45f };
+        for (int i = 0; i < 45; ++i) { // 0.5s at 28 Hz single-hand bandwidth -> converges completely
+            const XMFLOAT3 rHandW = LocalToWorldFb(finalFbMat, handDeflectedLocal);
+            worldAim = FrostbiteWeaponBridge::ComputeMountLocalTripodPivotLeverAimDirection(
+                finalFbMat, rHandW, rHandW,
+                /*rightGripHeld=*/true, /*leftGripHeld=*/false,
+                dt, 8.5f, 0.0f,
+                localParkedAim, hasLocalParkedAim, localVirtualPivot, prevGripMask);
+        }
+        const float aimInL = worldAim.x * finalFbMat._11 + worldAim.y * finalFbMat._12 + worldAim.z * finalFbMat._13;
+        const float aimInF = worldAim.x * finalFbMat._31 + worldAim.y * finalFbMat._32 + worldAim.z * finalFbMat._33;
+        const float deflectDeg = std::atan2(aimInL, aimInF) * (180.0f / XM_PI);
+        assert(deflectDeg > 17.5f && deflectDeg < 19.5f); // atan2(0.15, 0.45) = 18.43 deg!
+
+        // Verify deltaRigSnapTurnYawRad (+45 deg CCW/Left) rotates Mount-Local parked aim & virtual pivot in lockstep!
+        XMFLOAT3 snapParked{ 0.0f, 0.0f, 1.0f };
+        bool hasSnapParked = true;
+        XMFLOAT3 snapPivot{ 0.0f, 0.0f, 0.45f };
+        uint8_t snapGripMask = 0u;
+        const XMFLOAT3 rHandW0 = LocalToWorldFb(finalFbMat, handRestLocal);
+        const XMFLOAT3 snappedWorld = FrostbiteWeaponBridge::ComputeMountLocalTripodPivotLeverAimDirection(
+            finalFbMat, rHandW0, rHandW0,
+            /*rightGripHeld=*/false, /*leftGripHeld=*/false,
+            dt, 8.5f, /*deltaRigSnapTurnYawRad=*/+45.0f * kDegToRad,
+            snapParked, hasSnapParked, snapPivot, snapGripMask);
+        assert(FloatNear(snapParked.x, std::sin(45.0f * kDegToRad), 1e-4f));
+        assert(FloatNear(snapParked.z, std::cos(45.0f * kDegToRad), 1e-4f));
+        assert(FloatNear(snapPivot.x,  0.45f * std::sin(45.0f * kDegToRad), 1e-4f));
+        assert(FloatNear(snapPivot.z,  0.45f * std::cos(45.0f * kDegToRad), 1e-4f));
+        const float snapInL = snappedWorld.x * finalFbMat._11 + snappedWorld.y * finalFbMat._12 + snappedWorld.z * finalFbMat._13;
+        const float snapInF = snappedWorld.x * finalFbMat._31 + snappedWorld.y * finalFbMat._32 + snappedWorld.z * finalFbMat._33;
+        assert(FloatNear(std::atan2(snapInL, snapInF) * (180.0f / XM_PI), 45.0f, 0.05f));
+
+        // Regression test (Wave 13.1 QA): Held-grip (rightGripHeld == true) snap turn when rig basePos sits -0.45m behind pivotWorld!
+        // Hand rotates around basePos (0, 0, -0.45) at +0.35m radius, so +45 deg and +180 deg snaps MUST re-index clutch cleanly with ZERO kickback!
+        {
+            auto RigSnappedHandWorld = [&](float totalSnapYawRad) -> XMFLOAT3 {
+                const XMFLOAT3 handLoc(
+                    0.35f * std::sin(totalSnapYawRad),
+                    0.0f,
+                    -0.45f + 0.35f * std::cos(totalSnapYawRad));
+                return LocalToWorldFb(finalFbMat, handLoc);
+            };
+
+            XMFLOAT3 heldParked{ 0.0f, 0.0f, 1.0f };
+            bool hasHeldParked = true;
+            XMFLOAT3 heldPivot{ 0.0f, 0.0f, 0.0f };
+            uint8_t heldGripMask = 0u;
+
+            // Tick 0: press & hold Right Grip at 0 deg
+            XMFLOAT3 aim = FrostbiteWeaponBridge::ComputeMountLocalTripodPivotLeverAimDirection(
+                finalFbMat, RigSnappedHandWorld(0.0f), RigSnappedHandWorld(0.0f),
+                /*rightGripHeld=*/true, /*leftGripHeld=*/false,
+                dt, 8.5f, 0.0f,
+                heldParked, hasHeldParked, heldPivot, heldGripMask);
+            assert(heldGripMask == 1u);
+
+            // Snap +45 deg Left WHILE holding Right Grip -> must point +45 deg Left (NOT kick back to -17 deg!)
+            const float yaw45 = 45.0f * kDegToRad;
+            aim = FrostbiteWeaponBridge::ComputeMountLocalTripodPivotLeverAimDirection(
+                finalFbMat, RigSnappedHandWorld(yaw45), RigSnappedHandWorld(yaw45),
+                /*rightGripHeld=*/true, /*leftGripHeld=*/false,
+                dt, 8.5f, yaw45,
+                heldParked, hasHeldParked, heldPivot, heldGripMask);
+            {
+                const float inL = aim.x * finalFbMat._11 + aim.y * finalFbMat._12 + aim.z * finalFbMat._13;
+                const float inF = aim.x * finalFbMat._31 + aim.y * finalFbMat._32 + aim.z * finalFbMat._33;
+                assert(FloatNear(std::atan2(inL, inF) * (180.0f / XM_PI), 45.0f, 0.1f));
+            }
+            // Subsequent held ticks at +45 deg -> zero kickback / drift!
+            for (int k = 0; k < 15; ++k) {
+                aim = FrostbiteWeaponBridge::ComputeMountLocalTripodPivotLeverAimDirection(
+                    finalFbMat, RigSnappedHandWorld(yaw45), RigSnappedHandWorld(yaw45),
+                    /*rightGripHeld=*/true, /*leftGripHeld=*/false,
+                    dt, 8.5f, 0.0f,
+                    heldParked, hasHeldParked, heldPivot, heldGripMask);
+                const float inL = aim.x * finalFbMat._11 + aim.y * finalFbMat._12 + aim.z * finalFbMat._13;
+                const float inF = aim.x * finalFbMat._31 + aim.y * finalFbMat._32 + aim.z * finalFbMat._33;
+                assert(FloatNear(std::atan2(inL, inF) * (180.0f / XM_PI), 45.0f, 0.1f));
+            }
+
+            // Snap +135 deg further (to 180 deg total) WHILE holding Right Grip -> must face strictly backward (-F) with zero kickback!
+            const float yaw180 = 180.0f * kDegToRad;
+            aim = FrostbiteWeaponBridge::ComputeMountLocalTripodPivotLeverAimDirection(
+                finalFbMat, RigSnappedHandWorld(yaw180), RigSnappedHandWorld(yaw180),
+                /*rightGripHeld=*/true, /*leftGripHeld=*/false,
+                dt, 8.5f, 135.0f * kDegToRad,
+                heldParked, hasHeldParked, heldPivot, heldGripMask);
+            for (int k = 0; k < 15; ++k) {
+                aim = FrostbiteWeaponBridge::ComputeMountLocalTripodPivotLeverAimDirection(
+                    finalFbMat, RigSnappedHandWorld(yaw180), RigSnappedHandWorld(yaw180),
+                    /*rightGripHeld=*/true, /*leftGripHeld=*/false,
+                    dt, 8.5f, 0.0f,
+                    heldParked, hasHeldParked, heldPivot, heldGripMask);
+                const float inF = aim.x * finalFbMat._31 + aim.y * finalFbMat._32 + aim.z * finalFbMat._33;
+                assert(inF < -0.999f);
+            }
+        }
+
+        // Verify VRInputMapper emits snapTurnDeltaRadians != 0 on W1_OpenPintle EVEN WHILE Right Grip is held (vehicleRightChordHeld == false)!
+        VRConfig cfg{};
+        VRInputMapper w1Mapper;
+        VRInputFrameInput w1{};
+        w1.deltaTimeSeconds = dt;
+        w1.hmdPose = XrPosef{ { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 1.55f, 0.0f } };
+        w1.hmdPoseValid = true;
+        w1.inVehicleOrTurret = true;
+        w1.inMountedWeapon = true;
+        w1.isMountedWeaponDamped = false;
+        w1.inVehicleDriver = false;
+        w1.inIndirectArtillery = false;
+        w1.inFixedWingPilot = false;
+        w1.inCavalryRider = false;
+        w1.rightHandPose = { true, true, XrPosef{ { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.10f, 1.15f, -0.35f } } };
+        w1.rightAimPose  = w1.rightHandPose;
+        w1.rightInput.grip = 0.95f; // holding spade-grip clutch!
+        w1.rightInput.thumbstick = { +0.90f, 0.0f }; // push right stick right
+        const auto oW1Snap = w1Mapper.Update(w1, cfg);
+        assert(!oW1Snap.vehicleRightChordHeld);
+        assert(std::fabs(oW1Snap.snapTurnDeltaRadians) > 0.1f);
+
+        // Verify ApplyVehicleAwareSnapTurnYaw: 360 deg wrap, sector clamp [-1.13, +1.13], reset on seat change, 0.0f on D2/D4/D5
+        uintptr_t lastEntry = 0;
+        // 360-deg ring gunner (seatSnapTurnWrap360 == true): enters seat -> resets to 0, then wraps cleanly across +-PI
+        float yaw = ApplyVehicleAwareSnapTurnYaw(1.2f, 0.0f, true, true, true, -XM_PI, XM_PI, 0x1111, lastEntry);
+        assert(FloatNear(yaw, 0.0f, 1e-6f));
+        yaw = ApplyVehicleAwareSnapTurnYaw(yaw, 2.5f, true, true, true, -XM_PI, XM_PI, 0x1111, lastEntry);
+        assert(FloatNear(yaw, 2.5f, 1e-5f));
+        yaw = ApplyVehicleAwareSnapTurnYaw(yaw, 1.5f, true, true, true, -XM_PI, XM_PI, 0x1111, lastEntry);
+        assert(FloatNear(yaw, 4.0f - XM_2PI, 1e-5f)); // wrapped cleanly into [-PI, +PI]!
+
+        // Sector-limited W1 gunner (seatSnapTurnWrap360 == false, [-1.13, +1.13]): resets on seat switch & clamps strictly
+        yaw = ApplyVehicleAwareSnapTurnYaw(yaw, 2.0f, true, true, false, -1.13f, +1.13f, 0x2222, lastEntry);
+        assert(FloatNear(yaw, +1.13f, 1e-5f)); // entry changed (reset base=0) then +2.0 clamped to +1.13!
+        yaw = ApplyVehicleAwareSnapTurnYaw(yaw, -3.5f, true, true, false, -1.13f, +1.13f, 0x2222, lastEntry);
+        assert(FloatNear(yaw, -1.13f, 1e-5f)); // clamped to -1.13!
+
+        // Enclosed/Driver/Pilot/Cavalry seats (allowSeatRigSnapTurn == false): strictly 0.0f!
+        yaw = ApplyVehicleAwareSnapTurnYaw(yaw, +0.8f, true, false, true, -XM_PI, XM_PI, 0x3333, lastEntry);
+        assert(FloatNear(yaw, 0.0f, 1e-6f));
+    }
+
+    std::cout << "[PASS] TestWave13_1CavalrySaddleSteeringAircraftBombsightAndAirborneW1LocalLever" << std::endl;
+}
+
+static void TestWave13_2ProneAboveGroundFloorAndAimAssistMovementUnlock() {
+    // 1. Prone Head-Wall Raycast: NEVER originates underground, NEVER points downward, and ignores floor/slope normals!
+    {
+        const XMFLOAT3 feetPos(5.0f, 10.0f, -3.0f);
+        XMFLOAT3 orig{}, dir{};
+        float dist = 0.0f;
+
+        // Prone in place on soldier centerline: zero horizontal lean -> no raycast at all (0% false floor blackout)
+        assert(!FrostbiteWeaponBridge::ComputeHeadWallRaySegment(
+            feetPos, XMFLOAT3(5.0f, 10.25f, -3.0f), 0.25f, orig, dir, dist));
+
+        // Prone while leaning 0.35m sideways toward a trench wall (even if HMD dipped to 10.15m):
+        // ray origin MUST stay >= feetY + 0.22m (10.22m, NEVER 10.15 - 0.35 = 9.80m underground!) and dir.y >= 0.0f!
+        assert(FrostbiteWeaponBridge::ComputeHeadWallRaySegment(
+            feetPos, XMFLOAT3(5.35f, 10.15f, -3.0f), 0.25f, orig, dir, dist));
+        assert(orig.y >= feetPos.y + 0.22f - 1e-5f);
+        assert(dir.y >= -1e-6f);
+        assert(FloatNear(dist, 0.35f, 1e-4f));
+
+        // Walkable ground (1.0) and 30-deg slope (0.866) normals MUST NOT trigger wall blackout;
+        // vertical walls (0.0) and low ceilings (-1.0) MUST trigger wall blackout!
+        assert(!FrostbiteWeaponBridge::IsHeadWallSurfaceNormalBlocking(1.0f));
+        assert(!FrostbiteWeaponBridge::IsHeadWallSurfaceNormalBlocking(0.866f));
+        assert(FrostbiteWeaponBridge::IsHeadWallSurfaceNormalBlocking(0.0f));
+        assert(FrostbiteWeaponBridge::IsHeadWallSurfaceNormalBlocking(-0.95f));
+    }
+
+    // 2. Crawlspace-Safe Downward Ground Probe under HMD: starts <= feetY + 0.42m when prone, rejects truck/table tops!
+    {
+        const XMFLOAT3 feetPos(0.0f, 20.0f, 0.0f);
+        XMFLOAT3 probeOrig{};
+        float maxDown = 0.0f;
+        assert(FrostbiteWeaponBridge::BuildProneGroundProbeRay(
+            feetPos, XMFLOAT3(0.40f, 20.26f, 0.0f), 0.25f, probeOrig, maxDown));
+        assert(probeOrig.y <= 20.42f + 1e-5f);
+        assert(probeOrig.y >= 20.34f - 1e-5f);
+        assert(maxDown >= 1.20f);
+
+        float validGroundY = 0.0f;
+        // Uphill crater slope (+0.22m above feet, cos(25 deg)=0.906) -> accepted!
+        assert(FrostbiteWeaponBridge::EvaluateProneGroundProbeHit(20.0f, 0.25f, 20.22f, 0.906f, validGroundY));
+        assert(FloatNear(validGroundY, 20.22f, 1e-5f));
+        // Overhead table / truck bed (+0.55m above feet while prone) -> rejected!
+        assert(!FrostbiteWeaponBridge::EvaluateProneGroundProbeHit(20.0f, 0.25f, 20.55f, 1.0f, validGroundY));
+        // Vertical wall side graze (normalY = 0.10) -> rejected!
+        assert(!FrostbiteWeaponBridge::EvaluateProneGroundProbeHit(20.0f, 0.25f, 20.10f, 0.10f, validGroundY));
+    }
+
+    // 3. Prone Physical Squat / Seated Anti-Double-Dip + Hard >= groundY + 0.28m Stereo Rig Lift + Sprint Prone Auto-Sync
+    {
+        const float feetY = 10.0f;
+        const float standingEye = 1.56f;
+        const float squatDrop = 0.48f; // player physically squatting / seated 48 cm below standing calibration!
+        const float sampleEyes[] = { 1.10f, 1.00f, 0.80f, 0.60f, 0.42f, 0.25f, 0.18f };
+        float prevWorldEyeY = 999.0f;
+        for (float gameEye : sampleEyes) {
+            const float comp = VRInputMapper::ComputeStanceHeightCompensation(
+                /*isPhysicalCrouching=*/true,
+                /*isButtonProne=*/true,
+                standingEye,
+                gameEye,
+                squatDrop);
+            const float baseEyeWorldY = feetY + gameEye;
+            const float lift = FrostbiteWeaponBridge::ComputeInfantryAboveGroundBasePosLift(
+                baseEyeWorldY,
+                gameEye,
+                comp,
+                -squatDrop,
+                /*hasLiveGroundUnderHmd=*/true,
+                /*liveGroundUnderHmdY=*/feetY,
+                0.28f);
+            const float finalWorldEyeY = baseEyeWorldY + comp - squatDrop + lift;
+            // Strictly >= ground (10.0) + 0.28m = 10.28m at every frame, and monotonically non-increasing!
+            assert(finalWorldEyeY >= feetY + 0.28f - 1e-5f);
+            assert(finalWorldEyeY <= prevWorldEyeY + 1e-4f);
+            prevWorldEyeY = finalWorldEyeY;
+        }
+
+        // Leaning head over an uphill mound (liveGroundUnderHmdY = feetY + 0.24m) while prone:
+        // rig MUST lift eye world Y to >= (10.0 + 0.24) + 0.28 = 10.52m!
+        const float uphillLift = FrostbiteWeaponBridge::ComputeInfantryAboveGroundBasePosLift(
+            10.25f, 0.25f, 0.0f, 0.0f, true, 10.24f, 0.28f);
+        assert(FloatNear(10.25f + uphillLift, 10.52f, 1e-5f));
+
+        // VRInputMapper: sprinting out of prone (gameEyeHeight: 0.25m -> 1.56m) auto-resets m_buttonProneActive,
+        // and physical squatting while prone (gameEyeHeight == 0.25m) NEVER leaks crouchHeld (LeftCtrl)!
+        VRConfig cfg{};
+        VRInputMapper mapper;
+        mapper.CalibrateStandingHeight(1.70f, 1.56f);
+
+        VRInputFrameInput f{};
+        f.deltaTimeSeconds = 0.02f;
+        f.hmdPoseValid = true;
+        f.hmdPose = XrPosef{ { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 1.25f, 0.0f } }; // squatting 0.45m!
+        f.hasGameEyeHeight = true;
+        f.gameEyeHeightMeters = 1.10f;
+        f.rightInput.thumbstickClick = true; // hold R3 >= 0.45s for ToggleProne
+        for (int i = 0; i < 26; ++i) {
+            mapper.Update(f, cfg);
+        }
+        f.rightInput.thumbstickClick = false;
+        f.gameEyeHeightMeters = 0.25f; // engine now prone!
+        const auto proneOut = mapper.Update(f, cfg);
+        assert(proneOut.proneHeld);
+        assert(!proneOut.crouchHeld); // must NOT hold LeftCtrl while prone!
+        assert(FloatNear(proneOut.stanceHeightCompensationMeters, 0.45f, 1e-4f));
+
+        // Frostbite stands soldier up to 1.56m via sprint -> m_buttonProneActive auto-clears so next squat crouch works!
+        f.hmdPose.position.y = 1.70f;
+        f.gameEyeHeightMeters = 1.56f;
+        const auto stoodOut = mapper.Update(f, cfg);
+        assert(!stoodOut.proneHeld);
+        f.hmdPose.position.y = 1.25f;
+        f.gameEyeHeightMeters = 1.10f;
+        const auto crouchAgainOut = mapper.Update(f, cfg);
+        assert(crouchAgainOut.crouchHeld);
+        assert(FloatNear(crouchAgainOut.stanceHeightCompensationMeters, 0.46f, 1e-4f));
+    }
+
+    // 4. Multi-Turn Unwrapped AimAssist Readback & 360-Deg HMD-Relative Movement Projection Under Frozen m_fpsAimer
+    {
+        // Unwrapped multi-turn yaw (+15.7 rad, -42.0 rad, +628.3 rad) MUST pass validation (no 10.0f cutoff!)
+        assert(FrostbiteWeaponBridge::IsValidAimAssistSlotReadback(0.0f, 0.0f));
+        assert(FrostbiteWeaponBridge::IsValidAimAssistSlotReadback(15.70796f, -0.35f));
+        assert(FrostbiteWeaponBridge::IsValidAimAssistSlotReadback(-42.0f, 0.85f));
+        assert(FrostbiteWeaponBridge::IsValidAimAssistSlotReadback(628.3185f, 0.0f));
+        assert(!FrostbiteWeaponBridge::IsValidAimAssistSlotReadback(std::numeric_limits<float>::quiet_NaN(), 0.0f));
+        assert(!FrostbiteWeaponBridge::IsValidAimAssistSlotReadback(1.0f, 5.5f));
+
+        // Across any frozen/blending AimAssist yaw (including unwrapped > 10 rad) and any 360-deg HMD facing angle,
+        // TransformHmdStickToSoldierBody pushing pure forward (0, +1) MUST produce a world vector matching HMD forward 1:1!
+        const float frozenAimYaws[] = { 0.0f, 1.234f, 3.1415926f, 4.9959f, 14.85f, -21.3f };
+        for (float aimYaw : frozenAimYaws) {
+            XMFLOAT2 bodyRight{}, bodyFwd{};
+            assert(FrostbiteWeaponBridge::ComputeFrostbiteAimSimBodyBasisXZ(aimYaw, bodyRight, bodyFwd));
+            // Verify right-handed unit orthonormal XZ basis
+            assert(FloatNear(bodyRight.x * bodyRight.x + bodyRight.y * bodyRight.y, 1.0f, 1e-5f));
+            assert(FloatNear(bodyFwd.x * bodyFwd.x + bodyFwd.y * bodyFwd.y, 1.0f, 1e-5f));
+            assert(FloatNear(bodyRight.x * bodyFwd.x + bodyRight.y * bodyFwd.y, 0.0f, 1e-5f));
+
+            for (int deg = 0; deg < 360; deg += 15) {
+                const float hmdRad = static_cast<float>(deg) * (XM_PI / 180.0f);
+                const XMFLOAT2 hmdFwd(-std::sin(hmdRad), -std::cos(hmdRad));
+                const XMFLOAT2 hmdRight(std::cos(hmdRad), -std::sin(hmdRad));
+
+                WeaponBridgeState st{};
+                st.validSoldier   = true;
+                st.hasBodyBasisXZ = true;
+                st.hmdRightXZ     = hmdRight;
+                st.hmdFwdXZ       = hmdFwd;
+                st.bodyRightXZ    = bodyRight;
+                st.bodyFwdXZ      = bodyFwd;
+
+                float moveX = 0.0f, moveY = 0.0f;
+                FrostbiteWeaponBridge::TransformHmdStickToSoldierBody(0.0f, 1.0f, st, moveX, moveY);
+
+                // Reconstruct resulting world movement vector in Frostbite character physics space:
+                const float worldMoveX = moveX * bodyRight.x + moveY * bodyFwd.x;
+                const float worldMoveZ = moveX * bodyRight.y + moveY * bodyFwd.y;
+                const float dotWithHmd = worldMoveX * hmdFwd.x + worldMoveZ * hmdFwd.y;
+                assert(FloatNear(dotWithHmd, 1.0f, 1e-4f));
+            }
+        }
+    }
+
+    std::cout << "[PASS] TestWave13_2ProneAboveGroundFloorAndAimAssistMovementUnlock" << std::endl;
+}
+
+static void TestWave14BombSightUnobstructedUnifiedTripodSensitivityAndSwcdCloneIsolation() {
+    constexpr float kDegToRad = XM_PI / 180.0f;
+
+    // 1. VRConfig::tripodAimSensitivity parse / serialize / sanitize / SetKeyValue round-trip
+    {
+        VRConfig cfg{};
+        assert(FloatNear(cfg.tripodAimSensitivity, 1.0f, 1e-6f));
+
+        cfg.tripodAimSensitivity = 0.05f;
+        cfg.Sanitize();
+        assert(FloatNear(cfg.tripodAimSensitivity, 0.25f, 1e-6f));
+
+        cfg.tripodAimSensitivity = 9.50f;
+        cfg.Sanitize();
+        assert(FloatNear(cfg.tripodAimSensitivity, 4.00f, 1e-6f));
+
+        cfg.tripodAimSensitivity = std::numeric_limits<float>::quiet_NaN();
+        cfg.Sanitize();
+        assert(FloatNear(cfg.tripodAimSensitivity, 1.0f, 1e-6f));
+
+        cfg.tripodAimSensitivity = std::numeric_limits<float>::infinity();
+        cfg.Sanitize();
+        assert(FloatNear(cfg.tripodAimSensitivity, 1.0f, 1e-6f));
+
+        assert(cfg.SetKeyValue("tripod_aim_sensitivity", "2.35"));
+        assert(FloatNear(cfg.tripodAimSensitivity, 2.35f, 1e-5f));
+        assert(cfg.SetKeyValue("tripodAimSensitivity", "0.45"));
+        assert(FloatNear(cfg.tripodAimSensitivity, 0.45f, 1e-5f));
+
+        const std::string iniText = cfg.SerializeToString();
+        assert(iniText.find("tripod_aim_sensitivity") != std::string::npos);
+
+        VRConfig parsed{};
+        assert(parsed.ParseFromString(iniText));
+        assert(FloatNear(parsed.tripodAimSensitivity, 0.45f, 1e-4f));
+    }
+
+    // 2. Bug 1: Downward Bomb Sight camera-mesh suppression, 1P foreground cull, belly clearance & singularity-free roll lock
+    {
+        // CameraMesh (#56) MUST stay suppressed BOTH in 1P cockpit (!LT) AND during LT downward bomb sight!
+        assert(FrostbiteWeaponBridge::ShouldSuppressBombSightCameraMesh(true, false, true, false, false, false));
+        assert(FrostbiteWeaponBridge::ShouldSuppressBombSightCameraMesh(true, false, true, true,  false, false));
+        assert(FrostbiteWeaponBridge::ShouldSuppressBombSightCameraMesh(true, false, false, true, false, false));
+        assert(!FrostbiteWeaponBridge::ShouldSuppressBombSightCameraMesh(true, false, false, false, false, false));
+        // Airship D3 suppresses only while downward bomb sight is active; War Pigeon NEVER suppresses
+        assert(FrostbiteWeaponBridge::ShouldSuppressBombSightCameraMesh(false, false, false, false, true, true));
+        assert(!FrostbiteWeaponBridge::ShouldSuppressBombSightCameraMesh(false, false, false, false, true, false));
+        assert(!FrostbiteWeaponBridge::ShouldSuppressBombSightCameraMesh(true, true, true, true, false, false));
+
+        // 1P foreground cull applies to InfantryFirstPerson optics AND Vehicle DownwardBombSight, NEVER normal cockpit or forward gunsight!
+        assert(ShouldCull1pForegroundForOpticalPass(ActiveCameraKind::InfantryFirstPerson, true, VehicleOpticalSightShape::None));
+        assert(!ShouldCull1pForegroundForOpticalPass(ActiveCameraKind::InfantryFirstPerson, false, VehicleOpticalSightShape::None));
+        assert(ShouldCull1pForegroundForOpticalPass(ActiveCameraKind::VehicleOrTurret3D, true, VehicleOpticalSightShape::DownwardBombSight));
+        assert(!ShouldCull1pForegroundForOpticalPass(ActiveCameraKind::VehicleOrTurret3D, true, VehicleOpticalSightShape::CircularTelescopic));
+        assert(!ShouldCull1pForegroundForOpticalPass(ActiveCameraKind::VehicleOrTurret3D, true, VehicleOpticalSightShape::RectangularVisorSlit));
+        assert(!ShouldCull1pForegroundForOpticalPass(ActiveCameraKind::VehicleOrTurret3D, false, VehicleOpticalSightShape::DownwardBombSight));
+
+        // Unobstructed belly clearance: -0.45m along -airframeUp for #56 belly cam, -1.25m for cockpit/airship, world-down when inverted
+        const XMFLOAT3 rawPos(10.0f, 200.0f, -30.0f);
+        XMFLOAT4X4 levelMat{};
+        XMStoreFloat4x4(&levelMat, XMMatrixIdentity());
+        const XMFLOAT3 bellyLevel = ComputeUnobstructedBombSightEyeWorldPos(rawPos, levelMat, true, true);
+        assert(FloatNear(bellyLevel.x, 10.0f, 1e-5f));
+        assert(FloatNear(bellyLevel.y, 199.55f, 1e-5f));
+        assert(FloatNear(bellyLevel.z, -30.0f, 1e-5f));
+
+        const XMFLOAT3 cockpitClear = ComputeUnobstructedBombSightEyeWorldPos(rawPos, levelMat, true, false);
+        assert(FloatNear(cockpitClear.y, 198.75f, 1e-5f));
+
+        // 30-deg right bank: row1 (airframeUp) = (+sin30, +cos30, 0) -> -airframeUp moves (-0.225, -0.3897, 0)
+        XMFLOAT4X4 bank30{};
+        XMStoreFloat4x4(&bank30, XMMatrixRotationZ(-30.0f * kDegToRad));
+        const XMFLOAT3 bellyBanked = ComputeUnobstructedBombSightEyeWorldPos(rawPos, bank30, true, true);
+        assert(FloatNear(bellyBanked.x, 10.0f - 0.45f * std::sin(30.0f * kDegToRad), 1e-4f));
+        assert(FloatNear(bellyBanked.y, 200.0f - 0.45f * std::cos(30.0f * kDegToRad), 1e-4f));
+
+        // Inverted aircraft (refUp.y = -1.0 < 0.25): MUST fall back to world (0, -1, 0), never push UP into canopy!
+        XMFLOAT4X4 invertedMat{};
+        XMStoreFloat4x4(&invertedMat, XMMatrixRotationZ(XM_PI));
+        const XMFLOAT3 bellyInv = ComputeUnobstructedBombSightEyeWorldPos(rawPos, invertedMat, true, true);
+        assert(FloatNear(bellyInv.x, 10.0f, 1e-5f));
+        assert(FloatNear(bellyInv.y, 199.55f, 1e-5f));
+
+        // Singularity-free DownwardBombSight roll lock across 0 deg forward gaze, +10 deg up + 15 deg yaw, 15 deg roll, -35 deg down, -90 deg down
+        const XMFLOAT3 optUpNorth(0.0f, 0.0f, -1.0f);
+        // 0 deg straight ahead (old code had uX=0, uY=0 singularity!):
+        assert(FloatNear(ComputeDownwardBombSightEyepieceRollRad(XMFLOAT3(1, 0, 0), XMFLOAT3(0, 1, 0), optUpNorth), 0.0f, 1e-5f));
+        // Looking slightly UP (+10 deg) and turned right (+15 deg yaw): must stay upright (~0 deg), NOT flip 180 deg!
+        {
+            const XMMATRIX mUpYaw = XMMatrixRotationX(10.0f * kDegToRad) * XMMatrixRotationY(-15.0f * kDegToRad);
+            XMFLOAT3 rF{}, uF{};
+            XMStoreFloat3(&rF, mUpYaw.r[0]);
+            XMStoreFloat3(&uF, mUpYaw.r[1]);
+            const float rollUp = ComputeDownwardBombSightEyepieceRollRad(rF, uF, optUpNorth);
+            assert(std::isfinite(rollUp) && std::fabs(rollUp) < 2.0f * kDegToRad);
+        }
+        // Head tilted 15 deg right while looking straight ahead -> exact -15 deg counter-roll
+        {
+            const XMMATRIX mTiltR = XMMatrixRotationZ(-15.0f * kDegToRad);
+            XMFLOAT3 rF{}, uF{};
+            XMStoreFloat3(&rF, mTiltR.r[0]);
+            XMStoreFloat3(&uF, mTiltR.r[1]);
+            const float rollTilt = ComputeDownwardBombSightEyepieceRollRad(rF, uF, optUpNorth);
+            assert(FloatNear(rollTilt, -15.0f * kDegToRad, 1e-4f));
+        }
+        // Looking straight down (-90 deg) -> smoothly hands off to optUpNorth with roll == 0 deg and zero NaN
+        {
+            const XMMATRIX mDown90 = XMMatrixRotationX(-90.0f * kDegToRad);
+            XMFLOAT3 rF{}, uF{};
+            XMStoreFloat3(&rF, mDown90.r[0]);
+            XMStoreFloat3(&uF, mDown90.r[1]);
+            const float rollDown = ComputeDownwardBombSightEyepieceRollRad(rF, uF, optUpNorth);
+            assert(std::isfinite(rollDown) && FloatNear(rollDown, 0.0f, 1e-4f));
+        }
+    }
+
+    // 3. Bug 2: Unified W1 tripod/pintle sensitivity scaling & widened [0.35, 6.00] online IMouse counts calibration
+    {
+        const float dt = 1.0f / 60.0f;
+        auto RunDeflectionDeg = [&](const XMFLOAT3& pivotPos, float aimSens) -> float {
+            XMFLOAT3 parked(0.0f, 0.0f, -1.0f);
+            bool hasParked = true;
+            XMFLOAT3 vPivot(0.0f, 0.0f, 0.0f);
+            uint8_t prevMask = 0u;
+            const XMFLOAT3 hand0(0.0f, 0.0f, 0.0f);
+            const XMFLOAT3 handMoved(-0.12f, 0.0f, 0.0f); // 12 cm left sweep
+            FrostbiteWeaponBridge::ComputeTripodPivotLeverAimDirection(
+                pivotPos, hand0, hand0, true, false, dt, 18.0f,
+                parked, hasParked, vPivot, prevMask, aimSens);
+            XMFLOAT3 aimDir{};
+            for (int k = 0; k < 20; ++k) {
+                aimDir = FrostbiteWeaponBridge::ComputeTripodPivotLeverAimDirection(
+                    pivotPos, handMoved, handMoved, true, false, dt, 18.0f,
+                    parked, hasParked, vPivot, prevMask, aimSens);
+            }
+            const float len = std::sqrt(aimDir.x * aimDir.x + aimDir.y * aimDir.y + aimDir.z * aimDir.z);
+            assert(FloatNear(len, 1.0f, 1e-4f));
+            return std::atan2(aimDir.x, -aimDir.z) * (180.0f / XM_PI);
+        };
+
+        // Unified lever: stationary tripod (0.30m pivot) and aircraft/tank bracket MG (0.75m pivot) MUST yield identical deflection!
+        const float degTripod1x  = RunDeflectionDeg(XMFLOAT3(0.0f, 0.0f, -0.30f), 1.0f);
+        const float degBracket1x = RunDeflectionDeg(XMFLOAT3(0.0f, 0.0f, -0.75f), 1.0f);
+        assert(FloatNear(degTripod1x, degBracket1x, 0.25f));
+        assert(degTripod1x > 25.0f && degTripod1x < 40.0f); // snappy ~31 deg on 12cm sweep (0.12 / 0.22 rad)
+
+        // Sensitivity scaling: 2.0x > 1.0x > 0.5x, and extreme bounds clamp cleanly to [0.25, 4.00]
+        const float degHalf = RunDeflectionDeg(XMFLOAT3(0.0f, 0.0f, -0.50f), 0.50f);
+        const float degTwo  = RunDeflectionDeg(XMFLOAT3(0.0f, 0.0f, -0.50f), 2.00f);
+        const float degMinA = RunDeflectionDeg(XMFLOAT3(0.0f, 0.0f, -0.50f), 0.01f);
+        const float degMinB = RunDeflectionDeg(XMFLOAT3(0.0f, 0.0f, -0.50f), 0.25f);
+        const float degMaxA = RunDeflectionDeg(XMFLOAT3(0.0f, 0.0f, -0.50f), 9.00f);
+        const float degMaxB = RunDeflectionDeg(XMFLOAT3(0.0f, 0.0f, -0.50f), 4.00f);
+        assert(degHalf > 10.0f && degHalf < degTripod1x - 8.0f);
+        assert(degTwo > degTripod1x + 15.0f && degTwo < 85.0f);
+        assert(FloatNear(degMinA, degMinB, 0.05f));
+        assert(FloatNear(degMaxA, degMaxB, 0.05f));
+
+        // Online IMouse counts calibration: sluggish Bristol F2B / DH10 rear MG (0.25x expected speed) adapts PAST old 1.55x cap up to ~4.0x!
+        float scale = 1.0f;
+        const float mouseSens = 0.20f;
+        const int32_t cmdDx = 120;
+        const float expectedYaw = static_cast<float>(cmdDx) * (mouseSens / 25.0f);
+        const float sluggishActualYaw = expectedYaw * 0.25f; // engine moves 4x slower than baseCountsPerRad
+        for (int i = 0; i < 12; ++i) {
+            scale = FrostbiteWeaponBridge::UpdateMountedOnlineCountsScale(scale, cmdDx, mouseSens, sluggishActualYaw);
+        }
+        assert(scale > 3.5f && scale <= FrostbiteWeaponBridge::kMaxMountedOnlineCountsScale);
+
+        // Mechanical-stop guard: actual movement < 12% expected (or wrong sign) must NOT inflate scale!
+        const float frozenScale = FrostbiteWeaponBridge::UpdateMountedOnlineCountsScale(1.8f, cmdDx, mouseSens, expectedYaw * 0.05f);
+        assert(FloatNear(frozenScale, 1.8f, 1e-6f));
+        const float wrongSignScale = FrostbiteWeaponBridge::UpdateMountedOnlineCountsScale(1.8f, cmdDx, mouseSens, -expectedYaw * 0.50f);
+        assert(FloatNear(wrongSignScale, 1.8f, 1e-6f));
+    }
+
+    // 4. Bug 3: Zero-Shared-.ebx Per-Instance SWCD/WCD Clone Isolation & Concurrent Pointer Unwrapping
+    {
+        // UnwrapClonedDataPtr resolves concurrent clone alias back to shared orig pointer
+        constexpr uintptr_t kOrig  = 0x000001AA00001000ull;
+        constexpr uintptr_t kClone = 0x00007FFF00002000ull;
+        constexpr uintptr_t kOther = 0x000001BB00003000ull;
+        assert(FrostbiteWeaponBridge::UnwrapClonedDataPtr(kClone, kClone, kOrig) == kOrig);
+        assert(FrostbiteWeaponBridge::UnwrapClonedDataPtr(kOther, kClone, kOrig) == kOther);
+        assert(FrostbiteWeaponBridge::UnwrapClonedDataPtr(kClone, kClone, kClone) == 0u);
+
+        // SoldierWeaponsComponentData (0x900) clone isolation: 0 bytes written to srcOrigSwcd!
+        alignas(16) uint8_t origSwcd[FrostbiteWeaponBridge::kSizeofSoldierWeaponsCompData]{};
+        alignas(16) uint8_t origSwcdSnap[FrostbiteWeaponBridge::kSizeofSoldierWeaponsCompData]{};
+        alignas(16) uint8_t cloneSwcd[FrostbiteWeaponBridge::kSizeofSoldierWeaponsCompData]{};
+        for (size_t i = 0; i < sizeof(origSwcd); ++i) {
+            origSwcd[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+        }
+        const uint64_t fakeVtable = 0x0000000143E91EF8ull;
+        const uint64_t fakeSkel   = 0x00000210DEADBEF0ull;
+        std::memcpy(origSwcd + 0x0000, &fakeVtable, sizeof(fakeVtable));
+        std::memcpy(origSwcd + 0x08C8, &fakeSkel, sizeof(fakeSkel));
+        origSwcd[FrostbiteWeaponBridge::kOffSwcDataUseExtAimDirPublic] = 0u;
+        std::memcpy(origSwcdSnap, origSwcd, sizeof(origSwcd));
+
+        XMFLOAT4X4 muzzleFb{};
+        XMStoreFloat4x4(&muzzleFb, XMMatrixTranslation(123.5f, 45.25f, -67.75f));
+        muzzleFb._14 = 9.0f; muzzleFb._24 = 8.0f; muzzleFb._34 = 7.0f; muzzleFb._44 = 1.0f;
+
+        assert(!FrostbiteWeaponBridge::PatchSwcdCloneForExternalAimDir(origSwcd, origSwcd, sizeof(origSwcd), muzzleFb));
+        assert(!FrostbiteWeaponBridge::PatchSwcdCloneForExternalAimDir(origSwcd, cloneSwcd, 0x100, muzzleFb));
+        assert(FrostbiteWeaponBridge::PatchSwcdCloneForExternalAimDir(origSwcd, cloneSwcd, sizeof(cloneSwcd), muzzleFb));
+
+        // Shared origSwcd MUST be 100% bit-identical (0 bytes mutated!)
+        assert(std::memcmp(origSwcd, origSwcdSnap, sizeof(origSwcd)) == 0);
+        // Clone preserves vtable & WeaponSkeleton*, patches AimDir (+0x70) with zeroed w-lane and UseExternalAimDir (+0x8F0 = 1)
+        uint64_t outVt = 0, outSkel = 0;
+        std::memcpy(&outVt, cloneSwcd + 0x0000, sizeof(outVt));
+        std::memcpy(&outSkel, cloneSwcd + 0x08C8, sizeof(outSkel));
+        assert(outVt == fakeVtable);
+        assert(outSkel == fakeSkel);
+        XMFLOAT4X4 outAimDir{};
+        std::memcpy(&outAimDir, cloneSwcd + FrostbiteWeaponBridge::kOffSwcDataAimDirPublic, sizeof(outAimDir));
+        assert(FloatNear(outAimDir._41, 123.5f, 1e-5f));
+        assert(FloatNear(outAimDir._42, 45.25f, 1e-5f));
+        assert(FloatNear(outAimDir._43, -67.75f, 1e-5f));
+        assert(FloatNear(outAimDir._14, 0.0f, 1e-6f));
+        assert(FloatNear(outAimDir._44, 0.0f, 1e-6f));
+        assert(cloneSwcd[FrostbiteWeaponBridge::kOffSwcDataUseExtAimDirPublic] == 1u);
+
+        // WeaponComponentData (0x170) clone isolation: 0 bytes written to srcOrigWcd!
+        alignas(16) uint8_t origWcd[FrostbiteWeaponBridge::kSizeofWeaponCompData]{};
+        alignas(16) uint8_t origWcdSnap[FrostbiteWeaponBridge::kSizeofWeaponCompData]{};
+        alignas(16) uint8_t cloneWcd[FrostbiteWeaponBridge::kSizeofWeaponCompData]{};
+        for (size_t i = 0; i < sizeof(origWcd); ++i) {
+            origWcd[i] = static_cast<uint8_t>((i * 53u + 7u) & 0xFFu);
+        }
+        const uint64_t fakeWcdVt = 0x0000000143F39BA8ull;
+        std::memcpy(origWcd + 0x0000, &fakeWcdVt, sizeof(fakeWcdVt));
+        origWcd[FrostbiteWeaponBridge::kOffWcdOverrideShootspacePub] = 0u;
+        std::memcpy(origWcdSnap, origWcd, sizeof(origWcd));
+
+        assert(!FrostbiteWeaponBridge::PatchWcdCloneForOverrideShootspace(origWcd, origWcd, sizeof(origWcd), muzzleFb));
+        assert(FrostbiteWeaponBridge::PatchWcdCloneForOverrideShootspace(origWcd, cloneWcd, sizeof(cloneWcd), muzzleFb));
+        assert(std::memcmp(origWcd, origWcdSnap, sizeof(origWcd)) == 0);
+        uint64_t outWcdVt = 0;
+        std::memcpy(&outWcdVt, cloneWcd + 0x0000, sizeof(outWcdVt));
+        assert(outWcdVt == fakeWcdVt);
+        XMFLOAT4X4 outShoot{};
+        std::memcpy(&outShoot, cloneWcd + FrostbiteWeaponBridge::kOffWcdShootspacePublic, sizeof(outShoot));
+        assert(FloatNear(outShoot._41, 123.5f, 1e-5f));
+        assert(FloatNear(outShoot._42, 45.25f, 1e-5f));
+        assert(FloatNear(outShoot._43, -67.75f, 1e-5f));
+        assert(FloatNear(outShoot._44, 0.0f, 1e-6f));
+        assert(cloneWcd[FrostbiteWeaponBridge::kOffWcdOverrideShootspacePub] == 1u);
+    }
+
+    std::cout << "[PASS] TestWave14BombSightUnobstructedUnifiedTripodSensitivityAndSwcdCloneIsolation" << std::endl;
+}
+
 int main() {
     std::cout << "=== Running BF1VR Math, Input, IK & Telemetry Unit Tests ===" << std::endl;
     TestIdentityPose();
@@ -5445,6 +6977,12 @@ int main() {
     TestOpenXrRuntimeConfigAndSmartRouting();
     TestControllerPitchPresetsAndViveWandPartition();
     TestWave12Phase1VehiclesChordsAttitudeOpticsAndSeats();
-    std::cout << "=== All 43 Unit Tests Passed! ===" << std::endl;
+    TestWave12_1CabinClampLeashAndVehicleXInputRouting();
+    TestWave12_2HullYawDampingTurnVignetteAndVehicleMortarShellCam();
+    TestWave13FixedWingSquareGateAirframeLoopPigeonAndCavalry();
+    TestWave13_1CavalrySaddleSteeringAircraftBombsightAndAirborneW1LocalLever();
+    TestWave13_2ProneAboveGroundFloorAndAimAssistMovementUnlock();
+    TestWave14BombSightUnobstructedUnifiedTripodSensitivityAndSwcdCloneIsolation();
+    std::cout << "=== All 49 Unit Tests Passed! ===" << std::endl;
     return 0;
 }

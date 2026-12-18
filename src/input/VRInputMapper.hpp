@@ -1,6 +1,7 @@
 #pragma once
 
 #include <openxr/openxr.h>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <vector>
@@ -119,6 +120,11 @@ struct VRInputFrameInput {
     bool inVehiclePassenger6DoF = false;       // Phase 1 W4 open infantry passenger / repair cabin (Sidecar / Scout Car / Heavy Bomber)
     bool inIndirectArtillery = false;          // Phase 1 W3 indirect-fire artillery map seat (Mortar / BL 9.2 / 305mm / Train / Dreadnought)
     bool airshipBombSlotActive = false;        // Phase 1 D3 active bomb slot eligible for downward HMD bomb sight
+    bool inFixedWingPilot = false;             // Phase 2 D4 fixed-wing aircraft pilot (Fighter / Attack / Bomber / Heavy Bomber)
+    bool isWarPigeon3P = false;                // Phase 2 vanilla 3P War Pigeon (not a cockpit; no downward bomb sight / cabin leash)
+    bool aircraftBombSlotActive = false;       // Phase 2 D4 active downward bomb / cluster / dart / naval-mine slot
+    bool inCavalryRider = false;               // Phase 2 D5 Cavalry horse rider (1P saddle view + 360 deg right-hand aim)
+    bool inCavalryMeleeWeapon = false;         // Phase 2 D5 Cavalry saber / sword / lance equipped
     bool inPauseMenu = false;                  // Allows R3 click to recenter HMD & standing height
 
     // Live Frostbite soldier local camera eye height (e.g. ~1.56m standing, ~1.10m crouched, ~0.40m prone)
@@ -207,6 +213,11 @@ struct VRInputFrameOutput {
     uint8_t vehicleLeftChordDir = 0;            // 0=None, 1=Up(Spot), 2=Right(Seat+), 3=Down(Repair), 4=Left(Seat-)
     uint8_t vehicleRightChordDir = 0;           // 0=None, 1=Up(Slot1), 2=Right(Slot3), 3=Down(Slot2), 4=Left(Slot4)
 
+    // ---- Wave 13: Phase 2 D4 Fixed-Wing Aircraft & D5 Cavalry Horse ----
+    bool aircraftDownwardBombSightActive = false; // D4 pure Left Trigger downward bomb sight (when in bomb slot)
+    bool cavalrySprintHeld = false;               // D5 outer-ring forward Left Stick push -> Cavalry Gallop Sprint
+    bool cavalrySwingFireActive = false;          // D5 physical right-hand saber/lance swing -> fire hold
+
     // ---- Discrete Edge-Triggered Actions & Recommended Haptics ----
     std::vector<GameplayAction> triggeredActions;
     std::vector<xr::WeaponHapticKind> hapticEvents;
@@ -238,6 +249,15 @@ public:
     static constexpr float kVehicleSelfRepairStickThreshold = -0.50f;
     static constexpr float kAirshipBombSightEngagePitchDeg = -35.0f;
     static constexpr float kAirshipBombSightReleasePitchDeg = -27.0f;
+    static constexpr float kAircraftBombSightEngagePitchDeg = -28.0f;
+    static constexpr float kAircraftBombSightReleasePitchDeg = -20.0f;
+    static constexpr float kAircraftSquareGateRimSaturation = 1.04f;
+    static constexpr float kCavalrySwingLinearSpeedThresholdMps = 1.75f;
+    static constexpr float kCavalrySwingComboLinearSpeedMps = 1.25f;
+    static constexpr float kCavalrySwingComboAngularSpeedRadPs = 4.5f;
+    static constexpr float kCavalrySwingReArmSpeedMps = 0.95f;
+    static constexpr float kCavalrySwingHoldSeconds = 0.11f;
+    static constexpr float kCavalrySwingCooldownSeconds = 0.38f;
     static constexpr float kPhysicalCrouchReleaseHysteresisMeters = 0.05f;
 
     // Long-press durations (seconds)
@@ -291,6 +311,53 @@ public:
         float hmdPitchDegrees,
         float engageDeg = kAirshipBombSightEngagePitchDeg,
         float releaseDeg = kAirshipBombSightReleasePitchDeg) noexcept;
+
+    // Wave 13: Analytical circle-to-square radial expansion for D4 fixed-wing left stick
+    // so 45-degree diagonal push delivers 100% full throttle + 100% full rudder with zero cardinal bleed.
+    static XrVector2f MapCircularStickToSquareGate(
+        XrVector2f stick,
+        float rimSaturation = kAircraftSquareGateRimSaturation) noexcept;
+
+    // Wave 13: Smooth D4 fixed-wing flight-stick response curve (gentle pow(mag, 1.25) reaching 1.0 at full deflection).
+    static XrVector2f ShapeAircraftFlightStick(XrVector2f deadzonedStick) noexcept;
+
+    // Wave 13.1: Pure LT-gated latch for D4 Fixed-Wing downward bomb sight.
+    // Default (requireHeadLookDown == false): returns true immediately whenever bombSlotEligible && leftTriggerHeld
+    // (zero head-down pitch requirement). Set requireHeadLookDown = true for optional pitch hysteresis behavior.
+    static inline bool UpdateAircraftDownwardBombSightLatch(
+        bool currentlyLatched,
+        bool bombSlotEligible,
+        bool leftTriggerHeld,
+        float hmdPitchDeg = 0.0f,
+        float engagePitchDeg = kAircraftBombSightEngagePitchDeg,
+        float releasePitchDeg = kAircraftBombSightReleasePitchDeg,
+        bool requireHeadLookDown = false) noexcept
+    {
+        if (!bombSlotEligible || !leftTriggerHeld) {
+            return false;
+        }
+        if (!requireHeadLookDown) {
+            return true;
+        }
+        if (!std::isfinite(hmdPitchDeg)) {
+            return false;
+        }
+        const float safeEngage = std::isfinite(engagePitchDeg) ? engagePitchDeg : kAircraftBombSightEngagePitchDeg;
+        const float safeRelease = std::isfinite(releasePitchDeg) ? releasePitchDeg : kAircraftBombSightReleasePitchDeg;
+        if (!currentlyLatched) {
+            return (hmdPitchDeg <= safeEngage);
+        }
+        return !(hmdPitchDeg > safeRelease);
+    }
+
+    // Wave 13: Pure physical motion saber/lance swing trigger for D5 Cavalry Rider.
+    static bool EvaluateCavalryMeleeSwingTrigger(
+        float handRelLinearSpeedMps,
+        float handAngularSpeedRadPs,
+        bool meleeEquipped,
+        bool rightGripHeld,
+        float cooldownRemainingSec,
+        bool swingReArmed) noexcept;
 
     // Build palm-centered right weapon base pose:
     //   - Anchors BOTH position and base orientation on rightGripPose when active & valid
@@ -369,12 +436,14 @@ public:
         XrQuaternionf& outWeaponOrientation);
 
     // Compute vertical camera height compensation (meters) to prevent double-dipping
-    // when Frostbite drops soldier eye height from standing (~1.56m) to crouched (~1.10m).
+    // when Frostbite drops soldier eye height from standing (~1.56m) to crouched (~1.10m)
+    // or prone (~0.25m) while the player is physically squatting or seated.
     static float ComputeStanceHeightCompensation(
         bool isPhysicalCrouching,
         bool isButtonProne,
         float standingGameEyeHeightMeters,
-        float currentGameEyeHeightMeters);
+        float currentGameEyeHeightMeters,
+        float physicalHeadDropMeters = 0.0f);
 
     // Map a GameplayAction to its default Battlefield 1 Windows Virtual-Key code (0 if non-VK).
     static uint16_t GetDefaultVirtualKey(GameplayAction action);
@@ -450,6 +519,7 @@ private:
     bool m_isPhysicalCrouching = false;
     bool m_buttonCrouchActive = false;
     bool m_buttonProneActive = false;
+    bool m_observedEngineProne = false;
 
     // Wave 11: Single-eye Sniper Scope & Dual-eye Trench Periscope hysteresis state
     bool m_sniperScopeActive = false;
@@ -465,6 +535,15 @@ private:
     uint8_t m_leftVehicleChordLatchedDir = 0;
     bool m_leftVehicleSelfRepairWasHeld = false;
     bool m_airshipBombSightLatched = false;
+
+    // Wave 13: D4 downward bomb sight latch & D5 Cavalry physical saber/lance swing detector
+    bool m_aircraftBombSightLatched = false;
+    bool m_hasPrevCavalryHandSample = false;
+    XrVector3f m_prevCavalryRightHandRelPos{ 0.0f, 0.0f, 0.0f };
+    XrQuaternionf m_prevCavalryRightHandRot{ 0.0f, 0.0f, 0.0f, 1.0f };
+    float m_cavalrySwingHoldTimerSec = 0.0f;
+    float m_cavalrySwingCooldownSec = 0.0f;
+    bool m_cavalrySwingReArmed = true;
 };
 
 } // namespace bf1vr::input

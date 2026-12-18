@@ -1,9 +1,10 @@
 use crate::config::{default_bf1vr_ini_content, VrUserConfig};
 use crate::detector::{
-    detect_install_mode, detect_platform, find_running_blocking_processes, is_legacy_vr_dir,
-    is_reparse_point, resolve_active_vr_sandbox_dir, resolve_junction_target, sibling_vanilla_dir,
-    sibling_vr_dir, strip_verbatim_prefix, PayloadPaths, BF1_STEAM_APP_ID, LEGACY_BF1_EXE_SHA256,
-    LEGACY_BF1_EXE_SIZE,
+    detect_install_mode, detect_platform, discover_ea_app_executables,
+    find_running_blocking_processes, is_legacy_vr_dir, is_reparse_point, probe_ea_app_readiness,
+    resolve_active_vr_sandbox_dir, resolve_junction_target, sibling_vanilla_dir, sibling_vr_dir,
+    strip_verbatim_prefix, EaAppReadinessSnapshot, EaSessionAuthState, PayloadPaths,
+    BF1_STEAM_APP_ID, LEGACY_BF1_EXE_SHA256, LEGACY_BF1_EXE_SIZE,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -11,15 +12,31 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use windows::core::{w, PCWSTR};
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+};
 use windows::Win32::System::SystemInformation::{
     GetLogicalProcessorInformationEx, RelationProcessorCore, GROUP_AFFINITY,
     PROCESSOR_RELATIONSHIP, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
 };
+use windows::Win32::UI::Shell::{
+    ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+};
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
 use winreg::RegKey;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+pub const EA_COLD_START_TIMEOUT_MS: u64 = 90_000;
+pub const EA_COLD_START_POLL_INTERVAL_MS: u64 = 500;
+pub const EA_COLD_START_SETTLE_MS: u64 = 1_500;
+pub const EA_COLD_START_FALLBACK_RETRY_MS: u64 = 2_500;
+pub const EA_COLD_START_UNKNOWN_AUTH_MIN_MS: u64 = 5_000;
+pub const EA_COLD_START_ALT_PORT_FALLBACK_MS: u64 = 15_000;
 const HEAVY_VANILLA_SUBDIRS: &[&str] = &["Data", "Patch", "__Installer", "Support", "__overlay"];
 const USER_CFG_MANAGED_BEGIN: &str = "// >>> BF1VR MANAGED MULTICORE BEGIN";
 const USER_CFG_MANAGED_END: &str = "// <<< BF1VR MANAGED MULTICORE END";
@@ -1156,6 +1173,11 @@ pub(crate) fn restore_vanilla_mode_impl(
         }
     }
 
+    // Restore HKLM Origin\ClientPath if Offline MP had set it to sdiagnhost.exe (skipped in isolated tests)
+    if !skip_process_check {
+        let _ = crate::offline_mp::restore_origin_client_path_if_bypassed_best_effort(true);
+    }
+
     let residues = audit_vanilla_purity(game_dir)?;
     if !residues.is_empty() {
         return Err(format!(
@@ -1211,11 +1233,330 @@ pub fn disarm_ea_igo_shared_memory_best_effort() -> bool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EaReadinessDecision {
+    Ready { settle_ms: u64 },
+    WaitingForProcess,
+    WaitingForLsxService,
+    WaitingForSessionAuth,
+    RetryDesktopFallback,
+}
+
+pub fn evaluate_ea_cold_start_readiness(
+    snap: &EaAppReadinessSnapshot,
+    elapsed_ms: u64,
+    cold_started: bool,
+) -> EaReadinessDecision {
+    if !cold_started {
+        if snap.is_ea_desktop_running()
+            && (snap.lsx_port_ready || (snap.ea_cef_running && snap.any_ea_desktop_listener_ready))
+        {
+            if snap.session_auth_state == EaSessionAuthState::AwaitingAuth {
+                return EaReadinessDecision::WaitingForSessionAuth;
+            }
+            return EaReadinessDecision::Ready { settle_ms: 0 };
+        }
+        if snap.is_ea_desktop_running() {
+            return EaReadinessDecision::WaitingForLsxService;
+        }
+        return EaReadinessDecision::WaitingForProcess;
+    }
+
+    if snap.is_ea_desktop_running() && snap.lsx_port_ready {
+        match snap.session_auth_state {
+            EaSessionAuthState::Authenticated => {
+                return EaReadinessDecision::Ready {
+                    settle_ms: EA_COLD_START_SETTLE_MS,
+                };
+            }
+            EaSessionAuthState::AwaitingAuth => {
+                return EaReadinessDecision::WaitingForSessionAuth;
+            }
+            EaSessionAuthState::Unknown => {
+                if (snap.ea_cef_running && elapsed_ms >= EA_COLD_START_UNKNOWN_AUTH_MIN_MS)
+                    || elapsed_ms >= 10_000
+                {
+                    return EaReadinessDecision::Ready { settle_ms: 2_500 };
+                }
+                return EaReadinessDecision::WaitingForSessionAuth;
+            }
+        }
+    }
+
+    if snap.is_ea_desktop_running()
+        && snap.ea_cef_running
+        && snap.any_ea_desktop_listener_ready
+        && elapsed_ms >= EA_COLD_START_ALT_PORT_FALLBACK_MS
+    {
+        if snap.session_auth_state == EaSessionAuthState::AwaitingAuth {
+            return EaReadinessDecision::WaitingForSessionAuth;
+        }
+        return EaReadinessDecision::Ready {
+            settle_ms: EA_COLD_START_SETTLE_MS,
+        };
+    }
+
+    if snap.is_ea_desktop_running() {
+        return EaReadinessDecision::WaitingForLsxService;
+    }
+
+    if !snap.is_any_ea_bootstrapper_running() && elapsed_ms >= EA_COLD_START_FALLBACK_RETRY_MS {
+        return EaReadinessDecision::RetryDesktopFallback;
+    }
+
+    EaReadinessDecision::WaitingForProcess
+}
+
+fn try_shell_execute_ea_app(exe_path: &Path, work_dir: Option<&Path>) -> Result<(), String> {
+    let mut exe_wide: Vec<u16> = exe_path.as_os_str().to_string_lossy().encode_utf16().collect();
+    exe_wide.push(0);
+
+    let dir_wide: Option<Vec<u16>> = work_dir.map(|d| {
+        let mut wbuf: Vec<u16> = d.as_os_str().to_string_lossy().encode_utf16().collect();
+        wbuf.push(0);
+        wbuf
+    });
+
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let should_uninit = hr.is_ok();
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe {
+                        CoUninitialize();
+                    }
+                }
+            }
+        }
+        let _com_guard = ComGuard(should_uninit);
+
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            lpVerb: w!("open"),
+            lpFile: PCWSTR(exe_wide.as_ptr()),
+            lpDirectory: dir_wide
+                .as_ref()
+                .map(|v| PCWSTR(v.as_ptr()))
+                .unwrap_or(PCWSTR::null()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        ShellExecuteExW(&mut sei)
+            .map_err(|e| format!("ShellExecuteExW({}) 失败: {e}", exe_path.display()))
+    }
+}
+
+pub fn spawn_ea_app_executable(exe_path: &Path) -> Result<(), String> {
+    if !exe_path.is_file() {
+        return Err(format!("EA App 可执行文件不存在: {}", exe_path.display()));
+    }
+    let work_dir = exe_path.parent().filter(|p| p.is_dir());
+
+    if try_shell_execute_ea_app(exe_path, work_dir).is_ok() {
+        crate::offline_mp::append_deploy_log(
+            "INFO",
+            "EaBoot",
+            &format!("Spawned {} via ShellExecuteExW(open, SW_SHOWNORMAL)", exe_path.display()),
+        );
+        return Ok(());
+    }
+
+    let mut cmd = Command::new(exe_path);
+    if let Some(dir) = work_dir {
+        cmd.current_dir(dir);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+        .map_err(|e| format!("拉起 EA App ({}) 失败: {e}", exe_path.display()))?;
+    crate::offline_mp::append_deploy_log(
+        "INFO",
+        "EaBoot",
+        &format!("Spawned {} via Command::spawn fallback", exe_path.display()),
+    );
+    Ok(())
+}
+
+/// Ensures EA App (`EADesktop.exe`) is running, listening on local LSX IPC (`3216`/`3217`, IPv4 or IPv6),
+/// and authenticated before launching `bf1.exe`, `BF1OFFLINE.exe`, or handing off via Steam.
+/// Returns `Ok(true)` if EA App was cold-started by the launcher, or `Ok(false)` if already ready.
+pub fn ensure_ea_app_running_and_ready<F>(platform: &str, mut on_status: F) -> Result<bool, String>
+where
+    F: FnMut(&str, &str),
+{
+    on_status("ea_check", "正在检测 EA App 运行状态…");
+    let initial = probe_ea_app_readiness();
+    let initial_decision = evaluate_ea_cold_start_readiness(&initial, 0, false);
+    if matches!(initial_decision, EaReadinessDecision::Ready { .. }) {
+        crate::offline_mp::append_deploy_log(
+            "INFO",
+            "EaBoot",
+            &format!(
+                "EA App already ready (pids={:?}, lsx={}, auth={:?})",
+                initial.ea_desktop_pids, initial.lsx_port_ready, initial.session_auth_state
+            ),
+        );
+        return Ok(false);
+    }
+
+    let executables = discover_ea_app_executables();
+    let mut did_spawn_ea = false;
+
+    if !initial.is_ea_desktop_running() && !initial.is_any_ea_bootstrapper_running() {
+        let Some(launch_exe) = executables.preferred_launch_exe() else {
+            if platform == "Steam" {
+                return Ok(false);
+            }
+            return Err(
+                "未检测到 EA App（EALauncher.exe / EADesktop.exe），请先安装 EA App 后再启动战地风云 1 VR。"
+                    .to_string(),
+            );
+        };
+        on_status(
+            "ea_starting",
+            "未检测到 EA App，正在自动拉起 EA App 并等待就绪…",
+        );
+        spawn_ea_app_executable(launch_exe)?;
+        did_spawn_ea = true;
+    } else if matches!(initial_decision, EaReadinessDecision::WaitingForSessionAuth) {
+        on_status(
+            "ea_auth_wait",
+            "检测到 EA App 正在登录，正在等待自动登录与游戏授权库就绪（如弹出登录窗口请先登录）…",
+        );
+    } else {
+        on_status(
+            "ea_waiting",
+            "检测到 EA App 正在启动，正在等待本地授权服务就绪…",
+        );
+    }
+
+    let start = Instant::now();
+    let timeout = Duration::from_millis(EA_COLD_START_TIMEOUT_MS);
+    let poll_interval = Duration::from_millis(EA_COLD_START_POLL_INTERVAL_MS);
+    let mut desktop_fallback_tried = false;
+    let mut last_stage = if did_spawn_ea { "ea_starting" } else { "ea_waiting" };
+
+    while start.elapsed() < timeout {
+        std::thread::sleep(poll_interval);
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        let snap = probe_ea_app_readiness();
+
+        match evaluate_ea_cold_start_readiness(&snap, elapsed_ms, true) {
+            EaReadinessDecision::Ready { settle_ms } => {
+                crate::offline_mp::append_deploy_log(
+                    "INFO",
+                    "EaBoot",
+                    &format!(
+                        "EA App became ready in {}ms (pids={:?}, lsx={}, cef={}, auth={:?}, settle={}ms)",
+                        elapsed_ms,
+                        snap.ea_desktop_pids,
+                        snap.lsx_port_ready,
+                        snap.ea_cef_running,
+                        snap.session_auth_state,
+                        settle_ms
+                    ),
+                );
+                if settle_ms > 0 {
+                    on_status("ea_settling", "EA App 授权服务已就绪，正在完成启动前准备…");
+                    std::thread::sleep(Duration::from_millis(settle_ms));
+                }
+                return Ok(did_spawn_ea);
+            }
+            EaReadinessDecision::WaitingForLsxService => {
+                if last_stage != "ea_lsx_wait" {
+                    on_status(
+                        "ea_lsx_wait",
+                        "EA App 已启动，正在等待本地授权服务就绪（如弹出登录窗口请先登录）…",
+                    );
+                    last_stage = "ea_lsx_wait";
+                }
+            }
+            EaReadinessDecision::WaitingForSessionAuth => {
+                if last_stage != "ea_auth_wait" {
+                    on_status(
+                        "ea_auth_wait",
+                        "EA App 已启动，正在等待自动登录与游戏授权库加载完成（如弹出登录窗口请先登录）…",
+                    );
+                    last_stage = "ea_auth_wait";
+                }
+            }
+            EaReadinessDecision::RetryDesktopFallback => {
+                if !desktop_fallback_tried {
+                    desktop_fallback_tried = true;
+                    if let Some(desktop_exe) = executables.fallback_desktop_exe() {
+                        crate::offline_mp::append_deploy_log(
+                            "WARN",
+                            "EaBoot",
+                            &format!(
+                                "EALauncher/EALaunchHelper exited without EADesktop after {}ms; falling back to {}",
+                                elapsed_ms,
+                                desktop_exe.display()
+                            ),
+                        );
+                        on_status(
+                            "ea_retry_desktop",
+                            "正在直接拉起 EADesktop.exe 并等待服务就绪…",
+                        );
+                        last_stage = "ea_retry_desktop";
+                        let _ = spawn_ea_app_executable(desktop_exe);
+                        did_spawn_ea = true;
+                    }
+                }
+            }
+            EaReadinessDecision::WaitingForProcess => {}
+        }
+    }
+
+    let final_snap = probe_ea_app_readiness();
+    crate::offline_mp::append_deploy_log(
+        "ERROR",
+        "EaBoot",
+        &format!(
+            "EA App cold-start timed out after {}ms (pids={:?}, launcher={}, helper={}, cef={}, lsx={}, auth={:?})",
+            EA_COLD_START_TIMEOUT_MS,
+            final_snap.ea_desktop_pids,
+            final_snap.ea_launcher_running,
+            final_snap.ea_launch_helper_running,
+            final_snap.ea_cef_running,
+            final_snap.lsx_port_ready,
+            final_snap.session_auth_state
+        ),
+    );
+    if final_snap.is_ea_desktop_running() {
+        Err(
+            "EA App 已自动拉起，但等待自动登录或本地授权服务就绪超时（可能正在更新或等待登录/二次验证）。请在 EA App 窗口完成登录后重新点击启动。"
+                .to_string(),
+        )
+    } else {
+        Err(
+            "已尝试自动拉起 EA App，但超时未能检测到 EADesktop.exe 进程，请检查 EA App 安装是否完整或手动打开 EA App 后重试。"
+                .to_string(),
+        )
+    }
+}
+
 pub fn launch_vr_game_for_dir(
     game_dir: &Path,
     payload: Option<&PayloadPaths>,
     profsave_path: Option<&Path>,
 ) -> Result<String, String> {
+    launch_vr_game_for_dir_with_progress(game_dir, payload, profsave_path, |_, _| {})
+}
+
+pub fn launch_vr_game_for_dir_with_progress<F>(
+    game_dir: &Path,
+    payload: Option<&PayloadPaths>,
+    profsave_path: Option<&Path>,
+    mut on_status: F,
+) -> Result<String, String>
+where
+    F: FnMut(&str, &str),
+{
     let running = find_running_blocking_processes();
     if !running.is_empty() {
         return Ok(format!(
@@ -1229,8 +1570,10 @@ pub fn launch_vr_game_for_dir(
         let p = payload.ok_or_else(|| {
             "尚未安装 VR 模式，且启动器同目录缺少 mod/dxgi.dll 或 runtime/bf1.exe。".to_string()
         })?;
+        on_status("installing", "正在安装 VR 沙盒并配置 DirectX 11…");
         install_vr_mode_for_dir(game_dir, p, profsave_path)?;
     } else if mode == "VanillaOnline" {
+        on_status("mounting", "正在切换至 VR 沙盒并核验配置…");
         if let Some(p) = payload {
             install_vr_mode_for_dir(game_dir, p, profsave_path)?;
         } else {
@@ -1245,10 +1588,26 @@ pub fn launch_vr_game_for_dir(
         }
     }
 
+    let platform = detect_platform(game_dir);
+
+    // If Offline MP previously set HKLM Origin\ClientPath -> sdiagnhost.exe, restore it for normal bf1.exe
+    if crate::offline_mp::is_origin_client_path_bypassed(
+        crate::offline_mp::read_origin_client_path().as_deref(),
+    ) {
+        on_status(
+            "origin_restore",
+            "正在还原标准单人模式所需的 EA App 客户端注册表路径…",
+        );
+        let _ = crate::offline_mp::restore_origin_client_path_if_bypassed_best_effort(true);
+    }
+
+    let ea_auto_started = ensure_ea_app_running_and_ready(&platform, &mut on_status)?;
+
+    // Disarm EA App IGO shared memory AFTER EA App is running and ready so IGO64.dll exits cleanly.
     let _ = disarm_ea_igo_shared_memory_best_effort();
 
-    let platform = detect_platform(game_dir);
     if platform == "Steam" {
+        on_status("launching_game", "EA App 已就绪，正在通过 Steam 启动战地风云 1 VR…");
         Command::new("cmd")
             .args([
                 "/C",
@@ -1259,17 +1618,26 @@ pub fn launch_vr_game_for_dir(
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| format!("通过 Steam 启动战地风云 1 失败: {e}"))?;
-        Ok("已通过 Steam 启动战地风云 1 VR，请佩戴头显等待游戏加载。".to_string())
+        if ea_auto_started {
+            Ok("已自动拉起 EA App 并通过 Steam 启动战地风云 1 VR，请佩戴头显等待游戏加载。".to_string())
+        } else {
+            Ok("已通过 Steam 启动战地风云 1 VR，请佩戴头显等待游戏加载。".to_string())
+        }
     } else {
         let exe_path = game_dir.join("bf1.exe");
         if !exe_path.is_file() {
             return Err(format!("未找到游戏主程序 {}", exe_path.display()));
         }
+        on_status("launching_game", "EA App 已就绪，正在启动战地风云 1 VR…");
         Command::new(&exe_path)
             .current_dir(game_dir)
             .spawn()
             .map_err(|e| format!("启动 {} 失败: {e}", exe_path.display()))?;
-        Ok("已启动战地风云 1 VR（EA App），请佩戴头显等待游戏加载。".to_string())
+        if ea_auto_started {
+            Ok("已自动拉起 EA App 并启动战地风云 1 VR，请佩戴头显等待游戏加载。".to_string())
+        } else {
+            Ok("已启动战地风云 1 VR（EA App），请佩戴头显等待游戏加载。".to_string())
+        }
     }
 }
 
@@ -1716,5 +2084,136 @@ GstAudio.Volume 0.800000\r\n";
 
         let _ = hkcu.delete_subkey_all(&test_subkey);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ea_cold_start_readiness_state_machine_handles_warm_cold_and_fallback_paths() {
+        // 1. Warm path: EADesktop already running, listening on LSX 3216, authenticated -> instant Ready (0ms)
+        let warm = EaAppReadinessSnapshot {
+            ea_desktop_pids: vec![1234],
+            ea_launcher_running: false,
+            ea_launch_helper_running: false,
+            ea_cef_running: true,
+            lsx_port_ready: true,
+            any_ea_desktop_listener_ready: true,
+            session_auth_state: EaSessionAuthState::Authenticated,
+        };
+        assert_eq!(
+            evaluate_ea_cold_start_readiness(&warm, 0, false),
+            EaReadinessDecision::Ready { settle_ms: 0 }
+        );
+
+        // 1b. Warm path: EADesktop open on login screen (AwaitingAuth) -> must wait instead of firing early!
+        let warm_login = EaAppReadinessSnapshot {
+            session_auth_state: EaSessionAuthState::AwaitingAuth,
+            ..warm.clone()
+        };
+        assert_eq!(
+            evaluate_ea_cold_start_readiness(&warm_login, 0, false),
+            EaReadinessDecision::WaitingForSessionAuth
+        );
+
+        // 2. Cold start: EALauncher exited in 10ms, EALaunchHelper is still running -> WaitingForProcess (no premature fallback!)
+        let helper_bootstrapping = EaAppReadinessSnapshot {
+            ea_desktop_pids: vec![],
+            ea_launcher_running: false,
+            ea_launch_helper_running: true,
+            ea_cef_running: false,
+            lsx_port_ready: false,
+            any_ea_desktop_listener_ready: false,
+            session_auth_state: EaSessionAuthState::Unknown,
+        };
+        assert_eq!(
+            evaluate_ea_cold_start_readiness(&helper_bootstrapping, 8_000, true),
+            EaReadinessDecision::WaitingForProcess
+        );
+
+        // 3. Cold start: BOTH EALauncher and EALaunchHelper exited without EADesktop after 2.5s -> fast RetryDesktopFallback!
+        let stalled = EaAppReadinessSnapshot::default();
+        assert_eq!(
+            evaluate_ea_cold_start_readiness(&stalled, 1_500, true),
+            EaReadinessDecision::WaitingForProcess
+        );
+        assert_eq!(
+            evaluate_ea_cold_start_readiness(&stalled, EA_COLD_START_FALLBACK_RETRY_MS, true),
+            EaReadinessDecision::RetryDesktopFallback
+        );
+
+        // 4. Cold start: EADesktop running without LSX yet -> WaitingForLsxService
+        let lsx_wait = EaAppReadinessSnapshot {
+            ea_desktop_pids: vec![5678],
+            ea_launcher_running: false,
+            ea_launch_helper_running: false,
+            ea_cef_running: true,
+            lsx_port_ready: false,
+            any_ea_desktop_listener_ready: false,
+            session_auth_state: EaSessionAuthState::AwaitingAuth,
+        };
+        assert_eq!(
+            evaluate_ea_cold_start_readiness(&lsx_wait, 25_000, true),
+            EaReadinessDecision::WaitingForLsxService
+        );
+
+        // 5. Cold start: LSX 3216 bound early while still in awaitingAuthentication -> WaitingForSessionAuth (prevents "Entitlement not found"!)
+        let auth_wait = EaAppReadinessSnapshot {
+            ea_desktop_pids: vec![5678],
+            ea_launcher_running: false,
+            ea_launch_helper_running: false,
+            ea_cef_running: true,
+            lsx_port_ready: true,
+            any_ea_desktop_listener_ready: true,
+            session_auth_state: EaSessionAuthState::AwaitingAuth,
+        };
+        assert_eq!(
+            evaluate_ea_cold_start_readiness(&auth_wait, 12_000, true),
+            EaReadinessDecision::WaitingForSessionAuth
+        );
+
+        // 6. Cold start: EADesktop + LSX 3216 + Authenticated -> Ready with settle grace
+        let cold_ready = EaAppReadinessSnapshot {
+            session_auth_state: EaSessionAuthState::Authenticated,
+            ..auth_wait.clone()
+        };
+        assert_eq!(
+            evaluate_ea_cold_start_readiness(&cold_ready, 3_500, true),
+            EaReadinessDecision::Ready {
+                settle_ms: EA_COLD_START_SETTLE_MS
+            }
+        );
+
+        // 7. Safe fallback when EADesktop.log is unavailable (Unknown): waits >= 5s with CEF + LSX, then Ready
+        let unknown_log = EaAppReadinessSnapshot {
+            session_auth_state: EaSessionAuthState::Unknown,
+            ..auth_wait.clone()
+        };
+        assert_eq!(
+            evaluate_ea_cold_start_readiness(&unknown_log, 2_000, true),
+            EaReadinessDecision::WaitingForSessionAuth
+        );
+        assert_eq!(
+            evaluate_ea_cold_start_readiness(&unknown_log, EA_COLD_START_UNKNOWN_AUTH_MIN_MS, true),
+            EaReadinessDecision::Ready { settle_ms: 2_500 }
+        );
+
+        // 8. Future-proof alt-port fallback: EADesktop + CEF + non-3216 listener + Authenticated after 15s -> Ready
+        let alt_port = EaAppReadinessSnapshot {
+            ea_desktop_pids: vec![5678],
+            ea_launcher_running: false,
+            ea_launch_helper_running: false,
+            ea_cef_running: true,
+            lsx_port_ready: false,
+            any_ea_desktop_listener_ready: true,
+            session_auth_state: EaSessionAuthState::Authenticated,
+        };
+        assert_eq!(
+            evaluate_ea_cold_start_readiness(&alt_port, 10_000, true),
+            EaReadinessDecision::WaitingForLsxService
+        );
+        assert_eq!(
+            evaluate_ea_cold_start_readiness(&alt_port, EA_COLD_START_ALT_PORT_FALLBACK_MS, true),
+            EaReadinessDecision::Ready {
+                settle_ms: EA_COLD_START_SETTLE_MS
+            }
+        );
     }
 }
