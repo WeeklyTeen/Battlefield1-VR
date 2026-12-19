@@ -532,6 +532,7 @@ bool VRConfigStore::Initialize(const std::wstring& iniPath) {
        << "[VRConfig] Loaded config: vignette=" << (m_config.enableComfortVignette ? "on" : "off")
        << " (" << m_config.comfortVignetteInnerRadius << ".." << m_config.comfortVignetteOuterRadius << ")"
        << " reticle3D=" << (m_config.enableDynamic3DReticle ? "on" : "off")
+       << " immersive=" << (m_config.immersiveMode ? "on" : "off")
        << " resScale=" << m_config.resolutionScale
        << " snapDeg=" << m_config.snapTurnDegrees
        << " haptics=" << m_config.hapticsStrength
@@ -582,7 +583,12 @@ bool VRConfigStore::PollHotReload(double minIntervalSeconds) {
 
     m_config = reloaded;
     m_lastWriteTime = currentWriteTime;
-    bf1vr::Log("[VRConfig] Hot-reloaded bf1vr.ini after disk change.");
+    std::ostringstream ss;
+    ss << "[VRConfig] Hot-reloaded bf1vr.ini after disk change: reticle3D="
+       << (m_config.enableDynamic3DReticle ? "on" : "off")
+       << " immersive=" << (m_config.immersiveMode ? "on" : "off")
+       << " vignette=" << (m_config.enableComfortVignette ? "on" : "off");
+    bf1vr::Log(ss.str());
     return true;
 }
 

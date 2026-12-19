@@ -1548,6 +1548,37 @@ pub fn launch_vr_game_for_dir(
     launch_vr_game_for_dir_with_progress(game_dir, payload, profsave_path, |_, _| {})
 }
 
+pub fn sync_vr_mod_dxgi_if_outdated(
+    sandbox_dir: &Path,
+    payload: Option<&PayloadPaths>,
+) -> Result<bool, String> {
+    let Some(p) = payload else {
+        return Ok(false);
+    };
+    if !p.mod_dxgi.is_file() {
+        return Ok(false);
+    }
+    let dst = sandbox_dir.join("dxgi.dll");
+    if dst.is_file() {
+        let src_len = fs::metadata(&p.mod_dxgi)
+            .map_err(|e| format!("读取模组源文件信息失败 {}: {e}", p.mod_dxgi.display()))?
+            .len();
+        let dst_len = fs::metadata(&dst)
+            .map_err(|e| format!("读取沙盒 dxgi.dll 信息失败 {}: {e}", dst.display()))?
+            .len();
+        if src_len == dst_len {
+            let src_sha = compute_file_sha256_upper(&p.mod_dxgi)?;
+            let dst_sha = compute_file_sha256_upper(&dst)?;
+            if src_sha == dst_sha {
+                return Ok(false);
+            }
+        }
+    }
+    fs::copy(&p.mod_dxgi, &dst)
+        .map_err(|e| format!("同步最新 mod/dxgi.dll 至 {} 失败: {e}", dst.display()))?;
+    Ok(true)
+}
+
 pub fn launch_vr_game_for_dir_with_progress<F>(
     game_dir: &Path,
     payload: Option<&PayloadPaths>,
@@ -1584,6 +1615,9 @@ where
             let _ = enforce_profsave_dx11(p)?;
         }
         if let Some(vr_sandbox) = resolve_active_vr_sandbox_dir(game_dir) {
+            if sync_vr_mod_dxgi_if_outdated(&vr_sandbox, payload)? {
+                on_status("updating_mod", "检测到新版模组，已自动同步最新 dxgi.dll…");
+            }
             let _ = register_vr_sandbox_dgpu_preference(&vr_sandbox);
         }
     }
@@ -2215,5 +2249,58 @@ GstAudio.Volume 0.800000\r\n";
                 settle_ms: EA_COLD_START_SETTLE_MS
             }
         );
+    }
+
+    #[test]
+    fn sync_vr_mod_dxgi_updates_stale_and_skips_identical() {
+        let root = std::env::temp_dir().join(format!(
+            "bf1vr_sync_dxgi_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mod_dir = root.join("mod");
+        let rt_dir = root.join("runtime");
+        let sandbox = root.join("sandbox");
+        fs::create_dir_all(&mod_dir).unwrap();
+        fs::create_dir_all(&rt_dir).unwrap();
+        fs::create_dir_all(&sandbox).unwrap();
+
+        let src_dxgi = mod_dir.join("dxgi.dll");
+        fs::write(&src_dxgi, b"NEW_DLL_1234").unwrap();
+        let rt_exe = rt_dir.join("bf1.exe");
+        fs::write(&rt_exe, b"EXE").unwrap();
+
+        let payload = PayloadPaths {
+            mod_dir: mod_dir.clone(),
+            mod_dxgi: src_dxgi.clone(),
+            mod_ini: None,
+            runtime_dir: rt_dir,
+            runtime_bf1_exe: rt_exe,
+        };
+
+        // 1. None payload -> no-op
+        assert_eq!(sync_vr_mod_dxgi_if_outdated(&sandbox, None).unwrap(), false);
+
+        // 2. Missing destination -> copies and returns true
+        assert_eq!(sync_vr_mod_dxgi_if_outdated(&sandbox, Some(&payload)).unwrap(), true);
+        assert_eq!(fs::read(sandbox.join("dxgi.dll")).unwrap(), b"NEW_DLL_1234");
+
+        // 3. Identical destination -> skips and returns false
+        assert_eq!(sync_vr_mod_dxgi_if_outdated(&sandbox, Some(&payload)).unwrap(), false);
+
+        // 4. Same-size stale destination -> detects SHA-256 mismatch and updates
+        fs::write(sandbox.join("dxgi.dll"), b"OLD_DLL_9999").unwrap();
+        assert_eq!(sync_vr_mod_dxgi_if_outdated(&sandbox, Some(&payload)).unwrap(), true);
+        assert_eq!(fs::read(sandbox.join("dxgi.dll")).unwrap(), b"NEW_DLL_1234");
+
+        // 5. Different-size stale destination -> updates
+        fs::write(sandbox.join("dxgi.dll"), b"OLD").unwrap();
+        assert_eq!(sync_vr_mod_dxgi_if_outdated(&sandbox, Some(&payload)).unwrap(), true);
+        assert_eq!(fs::read(sandbox.join("dxgi.dll")).unwrap(), b"NEW_DLL_1234");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

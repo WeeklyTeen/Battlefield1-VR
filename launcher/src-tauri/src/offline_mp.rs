@@ -2153,8 +2153,17 @@ fn ensure_vr_sandbox_ready_for_offline(game_dir: &Path) -> Result<PathBuf, Strin
         let _ = enforce_profsave_dx11(p)?;
     }
 
-    resolve_active_vr_sandbox_dir(game_dir)
-        .ok_or_else(|| "无法定位隔离的 VR 沙盒目录（已阻止向原版联机目录写入），请先在「启动」页安装 VR 模式。".to_string())
+    let sandbox = resolve_active_vr_sandbox_dir(game_dir)
+        .ok_or_else(|| "无法定位隔离的 VR 沙盒目录（已阻止向原版联机目录写入），请先在「启动」页安装 VR 模式。".to_string())?;
+    let payload = discover_payload_paths();
+    if crate::installer::sync_vr_mod_dxgi_if_outdated(&sandbox, payload.as_ref())? {
+        append_deploy_log(
+            "INFO",
+            "Sandbox",
+            &format!("Auto-synced updated mod/dxgi.dll into {}", sandbox.display()),
+        );
+    }
+    Ok(sandbox)
 }
 
 pub fn extract_zip_archive(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {

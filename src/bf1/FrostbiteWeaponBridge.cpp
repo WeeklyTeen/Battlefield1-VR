@@ -10995,6 +10995,7 @@ void ApplyUiDrawEnableZeroLocked() noexcept {
     if (uiSettings == 0 || !IsSafeHeapWriteTarget(uiSettings + kOffUISettingsDrawEnable, 1)) {
         return;
     }
+    const bool wasZeroed = g_selectiveHud.uiDrawEnableZeroed;
     if (!g_selectiveHud.uiDrawEnableZeroed || g_selectiveHud.uiSettingsAddr != uiSettings) {
         uint8_t curByte = 1;
         if (SafeReadMem(uiSettings + kOffUISettingsDrawEnable, &curByte, 1)) {
@@ -11004,8 +11005,14 @@ void ApplyUiDrawEnableZeroLocked() noexcept {
         }
         g_selectiveHud.uiSettingsAddr = uiSettings;
     }
-    SafeWriteByte(uiSettings + kOffUISettingsDrawEnable, 0u);
-    g_selectiveHud.uiDrawEnableZeroed = true;
+    if (SafeWriteByte(uiSettings + kOffUISettingsDrawEnable, 0u)) {
+        g_selectiveHud.uiDrawEnableZeroed = true;
+        if (!wasZeroed) {
+            try {
+                bf1vr::Log("[WeaponBridge HUD] Immersive mode active: UISettings::DrawEnable (+0x48) -> 0");
+            } catch (...) {}
+        }
+    }
 }
 
 void RestoreUiDrawEnableLocked() noexcept {
@@ -11024,6 +11031,9 @@ void RestoreUiDrawEnableLocked() noexcept {
     }
     g_selectiveHud.uiDrawEnableZeroed = false;
     g_selectiveHud.uiSettingsAddr = 0;
+    try {
+        bf1vr::Log("[WeaponBridge HUD] Immersive mode restored: UISettings::DrawEnable (+0x48) -> 1");
+    } catch (...) {}
 }
 
 } // namespace
