@@ -163,9 +163,21 @@ SmoothedVehicleAttitudeState g_smoothedVehicleAttitude{};
 int64_t g_lastFrameDtQpc = 0;
 bool g_prevCustomOpticalActive[2]{ false, false };
 bool g_prevMortarShellCamHook = false;
+uintptr_t g_prevCavalryEntryPtr = 0;
+DirectX::XMFLOAT3 g_prevCavalryAnchorPos{ 0.0f, 0.0f, 0.0f };
+bool g_hasPrevCavalryAnchorPos = false;
+float g_smoothedCavalryVignette = 0.0f;
 
-// Wave 4: 固定三脚架机枪中立眼位锚点（防止无阻尼机枪枪管大幅摆动时带动 VR 头部沿炮尾弧线侧滑致晕）
+void ResetCavalryVignetteState() noexcept {
+    g_prevCavalryEntryPtr = 0;
+    g_prevCavalryAnchorPos = { 0.0f, 0.0f, 0.0f };
+    g_hasPrevCavalryAnchorPos = false;
+    g_smoothedCavalryVignette = 0.0f;
+}
+
+// Wave 4 / 16.2: 固定三脚架机枪中立眼位锚点 & 360° 固定防空炮水平公转+垂直锁高锚点
 bool g_stationarySeatAnchored = false;
+uintptr_t g_stationarySeatEntryPtr = 0;
 DirectX::XMFLOAT3 g_stationarySeatBasePos{ 0.0f, 0.0f, 0.0f };
 DirectX::XMFLOAT3 g_stationarySeatMountAnchor{ 0.0f, 0.0f, 0.0f };
 
@@ -176,7 +188,9 @@ DirectX::XMFLOAT3 ResolveMountedCameraBasePos(
     bool isStationaryMount,
     bool isDampedWeapon,
     bool hasMountHullTransform,
-    const DirectX::XMFLOAT3& mountAnchorWorldPos) noexcept
+    const DirectX::XMFLOAT3& mountAnchorWorldPos,
+    bool isFull360RotatingTurret = false,
+    uintptr_t mountedEntryPtr = 0) noexcept
 {
     const bool lockStationaryPivot =
         (camKind == ActiveCameraKind::VehicleOrTurret3D) &&
@@ -187,23 +201,38 @@ DirectX::XMFLOAT3 ResolveMountedCameraBasePos(
 
     if (!lockStationaryPivot) {
         g_stationarySeatAnchored = false;
+        g_stationarySeatEntryPtr = 0;
         return incomingEyePos;
     }
 
-    if (!g_stationarySeatAnchored) {
+    const bool entryChanged =
+        (mountedEntryPtr != 0 && g_stationarySeatEntryPtr != 0 && mountedEntryPtr != g_stationarySeatEntryPtr);
+    if (!g_stationarySeatAnchored || entryChanged) {
         g_stationarySeatBasePos     = incomingEyePos;
         g_stationarySeatMountAnchor = mountAnchorWorldPos;
+        g_stationarySeatEntryPtr    = mountedEntryPtr;
         g_stationarySeatAnchored    = true;
         return g_stationarySeatBasePos;
     }
+    if (mountedEntryPtr != 0) {
+        g_stationarySeatEntryPtr = mountedEntryPtr;
+    }
 
-    // 若炮座整体移动 > 0.25m（如切换至另一挺重机枪），立即重新锁存新炮座中立眼位
+    // 若炮座切换（无 entryPtr 时的跨阵地距离兜底：受限三脚架 >0.25m，360° 防空炮公转桶椅 >1.80m），重新锁存新炮座中立眼位
+    const float relatchDist = isFull360RotatingTurret ? 1.80f : 0.25f;
     const float dx = mountAnchorWorldPos.x - g_stationarySeatMountAnchor.x;
     const float dy = mountAnchorWorldPos.y - g_stationarySeatMountAnchor.y;
     const float dz = mountAnchorWorldPos.z - g_stationarySeatMountAnchor.z;
-    if ((dx * dx + dy * dy + dz * dz) > 0.25f * 0.25f) {
+    if (mountedEntryPtr == 0 && (dx * dx + dy * dy + dz * dz) > relatchDist * relatchDist) {
         g_stationarySeatBasePos     = incomingEyePos;
         g_stationarySeatMountAnchor = mountAnchorWorldPos;
+    }
+
+    if (isFull360RotatingTurret) {
+        // Wave 16.2: 360° 固定防空炮/立柱机枪 (GBR_QF1 / *_360)：
+        // 水平面 (X, Z) 跟随旋转炮椅公转，使玩家始终正对环瞄照门并保持双手可见；
+        // 垂直高度 Y 100% 锁定在入座水平高度 g_stationarySeatBasePos.y，彻底消除垂直俯仰瞄准时的视角上下浮动！
+        return DirectX::XMFLOAT3(incomingEyePos.x, g_stationarySeatBasePos.y, incomingEyePos.z);
     }
     return g_stationarySeatBasePos;
 }
@@ -1264,6 +1293,7 @@ void __fastcall Hooked_GameRenderer_PrepareViews(
         g_prevCustomOpticalActive[0] = false;
         g_prevCustomOpticalActive[1] = false;
         g_prevMortarShellCamHook = false;
+        ResetCavalryVignetteState();
         g_decoupledRigYaw.Reset();
         g_smoothedVehicleAttitude.Reset();
         g_stationarySeatAnchored = false;
@@ -1380,7 +1410,9 @@ void __fastcall Hooked_GameRenderer_PrepareViews(
             prevWbState.isStationaryMount,
             prevWbState.isMountedWeaponDamped,
             prevWbState.hasMountHullTransform,
-            prevWbState.mountAnchorWorldPos);
+            prevWbState.mountAnchorWorldPos,
+            prevWbState.isFull360RotatingTurret,
+            prevWbState.mountedEntryPtr);
         g_tickStereo.baseYaw = g_decoupledRigYaw.UpdateForCamera(
             readiness.cameraKind,
             prevWbState.localSoldierPtr,
@@ -1432,6 +1464,7 @@ void __fastcall Hooked_GameRenderer_PrepareViews(
         wbIn.isRightHandTracked       = tickSnap.isRightHandTracked;
         wbIn.isLeftHandTracked        = tickSnap.isLeftHandTracked;
         wbIn.allowVanillaHudPeek      = tickSnap.allowVanillaHudPeek;
+        wbIn.immersiveMode            = tickSnap.immersiveMode;
         wbIn.isPhysicalCrouching      = tickSnap.isPhysicalCrouching;
         wbIn.hide1pTorsoMesh          = tickSnap.hide1pTorsoMesh;
         wbIn.enable1pArmIk            = tickSnap.enable1pArmIk;
@@ -1454,6 +1487,7 @@ void __fastcall Hooked_GameRenderer_PrepareViews(
         wbIn.airshipDownwardBombSightActive = tickSnap.airshipDownwardBombSightActive;
         wbIn.aircraftDownwardBombSightActive = tickSnap.aircraftDownwardBombSightActive;
         wbIn.cavalrySprintHeld        = tickSnap.cavalrySprintHeld;
+        wbIn.cavalryLanceChargeActive = tickSnap.cavalryLanceChargeActive;
         wbIn.seatRigSnapTurnYawRad    = tickSnap.snapTurnYaw;
         wbIn.requestedVehicleSlot     = tickSnap.requestedVehicleSlot;
         wbIn.liveLocalEyeHeightMeters = liveLocalEyeHeight;
@@ -1462,6 +1496,27 @@ void __fastcall Hooked_GameRenderer_PrepareViews(
             baseTrans._42 - liveLocalEyeHeight,
             baseTrans._43);
         wbIn.frameTickCounter         = ++g_weaponBridgeTickCounter;
+
+        const DirectX::XMFLOAT3 recenterOriginF(
+            tickSnap.recenterStagePos.x,
+            tickSnap.recenterStagePos.y,
+            tickSnap.recenterStagePos.z);
+        wbIn.hasRigLocalHandPoses = true;
+        wbIn.rightHandRigLocalPos = FrostbiteWeaponBridge::TransformStagePointToSeatedRigLocal(
+            DirectX::XMFLOAT3(
+                tickSnap.rightHandStagePose.position.x,
+                tickSnap.rightHandStagePose.position.y,
+                tickSnap.rightHandStagePose.position.z),
+            recenterOriginF,
+            tickSnap.recenterHeadYaw);
+        wbIn.leftHandRigLocalPos = FrostbiteWeaponBridge::TransformStagePointToSeatedRigLocal(
+            DirectX::XMFLOAT3(
+                tickSnap.leftHandStagePose.position.x,
+                tickSnap.leftHandStagePose.position.y,
+                tickSnap.leftHandStagePose.position.z),
+            recenterOriginF,
+            tickSnap.recenterHeadYaw);
+        wbIn.recenterEpoch = tickSnap.recenterEpoch;
 
         XMStoreFloat4x4(&wbIn.hmdWorldMatrix, hmdWorld);
         XMStoreFloat4x4(&wbIn.rightHandWorldMatrix, rightWorld);
@@ -1509,6 +1564,7 @@ void __fastcall Hooked_GameRenderer_PrepareViews(
             g_tickStereo.cabinHeadClampRadiusMeters = inVehicleCabinCur ? kVehicleCabinHeadClampRadiusMeters : 0.0f;
         }
         if (wbOut.inDeployedMortar || wbOut.inMortarShellCamera) {
+            ResetCavalryVignetteState();
             g_tickStereo.useFullVehicleAttitude = false;
             g_smoothedVehicleAttitude.Reset();
             g_tickStereo.snap.vehicleDynamicRollVignetteStrength = 0.0f;
@@ -1529,6 +1585,7 @@ void __fastcall Hooked_GameRenderer_PrepareViews(
         } else if (wbOut.isWarPigeon3P) {
             // Wave 13: 3P War Pigeon keeps vanilla 3P chase camera position, horizon-leveled yaw, gentle comfort vignette, zero cockpit clamp
             g_prevMortarShellCamHook = false;
+            ResetCavalryVignetteState();
             g_stationarySeatAnchored = false;
             g_tickStereo.useFullVehicleAttitude = false;
             g_smoothedVehicleAttitude.Reset();
@@ -1537,8 +1594,8 @@ void __fastcall Hooked_GameRenderer_PrepareViews(
             g_tickStereo.snap.requiresComfortVignette = true;
             g_tickStereo.snap.vehicleDynamicRollVignetteStrength = 0.0f;
         } else if (wbOut.inCavalryRider && wbOut.hasMountHullTransform) {
-            // Wave 13: D5 1P Cavalry Saddle — replace 3P horse chase camera with anti-bobbing 1P saddle eye anchor,
-            // strictly horizon-leveled + Wave 12.2 ~0.22s (4.5 Hz, <=12 deg lag) damped horse-body yaw follow + fast-turn vignette!
+            // Wave 13 / 15: D5 1P Cavalry Saddle — replace 3P horse chase camera with live head-bone-bound & local-bob-damped 1P saddle eye anchor,
+            // strictly horizon-leveled + ~0.22s damped horse-body yaw follow + dynamic on-demand gallop/slope/turn comfort vignette!
             g_prevMortarShellCamHook = false;
             g_stationarySeatAnchored = false;
             g_tickStereo.basePos = wbOut.mountAnchorWorldPos;
@@ -1559,13 +1616,42 @@ void __fastcall Hooked_GameRenderer_PrepareViews(
                 true,
                 true,
                 dampedHorseYaw);
+
+            const float safeDt = (std::isfinite(tickDt) && tickDt > 0.0f)
+                ? std::clamp(tickDt, 0.001f, 0.10f)
+                : 0.0111f;
+            float horizSpeedMps = 0.0f;
+            float absVertSpeedMps = 0.0f;
+            if (!g_hasPrevCavalryAnchorPos || g_prevCavalryEntryPtr != wbOut.mountedEntryPtr) {
+                g_smoothedCavalryVignette = 0.0f;
+            } else {
+                const float dx = wbOut.mountAnchorWorldPos.x - g_prevCavalryAnchorPos.x;
+                const float dy = wbOut.mountAnchorWorldPos.y - g_prevCavalryAnchorPos.y;
+                const float dz = wbOut.mountAnchorWorldPos.z - g_prevCavalryAnchorPos.z;
+                const float distSq = dx * dx + dy * dy + dz * dz;
+                const float maxStep = 25.0f * safeDt;
+                if (std::isfinite(distSq) && distSq <= maxStep * maxStep) {
+                    horizSpeedMps   = std::hypot(dx, dz) / safeDt;
+                    absVertSpeedMps = std::fabs(dy) / safeDt;
+                }
+            }
+            g_prevCavalryEntryPtr    = wbOut.mountedEntryPtr;
+            g_prevCavalryAnchorPos   = wbOut.mountAnchorWorldPos;
+            g_hasPrevCavalryAnchorPos = true;
+
             g_tickStereo.snap.vehicleDynamicRollVignetteStrength =
-                ComputeVehicleRollComfortVignette(
-                    0.0f,
-                    0.0f,
-                    g_smoothedVehicleAttitude.lastYawRateRadPerSec);
+                ComputeCavalryMotionComfortVignette(
+                    wbIn.cavalrySprintHeld,
+                    horizSpeedMps,
+                    absVertSpeedMps,
+                    std::fabs(wbOut.vehicleHullPitchRad),
+                    std::fabs(g_smoothedVehicleAttitude.lastYawRateRadPerSec),
+                    tickDt,
+                    g_smoothedCavalryVignette,
+                    wbIn.cavalryLanceChargeActive);
         } else {
             g_prevMortarShellCamHook = false;
+            ResetCavalryVignetteState();
             const bool curInVehicleOrMount =
                 wbOut.inMountedWeapon ||
                 wbOut.inVehicleDriver ||
@@ -1577,8 +1663,19 @@ void __fastcall Hooked_GameRenderer_PrepareViews(
                 !wbOut.isStationaryMount &&
                 wbOut.hasVehicleFullAttitude;
 
+            const bool isHandDriven360Pintle =
+                (wbOut.seatArchetype == VehicleSeatArchetype::W1_OpenPintle) &&
+                wbOut.isFull360RotatingTurret;
+            const float attitudeSmoothHz = isHandDriven360Pintle
+                ? 28.0f
+                : SmoothedVehicleAttitudeState::kDefaultSmoothHz;
+            const float attitudeYawSmoothHz = isHandDriven360Pintle
+                ? 36.0f
+                : SmoothedVehicleAttitudeState::kDefaultYawSmoothHz;
+
             if (useSmoothed3DAttitude) {
                 g_stationarySeatAnchored = false;
+                g_stationarySeatEntryPtr = 0;
                 g_tickStereo.basePos = (wbOut.overrideVehicleEyeWorldPos && wbOut.hasMountHullTransform)
                     ? wbOut.mountAnchorWorldPos
                     : incomingEyePos;
@@ -1588,8 +1685,8 @@ void __fastcall Hooked_GameRenderer_PrepareViews(
                     wbOut.mountedEntryPtr,
                     tickSnap.recenterEpoch,
                     tickDt,
-                    SmoothedVehicleAttitudeState::kDefaultSmoothHz,
-                    SmoothedVehicleAttitudeState::kDefaultYawSmoothHz,
+                    attitudeSmoothHz,
+                    attitudeYawSmoothHz,
                     /*isFull3DAirframe=*/wbOut.inFixedWingAirframe);
                 g_tickStereo.useFullVehicleAttitude = true;
                 g_tickStereo.baseYaw = SmoothedVehicleAttitudeState::ExtractHorizontalYawFromRotation(
@@ -1630,14 +1727,18 @@ void __fastcall Hooked_GameRenderer_PrepareViews(
                         wbOut.isStationaryMount,
                         wbOut.isMountedWeaponDamped,
                         wbOut.hasMountHullTransform,
-                        wbOut.mountAnchorWorldPos);
+                        wbOut.mountAnchorWorldPos,
+                        wbOut.isFull360RotatingTurret,
+                        wbOut.mountedEntryPtr);
                     if (useMobileFallbackYawDamp) {
                         const DirectX::XMFLOAT4X4 dampedFallbackRot = g_smoothedVehicleAttitude.Update(
                             wbOut.mountBaseWorldMatrix,
                             false,
                             wbOut.mountedEntryPtr,
                             tickSnap.recenterEpoch,
-                            tickDt);
+                            tickDt,
+                            attitudeSmoothHz,
+                            attitudeYawSmoothHz);
                         const float dampedYaw = SmoothedVehicleAttitudeState::ExtractHorizontalYawFromRotation(
                             DirectX::XMLoadFloat4x4(&dampedFallbackRot));
                         g_tickStereo.baseYaw = g_decoupledRigYaw.UpdateForCamera(
@@ -1758,58 +1859,46 @@ void __fastcall Hooked_GameRenderer_PrepareViews(
                 5.0f,
                 55.0f);
             const float vehicleMag = std::clamp(55.0f / vanillaFovDeg, 1.0f, 12.0f);
+            // Wave 17: 直接使用 DICE 原始标定 FOV 渲染 RenderView，确保 3D 原版光学分划/投弹镜网格与画面透视 1:1 严丝合缝！
+            const float vanillaHalfFovRad = std::clamp(0.5f * vanillaFovDeg * (DirectX::XM_PI / 180.0f), 0.025f, 0.70f);
 
-            float eyeHalfRad = kVehicleCircularScopeHalfAngleRad;
+            float eyeHalfRad = 0.52f;
             switch (sightShape) {
             case VehicleOpticalSightShape::RectangularVisorSlit:
-                eyeHalfRad = kVehicleVisorSlitHalfAngleRad;
+                eyeHalfRad = 0.62f;
                 break;
             case VehicleOpticalSightShape::DualTubeBinocular:
-                eyeHalfRad = kPeriscopeEyepieceHalfAngleRad;
+                eyeHalfRad = 0.66f;
                 break;
             case VehicleOpticalSightShape::DownwardBombSight:
-                eyeHalfRad = kVehicleBombSightHalfAngleRad;
+                eyeHalfRad = 0.52f;
                 break;
             case VehicleOpticalSightShape::CircularTelescopic:
             default:
-                eyeHalfRad = kVehicleCircularScopeHalfAngleRad;
+                eyeHalfRad = 0.52f;
                 break;
             }
 
-            if (sightShape == VehicleOpticalSightShape::DownwardBombSight) {
-                const XMFLOAT4X4& refMat = wbOut.hasVehicleFullAttitude ? wbOut.mountBaseWorldMatrix : baseTrans;
-                const XMFLOAT3 airshipFwd(-refMat._31, 0.0f, -refMat._33);
-                const XMFLOAT3 rawBombEyePos = (tickSnap.aircraftDownwardBombSightActive && wbOut.hasBombSightEyeWorldPos)
-                    ? wbOut.bombSightEyeWorldPos
-                    : incomingEyePos;
-                const bool isBellyCam = tickSnap.aircraftDownwardBombSightActive && wbOut.isAircraftBellyBombCamActive;
-                const XMFLOAT3 bombEyePos = ComputeUnobstructedBombSightEyeWorldPos(
-                    rawBombEyePos,
-                    refMat,
-                    wbOut.hasVehicleFullAttitude,
-                    isBellyCam);
-                g_tickStereo.customOpticalWorldMat[0] =
-                    BuildDownwardBombSightCameraMatrix(bombEyePos, airshipFwd, -0.032f);
-                g_tickStereo.customOpticalWorldMat[1] =
-                    BuildDownwardBombSightCameraMatrix(bombEyePos, airshipFwd, +0.032f);
-            } else if (wbOut.inFixedWingPilot) {
-                // Wave 13: D4 forward circular Aldis gunsight aligned with the live airframe forward/muzzle axis & up vector
-                // so banked turns and steep dogfight climbs track cleanly with zero horizon-up zenith flip!
-                const XMFLOAT4X4& refMat = wbOut.hasVehicleFullAttitude ? wbOut.mountBaseWorldMatrix : baseTrans;
-                const XMFLOAT3 mDir = wbOut.muzzleDirectionWorld;
-                const float mLenSq = mDir.x * mDir.x + mDir.y * mDir.y + mDir.z * mDir.z;
-                const bool hasValidMuzzleDir =
-                    wbOut.validWeapon &&
-                    std::isfinite(mDir.x) && std::isfinite(mDir.y) && std::isfinite(mDir.z) &&
-                    (mLenSq > 0.25f);
-                const XMFLOAT3 sightFwd = hasValidMuzzleDir
-                    ? mDir
-                    : XMFLOAT3(-refMat._31, -refMat._32, -refMat._33);
-                const XMFLOAT3 airframeUp(refMat._21, refMat._22, refMat._23);
-                g_tickStereo.customOpticalWorldMat[0] =
-                    BuildAirframeAlignedOpticalCameraMatrix(incomingEyePos, sightFwd, airframeUp, -0.032f);
-                g_tickStereo.customOpticalWorldMat[1] =
-                    BuildAirframeAlignedOpticalCameraMatrix(incomingEyePos, sightFwd, airframeUp, +0.032f);
+            // Wave 17: 载具/飞机/飞艇光学镜与投弹镜采用 0.0f 准直 IPD（消除近距 3D 原版分划与炸弹挂架双目重影）
+            // 且优先直接使用寒霜原生相机矩阵 OrthonormalizeEngineBaseTransform(baseTrans)，保证 LockMeshToRenderView = 1
+            // 时原版 3D 镜头框与分划绝对居中无黑墙遮挡！
+            XMFLOAT4X4 nativeOpticalCam{};
+            XMStoreFloat4x4(&nativeOpticalCam, OrthonormalizeEngineBaseTransform(baseTrans));
+
+            if (wbOut.inFixedWingPilot) {
+                g_tickStereo.customOpticalWorldMat[0] = nativeOpticalCam;
+                g_tickStereo.customOpticalWorldMat[1] = nativeOpticalCam;
+            } else if (sightShape == VehicleOpticalSightShape::DownwardBombSight) {
+                if (-baseTrans._32 < -0.35f) {
+                    g_tickStereo.customOpticalWorldMat[0] = nativeOpticalCam;
+                    g_tickStereo.customOpticalWorldMat[1] = nativeOpticalCam;
+                } else {
+                    const XMFLOAT4X4& refMat = wbOut.hasVehicleFullAttitude ? wbOut.mountBaseWorldMatrix : baseTrans;
+                    const XMFLOAT3 airshipFwd(-refMat._31, 0.0f, -refMat._33);
+                    const XMFLOAT4X4 downCam = BuildDownwardBombSightCameraMatrix(incomingEyePos, airshipFwd, 0.0f);
+                    g_tickStereo.customOpticalWorldMat[0] = downCam;
+                    g_tickStereo.customOpticalWorldMat[1] = downCam;
+                }
             } else {
                 const XMFLOAT3 mDir = wbOut.muzzleDirectionWorld;
                 const float mLenSq = mDir.x * mDir.x + mDir.y * mDir.y + mDir.z * mDir.z;
@@ -1817,13 +1906,15 @@ void __fastcall Hooked_GameRenderer_PrepareViews(
                     wbOut.validWeapon &&
                     std::isfinite(mDir.x) && std::isfinite(mDir.y) && std::isfinite(mDir.z) &&
                     (mLenSq > 0.25f);
-                const XMFLOAT3 sightFwd = hasValidMuzzleDir
-                    ? mDir
-                    : XMFLOAT3(-baseTrans._31, -baseTrans._32, -baseTrans._33);
-                g_tickStereo.customOpticalWorldMat[0] =
-                    FrostbiteWeaponBridge::BuildHorizonLeveledOpticalCameraMatrix(incomingEyePos, sightFwd, -0.032f);
-                g_tickStereo.customOpticalWorldMat[1] =
-                    FrostbiteWeaponBridge::BuildHorizonLeveledOpticalCameraMatrix(incomingEyePos, sightFwd, +0.032f);
+                if (!hasValidMuzzleDir || wbOut.mountedHasRealOpticalMask) {
+                    g_tickStereo.customOpticalWorldMat[0] = nativeOpticalCam;
+                    g_tickStereo.customOpticalWorldMat[1] = nativeOpticalCam;
+                } else {
+                    const XMFLOAT4X4 leveledCam =
+                        FrostbiteWeaponBridge::BuildHorizonLeveledOpticalCameraMatrix(incomingEyePos, mDir, 0.0f);
+                    g_tickStereo.customOpticalWorldMat[0] = leveledCam;
+                    g_tickStereo.customOpticalWorldMat[1] = leveledCam;
+                }
             }
 
             g_tickStereo.useCustomOpticalView[0] = true;
@@ -1835,8 +1926,7 @@ void __fastcall Hooked_GameRenderer_PrepareViews(
             g_tickStereo.snap.hasOpticalCameraMatrices = true;
             g_tickStereo.snap.opticalMagnification = vehicleMag;
             g_tickStereo.snap.opticalEyepieceHalfAngleRad = eyeHalfRad;
-            g_tickStereo.snap.opticalScopeRenderHalfFovRad =
-                FrostbiteWeaponBridge::ComputeOpticalScopeRenderHalfAngleRad(eyeHalfRad, vehicleMag);
+            g_tickStereo.snap.opticalScopeRenderHalfFovRad = vanillaHalfFovRad;
             g_tickStereo.snap.opticalScopeIsPeriscope = (sightShape == VehicleOpticalSightShape::DualTubeBinocular);
             g_tickStereo.snap.opticalScopeIsElevatedPeriscope = false;
         } else {
@@ -2252,6 +2342,7 @@ void FrostbiteGameRendererHook::Uninstall() {
     g_tickStereo.cabinHeadClampRadiusMeters = 0.0f;
     g_decoupledRigYaw.Reset();
     g_smoothedVehicleAttitude.Reset();
+    ResetCavalryVignetteState();
     g_lastFrameDtQpc = 0;
     g_stationarySeatAnchored = false;
     g_binkCooldownFrames = 0;

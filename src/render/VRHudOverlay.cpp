@@ -109,170 +109,36 @@ float4 PSMain(PS_INPUT input) : SV_TARGET
 
     if (Center.z < 1.5f)
     {
-        // Shape 1: CircularTelescopic (BF1 Artillery / Tank Optical Scope + Windage Ticks + Ballistic Drop Stadia)
+        // Shape 1: CircularTelescopic — 100% vanilla Frostbite 3D reticle mesh; pure-black outer corner mask only.
         float r = length(e);
-        float outside = smoothstep(0.955f, 1.000f, r);
-        float glassVig = smoothstep(0.68f, 0.96f, r) * 0.28f;
-        float inGlass = 1.0f - outside;
-
-        float fineH = (1.0f - smoothstep(0.0016f, 0.0032f, ay)) * step(0.018f, ax) * step(ax, 0.95f);
-        float fineV = (1.0f - smoothstep(0.0016f, 0.0032f, ax)) * step(0.018f, ay) * step(e.y, 0.56f) * step(-0.95f, e.y);
-        float postH = (1.0f - smoothstep(0.0058f, 0.0080f, ay)) * smoothstep(0.40f, 0.42f, ax) * step(ax, 0.96f);
-        float postV = (1.0f - smoothstep(0.0056f, 0.0076f, ax)) * smoothstep(0.66f, 0.68f, -e.y) * step(-0.96f, e.y);
-
-        float ticks = 0.0f;
-        [unroll]
-        for (int k = 1; k <= 4; ++k)
-        {
-            float d = 0.095f * (float)k;
-            float tickH = ((k & 1) == 0) ? 0.026f : 0.015f;
-            float th = (1.0f - smoothstep(0.0016f, 0.0032f, abs(ax - d))) * (1.0f - smoothstep(tickH, tickH + 0.003f, ay));
-            ticks = max(ticks, th);
-        }
-        [unroll]
-        for (int m = 1; m <= 5; ++m)
-        {
-            float yd = -0.095f * (float)m;
-            float halfW = 0.072f - 0.009f * (float)m;
-            float dropBar = (1.0f - smoothstep(0.0016f, 0.0032f, abs(e.y - yd))) * (1.0f - smoothstep(halfW, halfW + 0.003f, ax));
-            ticks = max(ticks, dropBar);
-        }
-
-        float coreMask = saturate(max(max(fineH, fineV), max(max(postH, postV), ticks))) * inGlass;
-        float haloH = (1.0f - smoothstep(0.0032f, 0.0060f, ay)) * step(0.018f, ax) * step(ax, 0.44f);
-        float haloV = (1.0f - smoothstep(0.0032f, 0.0060f, ax)) * step(0.018f, ay) * step(e.y, 0.56f) * step(-0.68f, e.y);
-        float haloMask = saturate(max(haloH, haloV)) * (1.0f - coreMask) * inGlass;
-
-        float bezel = (1.0f - smoothstep(0.010f, 0.024f, abs(r - 0.965f))) * 0.45f;
-        float maskA = max(outside, glassVig);
-        float retA = saturate(coreMask * 0.94f + haloMask * 0.24f);
-        optAlpha = saturate(max(maskA, max(retA, bezel)));
-        float3 retCol = lerp(float3(0.94f, 0.90f, 0.78f), float3(0.02f, 0.02f, 0.02f), saturate(coreMask * 1.15f));
-        float3 bezelCol = float3(0.10f, 0.09f, 0.06f);
-        optCol = lerp(float3(0.0f, 0.0f, 0.0f), bezelCol, bezel * (1.0f - outside));
-        optCol = lerp(optCol, retCol, saturate(retA / max(optAlpha, 0.001f)));
+        optAlpha = smoothstep(0.975f, 1.000f, r);
+        optCol = float3(0.0f, 0.0f, 0.0f);
     }
     else if (Center.z < 2.5f)
     {
-        // Shape 2: RectangularVisorSlit (Armored WWI Tank Horizontal Visor Slit + Subtle Tank Stadia Ticks)
-        float2 halfExt = float2(0.96f, 0.34f);
+        // Shape 2: RectangularVisorSlit — pure-black armored slit cutout only, zero custom reticle ticks.
+        float2 halfExt = float2(0.96f, 0.36f);
         float cornerR = 0.055f;
         float2 q = abs(e) - (halfExt - cornerR);
         float sdf = length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - cornerR;
-
-        float outside = smoothstep(-0.008f, 0.012f, sdf);
-        float bevelBand = (1.0f - smoothstep(0.000f, 0.024f, abs(sdf + 0.010f))) * (1.0f - outside);
-        float innerEdgeShadow = smoothstep(-0.085f, -0.006f, sdf) * (1.0f - outside) * 0.26f;
-        float inSlit = 1.0f - outside;
-
-        // Subtle vanilla tank center stadia & range ticks
-        float fineH = (1.0f - smoothstep(0.0018f, 0.0036f, ay)) * step(0.024f, ax) * step(ax, 0.36f);
-        float fineV = (1.0f - smoothstep(0.0018f, 0.0036f, ax)) * step(-0.23f, e.y) * step(e.y, -0.024f);
-        float ticks = 0.0f;
-        [unroll]
-        for (int k = 1; k <= 3; ++k)
-        {
-            float dxT = 0.10f * (float)k;
-            float th = (1.0f - smoothstep(0.0018f, 0.0036f, abs(ax - dxT))) * (1.0f - smoothstep(0.014f, 0.018f, ay));
-            ticks = max(ticks, th);
-        }
-        float drop1 = (1.0f - smoothstep(0.0018f, 0.0036f, abs(e.y + 0.10f))) * (1.0f - smoothstep(0.032f, 0.036f, ax));
-        float drop2 = (1.0f - smoothstep(0.0018f, 0.0036f, abs(e.y + 0.18f))) * (1.0f - smoothstep(0.022f, 0.026f, ax));
-        ticks = max(ticks, max(drop1, drop2));
-
-        float coreMask = saturate(max(max(fineH, fineV), ticks)) * inSlit;
-        float haloMask = saturate(
-            (1.0f - smoothstep(0.0034f, 0.0062f, ay)) * step(0.024f, ax) * step(ax, 0.36f) +
-            (1.0f - smoothstep(0.0034f, 0.0062f, ax)) * step(-0.23f, e.y) * step(e.y, -0.024f)) * (1.0f - coreMask) * inSlit;
-
-        float plateA = max(outside, max(innerEdgeShadow, bevelBand * 0.85f));
-        float retA = saturate(coreMask * 0.90f + haloMask * 0.25f);
-        optAlpha = saturate(max(plateA, retA));
-        float3 steelCol = lerp(float3(0.012f, 0.014f, 0.015f), float3(0.075f, 0.078f, 0.072f), bevelBand);
-        float3 retCol = lerp(float3(0.95f, 0.92f, 0.82f), float3(0.02f, 0.02f, 0.02f), saturate(coreMask * 1.15f));
-        optCol = lerp(steelCol, retCol, saturate(retA / max(optAlpha, 0.001f)));
+        optAlpha = smoothstep(-0.008f, 0.012f, sdf);
+        optCol = float3(0.0f, 0.0f, 0.0f);
     }
     else if (Center.z < 3.5f)
     {
-        // Shape 3: DualTubeBinocular (Dual Overlapping Figure-8 Binoculars + Rangefinder Graduation Ticks)
+        // Shape 3: DualTubeBinocular — pure-black dual-circle eyecup mask only, zero custom stadia lines.
         float rLeft  = length(e - float2(-0.21f, 0.0f)) / 0.79f;
         float rRight = length(e - float2( 0.21f, 0.0f)) / 0.79f;
         float r = min(rLeft, rRight);
-        float outside = smoothstep(0.955f, 1.000f, r);
-        float glassVig = smoothstep(0.72f, 0.96f, r) * 0.24f;
-        float inGlass = 1.0f - outside;
-
-        float fineH = (1.0f - smoothstep(0.0015f, 0.0030f, ay)) * step(ax, 0.82f);
-        float fineV = (1.0f - smoothstep(0.0015f, 0.0030f, ax)) * step(e.y, 0.48f) * step(-0.26f, e.y);
-
-        float stadia = 0.0f;
-        [unroll]
-        for (int k = 1; k <= 9; ++k)
-        {
-            float d = 0.085f * (float)k;
-            float halfH = ((k & 1) == 0) ? 0.030f : 0.016f;
-            float th = (1.0f - smoothstep(0.0015f, 0.0030f, abs(ax - d))) * (1.0f - smoothstep(halfH, halfH + 0.003f, ay));
-            stadia = max(stadia, th);
-        }
-        [unroll]
-        for (int m = 1; m <= 5; ++m)
-        {
-            float dv = 0.080f * (float)m;
-            float tv = (1.0f - smoothstep(0.0015f, 0.0030f, abs(ay - dv))) *
-                       step(-0.25f, e.y) * step(e.y, 0.45f) *
-                       (1.0f - smoothstep(0.016f, 0.020f, ax));
-            stadia = max(stadia, tv);
-        }
-
-        float coreMask = saturate(max(max(fineH, fineV), stadia)) * inGlass;
-        float haloMask = saturate(
-            (1.0f - smoothstep(0.0030f, 0.0056f, ay)) * step(ax, 0.82f) +
-            (1.0f - smoothstep(0.0030f, 0.0056f, ax)) * step(e.y, 0.48f) * step(-0.26f, e.y)) * (1.0f - coreMask) * inGlass;
-
-        float maskA = max(outside, glassVig);
-        float retA = saturate(coreMask * 0.94f + haloMask * 0.26f);
-        optAlpha = saturate(max(maskA, retA));
-        float3 retCol = lerp(float3(0.95f, 0.93f, 0.84f), float3(0.02f, 0.02f, 0.02f), saturate(coreMask * 1.15f));
-        optCol = lerp(float3(0.0f, 0.0f, 0.0f), retCol, saturate(retA / max(optAlpha, 0.001f)));
+        optAlpha = smoothstep(0.970f, 1.000f, r);
+        optCol = float3(0.0f, 0.0f, 0.0f);
     }
     else
     {
-        // Shape 4: DownwardBombSight (Zeppelin / Airship Circular Downward Bomb-Sight Ring, Cross-Wires & Drift Ladder)
+        // Shape 4: DownwardBombSight — 100% vanilla Frostbite 3D bombsight reticle mesh; pure-black outer corner mask only.
         float r = length(e);
-        float outside = smoothstep(0.960f, 1.000f, r);
-        float glassVig = smoothstep(0.74f, 0.96f, r) * 0.22f;
-        float inGlass = 1.0f - outside;
-        float brassRim = (1.0f - smoothstep(0.008f, 0.020f, abs(r - 0.968f))) * 0.85f;
-
-        float ringCenter = 1.0f - smoothstep(0.0020f, 0.0040f, abs(r - 0.042f));
-        float ringInner  = 1.0f - smoothstep(0.0022f, 0.0044f, abs(r - 0.280f));
-        float ringOuter  = 1.0f - smoothstep(0.0024f, 0.0046f, abs(r - 0.620f));
-        float crossH     = (1.0f - smoothstep(0.0018f, 0.0036f, ay)) * step(ax, 0.94f);
-        float crossV     = (1.0f - smoothstep(0.0018f, 0.0036f, ax)) * step(ay, 0.94f);
-        float driftRails = (1.0f - smoothstep(0.0016f, 0.0032f, abs(ax - 0.095f))) * step(ay, 0.56f);
-
-        float ladder = 0.0f;
-        [unroll]
-        for (int n = 1; n <= 3; ++n)
-        {
-            float yRung = 0.18f * (float)n;
-            float halfW = 0.175f - 0.022f * (float)n;
-            float rung = (1.0f - smoothstep(0.0018f, 0.0036f, abs(ay - yRung))) * (1.0f - smoothstep(halfW, halfW + 0.004f, ax));
-            ladder = max(ladder, rung);
-        }
-
-        float coreMask = saturate(max(max(max(ringCenter, ringInner), ringOuter), max(max(crossH, crossV), max(driftRails, ladder)))) * inGlass;
-        float haloMask = saturate(
-            (1.0f - smoothstep(0.0036f, 0.0068f, ay)) * step(ax, 0.94f) +
-            (1.0f - smoothstep(0.0036f, 0.0068f, ax)) * step(ay, 0.94f) +
-            (1.0f - smoothstep(0.0044f, 0.0076f, abs(r - 0.280f)))) * (1.0f - coreMask) * inGlass;
-
-        float maskA = max(outside, max(glassVig, brassRim));
-        float retA = saturate(coreMask * 0.92f + haloMask * 0.30f);
-        optAlpha = saturate(max(maskA, retA));
-        float3 housingCol = lerp(float3(0.0f, 0.0f, 0.0f), float3(0.32f, 0.25f, 0.12f), brassRim * (1.0f - outside));
-        float3 wireCol = lerp(float3(0.96f, 0.90f, 0.72f), float3(0.04f, 0.04f, 0.03f), saturate(coreMask * 1.10f));
-        optCol = lerp(housingCol, wireCol, saturate(retA / max(optAlpha, 0.001f)));
+        optAlpha = smoothstep(0.975f, 1.000f, r);
+        optCol = float3(0.0f, 0.0f, 0.0f);
     }
 
     float effOptAlpha = saturate(optAlpha * shapeAlpha);
@@ -1613,7 +1479,7 @@ void VRHudOverlay::BuildDynamic3DReticle(const HudOverlayFrameData& data) {
     // Wave 5.1: Never hide our 3D reticle on mounted/tank zoom (vanilla 2D crosshairs are hidden!)
     // Wave 11 / 12: Suppress 500m direct-fire white circle on Support Mortar / Indirect Artillery (curved fire uses 3D Tactical Map)
     //               and while looking through Magnified Sniper Scope / Trench Periscope / Vehicle Optical Sights.
-    if (!data.enableDynamic3DReticle ||
+    if ((!data.enableDynamic3DReticle && !data.showMeleeRechargeBar && !data.showLanceChargeRing) ||
         data.inDeployedMortar ||
         data.inIndirectArtillery ||
         data.inMortarShellCamera ||
@@ -1632,7 +1498,7 @@ void VRHudOverlay::BuildDynamic3DReticle(const HudOverlayFrameData& data) {
                 data.mountedReticleStagePos.y,
                 data.mountedReticleStagePos.z,
                 0.0f);
-        } else if (data.isMountedWeaponDamped || data.inVehicleDriver) {
+        } else if (!data.showMeleeRechargeBar && !data.showLanceChargeRing && (data.isMountedWeaponDamped || data.inVehicleDriver)) {
             // Wave 4.3 / 12: Never fall back to controller ray on Right-Stick-aimed cannons or unarmed transport drivers
             return;
         } else {
@@ -1719,6 +1585,26 @@ void VRHudOverlay::BuildDynamic3DReticle(const HudOverlayFrameData& data) {
         }
     };
 
+    auto appendQuadBillboard = [&](float x0, float y0, float x1, float y1, const XMFLOAT4& col) {
+        if (m_triVerts.size() + 6 > m_vertexCapacity) return;
+        auto pt = [&](float x, float y) -> XMFLOAT3 {
+            XMFLOAT3 out{};
+            XMStoreFloat3(&out, XMVector4Transform(XMVectorSet(x, y, 0.0f, 1.0f), reticleToStage));
+            return out;
+        };
+        const XMFLOAT3 bl = pt(x0, y0);
+        const XMFLOAT3 tl = pt(x0, y1);
+        const XMFLOAT3 tr = pt(x1, y1);
+        const XMFLOAT3 br = pt(x1, y0);
+        m_triVerts.push_back({ bl, col });
+        m_triVerts.push_back({ tl, col });
+        m_triVerts.push_back({ tr, col });
+        m_triVerts.push_back({ bl, col });
+        m_triVerts.push_back({ tr, col });
+        m_triVerts.push_back({ br, col });
+    };
+
+    float effectiveReticleOuter = std::clamp(eyeDist * 0.0095f, 0.0055f, 1.65f);
     if (!useVehicleReticle) {
         // Wave 5 / 5.1 Infantry Reticle: pure vanilla white hollow 36-segment circle (zero dot, zero cross ticks),
         // driven by live dispersion & iron-sight eye alignment (preserving physical buckshot spread cone on shotguns!)
@@ -1736,15 +1622,108 @@ void VRHudOverlay::BuildDynamic3DReticle(const HudOverlayFrameData& data) {
         const float stroke = std::clamp(eyeDist * 0.00115f, 0.0004f, rOuter * 0.32f);
         const float rInner = (std::max)(0.0f, rOuter - stroke);
         const float alpha  = 0.86f - 0.14f * smoothAlign;
+        effectiveReticleOuter = rOuter;
 
-        appendWhiteRing(rInner, rOuter, XMFLOAT4(1.0f, 1.0f, 1.0f, alpha));
-    } else {
+        if (data.enableDynamic3DReticle) {
+            appendWhiteRing(rInner, rOuter, XMFLOAT4(1.0f, 1.0f, 1.0f, alpha));
+        }
+    } else if (data.enableDynamic3DReticle && (data.hasMountedReticleStagePos || (!data.isMountedWeaponDamped && !data.inVehicleDriver))) {
         // Wave 5.1 Mounted / Tank Reticle: clean high-visibility pure white hollow 36-segment circle (ZERO center dot!)
         const float rOuter = std::clamp(eyeDist * 0.0095f, 0.0055f, 1.65f);
         const float stroke = std::clamp(eyeDist * 0.00145f, 0.0006f, rOuter * 0.24f);
         const float rInner = (std::max)(0.0f, rOuter - stroke);
+        effectiveReticleOuter = rOuter;
 
         appendWhiteRing(rInner, rOuter, XMFLOAT4(1.0f, 1.0f, 1.0f, 0.90f));
+    }
+
+    // Wave 15: Minimalist MC-style monochrome horizontal melee attack recharge bar below 3D reticle
+    if (data.showMeleeRechargeBar && data.meleeRechargeBarAlpha > 0.005f) {
+        const float barAlpha = std::clamp(data.meleeRechargeBarAlpha, 0.0f, 1.0f);
+        const float progress = std::clamp(data.meleeRechargeProgress, 0.0f, 1.0f);
+        const float halfW    = std::clamp(eyeDist * 0.0145f, 0.006f, 2.60f);
+        const float halfH    = std::clamp(eyeDist * 0.0019f, 0.0008f, 0.34f);
+        const float capH     = halfH * 1.65f;
+        const float border   = (std::max)(0.00025f, halfH * 0.32f);
+        const float yCenter  = -(effectiveReticleOuter + (std::max)(0.004f, eyeDist * 0.013f));
+
+        appendQuadBillboard(
+            -halfW - border, yCenter - halfH - border,
+             halfW + border, yCenter + halfH + border,
+            XMFLOAT4(0.05f, 0.05f, 0.05f, 0.62f * barAlpha));
+        appendQuadBillboard(
+            -halfW, yCenter - halfH * 0.45f,
+             halfW, yCenter + halfH * 0.45f,
+            XMFLOAT4(1.0f, 1.0f, 1.0f, 0.24f * barAlpha));
+        appendQuadBillboard(
+            -halfW - border * 0.70f, yCenter - capH,
+            -halfW + border * 0.70f, yCenter + capH,
+            XMFLOAT4(1.0f, 1.0f, 1.0f, 0.58f * barAlpha));
+        appendQuadBillboard(
+             halfW - border * 0.70f, yCenter - capH,
+             halfW + border * 0.70f, yCenter + capH,
+            XMFLOAT4(1.0f, 1.0f, 1.0f, 0.58f * barAlpha));
+        if (progress > 0.01f) {
+            const float fillX1 = -halfW + (2.0f * halfW) * progress;
+            const XMFLOAT4 fillCol = (progress >= 0.999f)
+                ? XMFLOAT4(1.0f, 1.0f, 1.0f, 0.98f * barAlpha)
+                : XMFLOAT4(0.92f, 0.92f, 0.92f, 0.86f * barAlpha);
+            appendQuadBillboard(-halfW, yCenter - halfH, fillX1, yCenter + halfH, fillCol);
+        }
+    }
+
+    // Wave 16: Minimalist circular arc progress ring around 3D reticle for Couched Lance Charge & cooldown
+    if (data.showLanceChargeRing && data.lanceChargeRingAlpha > 0.005f) {
+        const float ringAlpha = std::clamp(data.lanceChargeRingAlpha, 0.0f, 1.0f);
+        const float progress  = std::clamp(data.lanceChargeRingProgress, 0.0f, 1.0f);
+        const float gap       = (std::max)(0.0022f, eyeDist * 0.0042f);
+        const float rInner    = effectiveReticleOuter + gap;
+        const float rOuter    = rInner + (std::max)(0.0016f, eyeDist * 0.0026f);
+
+        auto appendPartialRingClockwise = [&](float rIn, float rOut, float frac, const XMFLOAT4& col) {
+            constexpr int kSegments = 36;
+            const float fClamped = std::clamp(frac, 0.0f, 1.0f);
+            if (fClamped <= 0.005f) return;
+            for (int s = 0; s < kSegments; ++s) {
+                const float frac0 = static_cast<float>(s) / kSegments;
+                const float frac1 = static_cast<float>(s + 1) / kSegments;
+                if (frac0 >= fClamped) break;
+                const float effFrac1 = (std::min)(frac1, fClamped);
+                if (m_triVerts.size() + 6 > m_vertexCapacity) break;
+
+                // Clockwise starting at 12 o'clock (+Y): x = sin(theta), y = cos(theta)
+                const float a0 = XM_2PI * frac0;
+                const float a1 = XM_2PI * effFrac1;
+                const float sx0 = std::sin(a0), cy0 = std::cos(a0);
+                const float sx1 = std::sin(a1), cy1 = std::cos(a1);
+
+                auto pt = [&](float x, float y) -> XMFLOAT3 {
+                    XMFLOAT3 out{};
+                    XMStoreFloat3(&out, XMVector4Transform(XMVectorSet(x, y, 0.0f, 1.0f), reticleToStage));
+                    return out;
+                };
+                const XMFLOAT3 i0 = pt(sx0 * rIn,  cy0 * rIn);
+                const XMFLOAT3 o0 = pt(sx0 * rOut, cy0 * rOut);
+                const XMFLOAT3 o1 = pt(sx1 * rOut, cy1 * rOut);
+                const XMFLOAT3 i1 = pt(sx1 * rIn,  cy1 * rIn);
+                m_triVerts.push_back({ i0, col });
+                m_triVerts.push_back({ o0, col });
+                m_triVerts.push_back({ o1, col });
+                m_triVerts.push_back({ i0, col });
+                m_triVerts.push_back({ o1, col });
+                m_triVerts.push_back({ i1, col });
+            }
+        };
+
+        appendWhiteRing(
+            rInner - (std::max)(0.0003f, eyeDist * 0.0004f),
+            rOuter + (std::max)(0.0003f, eyeDist * 0.0004f),
+            XMFLOAT4(0.06f, 0.06f, 0.06f, 0.36f * ringAlpha));
+
+        const XMFLOAT4 activeCol = data.lanceChargeRingIsCooldown
+            ? XMFLOAT4(0.74f, 0.76f, 0.78f, 0.72f * ringAlpha)
+            : XMFLOAT4(1.00f, 1.00f, 1.00f, 0.96f * ringAlpha);
+        appendPartialRingClockwise(rInner, rOuter, progress, activeCol);
     }
 }
 
@@ -1786,7 +1765,7 @@ void VRHudOverlay::BuildFrameGenWarningBanner(const HudOverlayFrameData& data) {
 }
 
 void VRHudOverlay::BuildCollimatedPeriscopeRangefinderHud(const HudOverlayFrameData& data) {
-    const bool isBinocularSight = data.opticalScopeIsPeriscope || (data.vehicleOpticalSightShape == 3u);
+    const bool isBinocularSight = data.opticalScopeIsPeriscope && (data.vehicleOpticalSightShape == 0u);
     if (!data.isDirectHmdMode || !isBinocularSight || data.opticalScopeEyeMask == 0u) {
         return;
     }
@@ -1884,52 +1863,56 @@ void VRHudOverlay::BeginFrame(ID3D11DeviceContext* context, const HudOverlayFram
         data.isDirectHmdMode &&
         (data.isMountedWeapon || data.inVehicleDriver || data.inIndirectArtillery);
 
-    if (showVehicleOrMountHud) {
-        // Wave 4 / 11 / 12: Suppress infantry Left-Wrist & Gun-Side HUD while mounted/driving/artillery; show BF1-styled
-        // Sight-Side / VR Sweet-Spot HUD with Vehicle HULL bar, Seat Badge, 1..4 Slots & 4-Way Grip-Chord Cross
-        if (!data.inMortarShellCamera) {
-            BuildMountedWeaponHud(data);
+    if (!data.immersiveMode) {
+        if (showVehicleOrMountHud) {
+            // Wave 4 / 11 / 12: Suppress infantry Left-Wrist & Gun-Side HUD while mounted/driving/artillery; show BF1-styled
+            // Sight-Side / VR Sweet-Spot HUD with Vehicle HULL bar, Seat Badge, 1..4 Slots & 4-Way Grip-Chord Cross
+            if (!data.inMortarShellCamera) {
+                BuildMountedWeaponHud(data);
+            }
+            BuildDynamic3DReticle(data);
+            if (data.showInHmdDebugPanel) {
+                BuildFloatingDebugPanel(data);
+            }
+        } else if (data.isDirectHmdMode && data.isInfantryFirstPerson) {
+            BuildLeftWristHud(data);
+            BuildGunSideHud(data);
+            BuildForegripProximityRing(data);
+            BuildDynamic3DReticle(data);
+        } else if (data.showInHmdDebugPanel && data.leftHandTracked) {
+            // Allow checking the toggleable In-HMD Debug Card even in Vehicle/Menu/Cutscene
+            BuildLeftWristHud(data);
         }
-        BuildDynamic3DReticle(data);
-        if (data.showInHmdDebugPanel) {
-            BuildFloatingDebugPanel(data);
+
+        // Wave 12: Render 4-way Grip-Chord Cross for W4 open infantry passengers (where showVehicleOrMountHud == false)
+        if (data.isDirectHmdMode &&
+            !showVehicleOrMountHud &&
+            !data.inMortarShellCamera &&
+            (data.vehicleLeftChordHeld || data.vehicleRightChordHeld))
+        {
+            const XMMATRIX hmdToStage = math::PoseToMatrix(data.hmdStagePose);
+            const XMMATRIX w4AnchorToStage =
+                XMMatrixScaling(1.20f, 1.20f, 1.20f) *
+                XMMatrixRotationX(0.08f) *
+                XMMatrixRotationY(0.14f) *
+                XMMatrixTranslation(-0.30f, -0.15f, -1.00f) *
+                hmdToStage;
+            BuildVehicleChordCrossOverlay(data, w4AnchorToStage, true);
         }
-    } else if (data.isDirectHmdMode && data.isInfantryFirstPerson) {
-        BuildLeftWristHud(data);
-        BuildGunSideHud(data);
-        BuildForegripProximityRing(data);
-        BuildDynamic3DReticle(data);
-    } else if (data.showInHmdDebugPanel && data.leftHandTracked) {
-        // Allow checking the toggleable In-HMD Debug Card even in Vehicle/Menu/Cutscene
-        BuildLeftWristHud(data);
-    }
 
-    // Wave 12: Render 4-way Grip-Chord Cross for W4 open infantry passengers (where showVehicleOrMountHud == false)
-    if (data.isDirectHmdMode &&
-        !showVehicleOrMountHud &&
-        !data.inMortarShellCamera &&
-        (data.vehicleLeftChordHeld || data.vehicleRightChordHeld))
-    {
-        const XMMATRIX hmdToStage = math::PoseToMatrix(data.hmdStagePose);
-        const XMMATRIX w4AnchorToStage =
-            XMMatrixScaling(1.20f, 1.20f, 1.20f) *
-            XMMatrixRotationX(0.08f) *
-            XMMatrixRotationY(0.14f) *
-            XMMatrixTranslation(-0.30f, -0.15f, -1.00f) *
-            hmdToStage;
-        BuildVehicleChordCrossOverlay(data, w4AnchorToStage, true);
-    }
-
-    // Branch 1: One-time 8s gentle non-blocking warning banner at top of FOV when driver FrameGen is detected
-    if (data.showFrameGenWarningBanner && data.frameGenWarningAlpha > 0.005f) {
-        BuildFrameGenWarningBanner(data);
+        // Branch 1: One-time 8s gentle non-blocking warning banner at top of FOV when driver FrameGen is detected
+        if (data.showFrameGenWarningBanner && data.frameGenWarningAlpha > 0.005f) {
+            BuildFrameGenWarningBanner(data);
+        }
     }
 
     m_stageVertexCount = (std::min)(static_cast<UINT>(m_triVerts.size()), m_vertexCapacity);
     m_eyepieceVertexStart = m_stageVertexCount;
-    if (data.isDirectHmdMode &&
+    if (!data.immersiveMode &&
+        data.isDirectHmdMode &&
         data.opticalScopeEyeMask != 0u &&
-        (data.opticalScopeIsPeriscope || data.vehicleOpticalSightShape == 3u))
+        data.opticalScopeIsPeriscope &&
+        data.vehicleOpticalSightShape == 0u)
     {
         BuildCollimatedPeriscopeRangefinderHud(data);
     }
@@ -2100,13 +2083,13 @@ void VRHudOverlay::RenderForEye(
             } else {
                 cb->scopeXform = XMFLOAT4(0.0f, 0.0f, 1.0f, 0.0f);
             }
-            float halfAngleRad = 0.46f;
+            float halfAngleRad = 0.52f;
             switch (opticalShapeMode) {
-            case 2u: halfAngleRad = 0.68f; break; // RectangularVisorSlit
-            case 3u: halfAngleRad = 0.72f; break; // DualTubeBinocular
-            case 4u: halfAngleRad = 0.54f; break; // DownwardBombSight
+            case 2u: halfAngleRad = 0.62f; break; // RectangularVisorSlit
+            case 3u: halfAngleRad = 0.66f; break; // DualTubeBinocular
+            case 4u: halfAngleRad = 0.52f; break; // DownwardBombSight
             case 1u:
-            default: halfAngleRad = 0.46f; break; // CircularTelescopic
+            default: halfAngleRad = 0.52f; break; // CircularTelescopic
             }
             cb->opticalParams = XMFLOAT4(
                 std::tan(halfAngleRad),

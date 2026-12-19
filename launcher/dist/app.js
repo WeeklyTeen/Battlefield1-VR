@@ -4,6 +4,7 @@
   const DEFAULT_CONFIG = Object.freeze({
     snapTurnDegrees: 45.0,
     enableDynamic3DReticle: true,
+    immersiveMode: false,
     enableComfortVignette: true,
     turretStickSensitivity: 1.0,
     tripodAimSensitivity: 1.0,
@@ -80,7 +81,7 @@
   });
 
   const PREVIEW_STATE = Object.freeze({
-    launcherVersion: '0.0.4-beta2',
+    launcherVersion: '0.0.4-beta3',
     gameDir: '',
     platform: 'Unknown',
     installMode: 'Uninstalled',
@@ -321,6 +322,7 @@
     ctrlPitchOffset: document.getElementById('ctrl-pitch-offset'),
     valPitchOffset: document.getElementById('val-pitch-offset'),
     ctrlReticle: document.getElementById('ctrl-reticle'),
+    ctrlImmersiveMode: document.getElementById('ctrl-immersive-mode'),
     ctrlVignette: document.getElementById('ctrl-vignette'),
     settingsNotice: document.getElementById('settings-notice'),
     btnResetConfig: document.getElementById('btn-reset-config'),
@@ -1098,6 +1100,8 @@
 
     els.ctrlReticle.checked = Boolean(cfg.enableDynamic3DReticle);
     els.ctrlReticle.disabled = state.busy;
+    els.ctrlImmersiveMode.checked = Boolean(cfg.immersiveMode);
+    els.ctrlImmersiveMode.disabled = state.busy;
     els.ctrlVignette.checked = Boolean(cfg.enableComfortVignette);
     els.ctrlVignette.disabled = state.busy;
 
@@ -1838,6 +1842,7 @@
     const payload = {
       snapTurnDegrees: Number(state.config.snapTurnDegrees),
       enableDynamic3DReticle: Boolean(state.config.enableDynamic3DReticle),
+      immersiveMode: Boolean(state.config.immersiveMode),
       enableComfortVignette: Boolean(state.config.enableComfortVignette),
       turretStickSensitivity: Number(state.config.turretStickSensitivity),
       tripodAimSensitivity: Number(state.config.tripodAimSensitivity),
@@ -2188,6 +2193,13 @@
 
     els.ctrlReticle.addEventListener('change', () => {
       state.config.enableDynamic3DReticle = els.ctrlReticle.checked;
+      state.configDirty = true;
+      state.settingsNotice = null;
+      setNotice(els.settingsNotice, null);
+    });
+
+    els.ctrlImmersiveMode.addEventListener('change', () => {
+      state.config.immersiveMode = els.ctrlImmersiveMode.checked;
       state.configDirty = true;
       state.settingsNotice = null;
       setNotice(els.settingsNotice, null);

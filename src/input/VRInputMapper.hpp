@@ -125,6 +125,10 @@ struct VRInputFrameInput {
     bool aircraftBombSlotActive = false;       // Phase 2 D4 active downward bomb / cluster / dart / naval-mine slot
     bool inCavalryRider = false;               // Phase 2 D5 Cavalry horse rider (1P saddle view + 360 deg right-hand aim)
     bool inCavalryMeleeWeapon = false;         // Phase 2 D5 Cavalry saber / sword / lance equipped
+    bool inCavalryLanceWeapon = false;         // Wave 15: D5 Cavalry Lance equipped (heavier damping, 0.95s CD, couched LT charge)
+    bool inCavalryRifleWeapon = false;         // Wave 15: D5 Cavalry Rifle (Winchester 1895) equipped (supports 2H foregrip)
+    bool hasCavalryHorseForwardStage = false;  // Wave 15: Current horse horizontal forward axis in Stage space
+    XrVector3f cavalryHorseForwardStage{ 0.0f, 0.0f, -1.0f };
     bool inPauseMenu = false;                  // Allows R3 click to recenter HMD & standing height
 
     // Live Frostbite soldier local camera eye height (e.g. ~1.56m standing, ~1.10m crouched, ~0.40m prone)
@@ -216,7 +220,15 @@ struct VRInputFrameOutput {
     // ---- Wave 13: Phase 2 D4 Fixed-Wing Aircraft & D5 Cavalry Horse ----
     bool aircraftDownwardBombSightActive = false; // D4 pure Left Trigger downward bomb sight (when in bomb slot)
     bool cavalrySprintHeld = false;               // D5 outer-ring forward Left Stick push -> Cavalry Gallop Sprint
-    bool cavalrySwingFireActive = false;          // D5 physical right-hand saber/lance swing -> fire hold
+    bool cavalrySwingFireActive = false;          // D5 physical right-hand saber/lance swing or RT attack pulse -> fire hold
+    bool cavalryLanceChargeActive = false;        // Wave 16: D5 couched lance + sprint + hold-LT impale charge active
+    bool showLanceChargeRing = false;             // Wave 16: Circular arc progress ring around reticle for lance charge & cooldown
+    float lanceChargeRingProgress = 1.0f;         // [1.0->0.0 draining while charging; 0.0->1.0 refilling during cooldown]
+    bool lanceChargeRingIsCooldown = false;       // true = gray-white refill arc, false = bright white draining arc
+    float lanceChargeRingAlpha = 0.0f;
+    bool showMeleeRechargeBar = false;            // Wave 15: MC-style horizontal recharge bar below reticle on cavalry melee swing
+    float meleeRechargeProgress = 1.0f;           // [0.0 = just swung .. 1.0 = cooldown ready]
+    float meleeRechargeBarAlpha = 0.0f;           // [0.0 .. 1.0] smooth fade-out ~0.38s after reaching 1.0f
 
     // ---- Discrete Edge-Triggered Actions & Recommended Haptics ----
     std::vector<GameplayAction> triggeredActions;
@@ -256,8 +268,19 @@ public:
     static constexpr float kCavalrySwingComboLinearSpeedMps = 1.25f;
     static constexpr float kCavalrySwingComboAngularSpeedRadPs = 4.5f;
     static constexpr float kCavalrySwingReArmSpeedMps = 0.95f;
-    static constexpr float kCavalrySwingHoldSeconds = 0.11f;
-    static constexpr float kCavalrySwingCooldownSeconds = 0.38f;
+    static constexpr float kCavalrySwingHoldSeconds = 0.12f;
+    static constexpr float kCavalrySwingCooldownSeconds = 0.65f;
+    static constexpr float kCavalrySaberAttackCooldownSeconds = 0.65f;
+    static constexpr float kCavalryLanceAttackCooldownSeconds = 0.95f;
+    static constexpr float kCavalryMeleeBarPostFullFadeSeconds = 0.38f;
+    static constexpr float kCavalryLanceChargeDurationSeconds = 3.60f;
+    static constexpr float kCavalryLanceChargeCooldownSeconds = 2.80f;
+    static constexpr float kCavalryLanceCouchMaxYawDeg = 48.0f;
+    static constexpr float kCavalryLanceCouchMinPitchDeg = -38.0f;
+    static constexpr float kCavalryLanceCouchMaxPitchDeg = 32.0f;
+    static constexpr float kCavalryLanceContinueMaxYawDeg = 65.0f;
+    static constexpr float kCavalryLanceContinueMinPitchDeg = -50.0f;
+    static constexpr float kCavalryLanceContinueMaxPitchDeg = 46.0f;
     static constexpr float kPhysicalCrouchReleaseHysteresisMeters = 0.05f;
 
     // Long-press durations (seconds)
@@ -544,6 +567,15 @@ private:
     float m_cavalrySwingHoldTimerSec = 0.0f;
     float m_cavalrySwingCooldownSec = 0.0f;
     bool m_cavalrySwingReArmed = true;
+    float m_cavalrySwingCooldownDurationSec = 0.65f;
+    float m_cavalryMeleeBarFadeTimerSec = 0.0f;
+    bool m_cavalryMeleeEverTriggered = false;
+    bool m_cavalryLanceChargeActive = false;
+    float m_cavalryLanceChargeTimerSec = 0.0f;
+    float m_cavalryLanceChargeCooldownSec = 0.0f;
+    float m_cavalryLanceChargeCooldownDurSec = 2.80f;
+    bool m_cavalryLanceChargeNeedsRelease = false;
+    bool m_cavalrySprintLatched = false;
 };
 
 } // namespace bf1vr::input

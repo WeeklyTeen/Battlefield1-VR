@@ -645,7 +645,8 @@ private:
         float dtSeconds,
         const bf1::WeaponBridgeState& weaponState,
         VRViewMode activeViewMode,
-        VRConfig& cfg);
+        VRConfig& cfg,
+        const DirectX::XMFLOAT4X4* stageToWorldMat = nullptr);
     void DispatchWeaponAndWallHaptics(
         const bf1::WeaponBridgeState& weaponState,
         VRViewMode activeViewMode,
@@ -836,6 +837,7 @@ private:
     bool m_sharedIsRightHandTracked = false;
     bool m_sharedIsLeftHandTracked = false;
     bool m_sharedAllowVanillaHudPeek = false;
+    bool m_sharedImmersiveMode = false;
     bool m_sharedIsPhysicalCrouching = false;
     bool m_sharedHide1pTorsoMesh = true;
     bool m_sharedEnable1pArmIk = true;
@@ -871,6 +873,7 @@ private:
     bool m_sharedAirshipDownwardBombSightActive = false;
     bool m_sharedAircraftDownwardBombSightActive = false;
     bool m_sharedCavalrySprintHeld = false;
+    bool m_sharedCavalryLanceChargeActive = false;
     int8_t m_sharedPendingRequestedVehicleSlot = -1;
     bool m_hasSmoothedMortarMapFwd = false;
     DirectX::XMFLOAT2 m_smoothedMortarMapFwdXZ{ 0.0f, -1.0f };

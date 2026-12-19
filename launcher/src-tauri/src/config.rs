@@ -14,6 +14,7 @@ pub struct VrUserConfig {
     pub snap_turn_degrees: f64,
     #[serde(rename = "enableDynamic3DReticle")]
     pub enable_dynamic_3d_reticle: bool,
+    pub immersive_mode: bool,
     pub enable_comfort_vignette: bool,
     pub turret_stick_sensitivity: f64,
     pub tripod_aim_sensitivity: f64,
@@ -28,6 +29,7 @@ impl Default for VrUserConfig {
         Self {
             snap_turn_degrees: 45.0,
             enable_dynamic_3d_reticle: true,
+            immersive_mode: false,
             enable_comfort_vignette: true,
             turret_stick_sensitivity: 1.0,
             tripod_aim_sensitivity: 1.0,
@@ -63,6 +65,7 @@ impl VrUserConfig {
         Self {
             snap_turn_degrees: sanitize_f64(self.snap_turn_degrees, 45.0, 15.0, 90.0),
             enable_dynamic_3d_reticle: self.enable_dynamic_3d_reticle,
+            immersive_mode: self.immersive_mode,
             enable_comfort_vignette: self.enable_comfort_vignette,
             turret_stick_sensitivity: sanitize_f64(self.turret_stick_sensitivity, 1.0, 0.15, 4.0),
             tripod_aim_sensitivity: sanitize_f64(self.tripod_aim_sensitivity, 1.0, 0.25, 4.00),
@@ -160,6 +163,11 @@ pub fn parse_bf1vr_ini(content: &str) -> VrUserConfig {
                     cfg.enable_dynamic_3d_reticle = b;
                 }
             }
+            "immersivemode" | "enableimmersivemode" => {
+                if let Some(b) = parse_bool_ini(val) {
+                    cfg.immersive_mode = b;
+                }
+            }
             "enablecomfortvignette" => {
                 if let Some(b) = parse_bool_ini(val) {
                     cfg.enable_comfort_vignette = b;
@@ -213,6 +221,8 @@ comfortVignetteInnerRadius = 0.380\n\
 comfortVignetteOuterRadius = 0.780\n\
 # Toggle 3D hit-depth dynamic reticle (false = pure hardcore iron sights)\n\
 enableDynamic3DReticle = {}\n\
+# Immersive zero-UI mode during combat (hides all native BF1 UI and VR 3D overlays; menus & X-peek still restore UI)\n\
+immersiveMode = {}\n\
 # Multiplier on OpenXR recommended per-eye square resolution [0.50..2.00]\n\
 resolutionScale = {:.3}\n\
 # Cinema screen horizontal gaze deadzone (degrees) before lazy-follow recentering [10.0..60.0]\n\
@@ -286,6 +296,7 @@ reuseLeftEyeSunShadows = true\n\
 openxrRuntime = {}\n",
         if c.enable_comfort_vignette { "true" } else { "false" },
         if c.enable_dynamic_3d_reticle { "true" } else { "false" },
+        if c.immersive_mode { "true" } else { "false" },
         c.resolution_scale,
         c.snap_turn_degrees,
         c.one_handed_weight_damping,
@@ -307,7 +318,7 @@ pub fn update_bf1vr_ini_preserving_all(existing: Option<&str>, config: &VrUserCo
 
     let line_ending = if raw.contains("\r\n") { "\r\n" } else { "\n" };
 
-    let entries: [(&[&str], &str, &str, String); 9] = [
+    let entries: [(&[&str], &str, &str, String); 10] = [
         (
             &["enablecomfortvignette"],
             "enableComfortVignette",
@@ -319,6 +330,12 @@ pub fn update_bf1vr_ini_preserving_all(existing: Option<&str>, config: &VrUserCo
             "enableDynamic3DReticle",
             "ComfortAndVisuals",
             if c.enable_dynamic_3d_reticle { "true" } else { "false" }.to_string(),
+        ),
+        (
+            &["immersivemode", "enableimmersivemode"],
+            "immersiveMode",
+            "ComfortAndVisuals",
+            if c.immersive_mode { "true" } else { "false" }.to_string(),
         ),
         (
             &["resolutionscale"],
@@ -364,7 +381,7 @@ pub fn update_bf1vr_ini_preserving_all(existing: Option<&str>, config: &VrUserCo
         ),
     ];
 
-    let mut seen = [false; 9];
+    let mut seen = [false; 10];
     let mut lines: Vec<String> = Vec::new();
 
     for raw_line in raw.lines() {
@@ -471,6 +488,10 @@ mod tests {
             Some(true)
         );
         assert_eq!(
+            obj.get("immersiveMode").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert_eq!(
             obj.get("enableComfortVignette").and_then(|v| v.as_bool()),
             Some(true)
         );
@@ -511,6 +532,7 @@ mod tests {
         }"#;
         let parsed_legacy: VrUserConfig = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(parsed_legacy.snap_turn_degrees, 60.0);
+        assert_eq!(parsed_legacy.immersive_mode, false);
         assert_eq!(parsed_legacy.tripod_aim_sensitivity, 1.0);
         assert_eq!(parsed_legacy.resolution_scale, 1.0);
         assert_eq!(parsed_legacy.openxr_runtime, "auto");
@@ -522,6 +544,7 @@ mod tests {
         let custom = VrUserConfig {
             snap_turn_degrees: 60.0,
             enable_dynamic_3d_reticle: false,
+            immersive_mode: true,
             enable_comfort_vignette: false,
             turret_stick_sensitivity: 1.75,
             tripod_aim_sensitivity: 1.65,
@@ -546,6 +569,7 @@ mod tests {
         assert!(updated.contains("enable1pArmIk = true"));
         assert!(updated.contains("showInHmdDebugPanel = false"));
         assert!(updated.contains("resolutionScale = 0.900"));
+        assert!(updated.contains("immersiveMode = true"));
         assert!(updated.contains("[OpenXR]"));
         assert!(updated.contains("openxrRuntime = vdxr"));
 
@@ -560,6 +584,7 @@ mod tests {
         let cfg = VrUserConfig {
             snap_turn_degrees: 30.0,
             enable_dynamic_3d_reticle: true,
+            immersive_mode: true,
             enable_comfort_vignette: false,
             turret_stick_sensitivity: 1.25,
             tripod_aim_sensitivity: 2.35,
@@ -571,6 +596,7 @@ mod tests {
         let out = update_bf1vr_ini_preserving_all(Some(partial), &cfg);
         assert!(out.contains("# user custom file"));
         assert!(out.contains("resolutionScale = 0.750"));
+        assert!(out.contains("immersiveMode = true"));
         assert!(out.contains("tripod_aim_sensitivity = 2.350"));
         assert!(out.contains("[OpenXR]"));
         assert!(out.contains("openxrRuntime = oculus"));
@@ -644,6 +670,23 @@ openxrRuntime = unsupported_runtime
         assert_eq!(rewritten.matches("tripod_aim_sensitivity =").count(), 1);
         assert!(!rewritten.contains("tripodAimSensitivity"));
         assert!(rewritten.contains("tripod_aim_sensitivity = 1.850"));
+    }
+
+    #[test]
+    fn bf1vr_ini_deduplicates_immersive_mode_alias() {
+        let alias = parse_bf1vr_ini("[ComfortAndVisuals]\nenableImmersiveMode = 1\n");
+        assert!(alias.immersive_mode);
+
+        let dup_ini = "# keep\n[ComfortAndVisuals]\nenableImmersiveMode = true\nimmersiveMode = false\n";
+        let next = VrUserConfig {
+            immersive_mode: true,
+            ..VrUserConfig::default()
+        };
+        let rewritten = update_bf1vr_ini_preserving_all(Some(dup_ini), &next);
+        assert!(rewritten.contains("# keep"));
+        assert_eq!(rewritten.matches("immersiveMode =").count(), 1);
+        assert!(!rewritten.contains("enableImmersiveMode"));
+        assert!(rewritten.contains("immersiveMode = true"));
     }
 
     #[test]

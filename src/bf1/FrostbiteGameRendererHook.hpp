@@ -142,6 +142,7 @@ struct StereoTickSnapshot {
     bool isRightHandTracked = false;
     bool isLeftHandTracked = false;
     bool allowVanillaHudPeek = false;
+    bool immersiveMode = false;
     bool isPhysicalCrouching = false;
     bool hide1pTorsoMesh = true;
     bool enable1pArmIk = true;
@@ -192,9 +193,10 @@ struct StereoTickSnapshot {
     VehicleOpticalSightShape opticalSightShape = VehicleOpticalSightShape::None;
     float vehicleDynamicRollVignetteStrength = 0.0f;
 
-    // Wave 13: 固定翼飞机向下投弹镜（低头 + LT）与骑兵疾驰冲刺跨线程快照
+    // Wave 13 / 16: 固定翼飞机向下投弹镜（低头 + LT）与骑兵疾驰/端枪冲刺跨线程快照
     bool aircraftDownwardBombSightActive = false;
     bool cavalrySprintHeld = false;
+    bool cavalryLanceChargeActive = false;
 };
 
 /**
@@ -232,6 +234,66 @@ inline float ComputeVehicleRollComfortVignette(
     const float rateStrength    = smoothStep01(kRateStartRadPs, kRateFullRadPs, rate);
     const float yawTurnStrength = kMaxYawTurnStrength * smoothStep01(kYawRateStartRadPs, kYawRateFullRadPs, yawRate);
     return std::clamp((std::max)({ angleStrength, rateStrength, yawTurnStrength }), 0.0f, 1.0f);
+}
+
+/**
+ * Wave 15 / 16 纯数学函数：骑兵动态按需抗晕黑边强度 [0.0f .. 0.85f]
+ *   - 驻停或慢走/轻跑 (!sprintHeld && !lanceChargeActive 且 horizSpeedMps < 6.8 && absVertSpeedMps < 1.35 && absYawRate < 0.45)：返回 0.0f；
+ *   - 端枪冲刺 (lanceChargeActive == true)：强制拉升强烈外围隧道暗角 (>= 0.80f，11.5/s 快速渐入) 凸显速度感与防晕；
+ *   - 全速冲刺、陡坡高速升降/跨障跳跃或高速急转弯时平滑渐入外围暗角，恢复平稳后自动完全淡出。
+ */
+inline float ComputeCavalryMotionComfortVignette(
+    bool sprintHeld,
+    float horizSpeedMps,
+    float absVertSpeedMps,
+    float absHorsePitchRad,
+    float absYawRateRadPerSec,
+    float dtSeconds,
+    float& ioSmoothedStrength,
+    bool lanceChargeActive = false) noexcept
+{
+    const float safeHoriz = (std::isfinite(horizSpeedMps) && horizSpeedMps > 0.0f) ? horizSpeedMps : 0.0f;
+    const float safeVert  = (std::isfinite(absVertSpeedMps)) ? std::fabs(absVertSpeedMps) : 0.0f;
+    const float safePitch = (std::isfinite(absHorsePitchRad)) ? std::fabs(absHorsePitchRad) : 0.0f;
+    const float safeYaw   = (std::isfinite(absYawRateRadPerSec)) ? std::fabs(absYawRateRadPerSec) : 0.0f;
+    const float safeDt    = (std::isfinite(dtSeconds) && dtSeconds > 0.0f)
+        ? std::clamp(dtSeconds, 0.001f, 0.10f)
+        : 0.0111f;
+
+    float target = 0.0f;
+    const bool calmCruise =
+        !sprintHeld &&
+        !lanceChargeActive &&
+        safeHoriz < 6.8f &&
+        safeVert < 1.35f &&
+        safeYaw < 0.45f;
+    if (!calmCruise) {
+        float sprintTerm = 0.0f;
+        if (sprintHeld && safeHoriz > 4.2f) {
+            sprintTerm = std::clamp((safeHoriz - 4.2f) / 5.5f, 0.0f, 1.0f) * 0.48f;
+        } else if (!sprintHeld && safeHoriz > 7.2f) {
+            sprintTerm = std::clamp((safeHoriz - 7.2f) / 4.5f, 0.0f, 1.0f) * 0.38f;
+        }
+        const float vertTerm = std::clamp((safeVert - 1.35f) / 3.40f, 0.0f, 1.0f) * 0.78f;
+        const float pitchTerm = (safeHoriz > 4.0f && safePitch > 0.22f)
+            ? std::clamp((safePitch - 0.22f) / 0.35f, 0.0f, 1.0f) * 0.52f
+            : 0.0f;
+        const float slopeJumpTerm = (std::max)(vertTerm, pitchTerm);
+        const float turnTerm = ComputeVehicleRollComfortVignette(0.0f, 0.0f, safeYaw);
+        const float chargeTerm = lanceChargeActive ? 0.80f : 0.0f;
+        target = std::clamp((std::max)({ sprintTerm, slopeJumpTerm, turnTerm, chargeTerm }), 0.0f, 0.85f);
+    }
+
+    const float prev = std::isfinite(ioSmoothedStrength) ? std::clamp(ioSmoothedStrength, 0.0f, 0.85f) : 0.0f;
+    const float riseRate = lanceChargeActive ? 11.5f : 9.0f;
+    const float rate = (target > prev) ? riseRate : 3.8f;
+    const float alpha = 1.0f - std::exp(-rate * safeDt);
+    float next = prev + (target - prev) * alpha;
+    if (next < 0.005f && target <= 0.001f) {
+        next = 0.0f;
+    }
+    ioSmoothedStrength = next;
+    return next;
 }
 
 /**
@@ -286,8 +348,14 @@ inline bool ShouldCull1pForegroundForOpticalPass(
     if (!isOpticalPass) {
         return false;
     }
-    return (cameraKind == ActiveCameraKind::InfantryFirstPerson) ||
-           (sightShape == VehicleOpticalSightShape::DownwardBombSight);
+    if (cameraKind == ActiveCameraKind::InfantryFirstPerson) {
+        return true;
+    }
+    // Wave 17.1: 飞机/飞艇按住 LT 开启向下投弹镜 (DownwardBombSight) 时恢复 +0x0FD0 1P 前景相机 +25m 剔除，
+    //            消除 Salmson 2 / Rumpler C.I 独有 ForegroundRenderCockpitMesh 座舱网格拉伸遮挡；
+    //            前向坦克/机枪光学镜 (CircularTelescopic / RectangularVisorSlit / DualTubeBinocular) 仍保持完整前景渲染。
+    return (cameraKind == ActiveCameraKind::VehicleOrTurret3D &&
+            sightShape == VehicleOpticalSightShape::DownwardBombSight);
 }
 
 /**

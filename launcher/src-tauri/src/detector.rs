@@ -21,7 +21,7 @@ use winreg::enums::{
 };
 use winreg::RegKey;
 
-pub const LAUNCHER_VERSION: &str = "0.0.4-beta2";
+pub const LAUNCHER_VERSION: &str = "0.0.4-beta3";
 pub const LEGACY_BF1_EXE_SIZE: u64 = 208_568_744;
 pub const LEGACY_BF1_EXE_SHA256: &str =
     "85AB9372867DA52E0E490E315499A2B06281CB0A9B524C50CAE0BA41D59139AA";

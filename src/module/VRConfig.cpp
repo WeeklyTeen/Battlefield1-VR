@@ -97,6 +97,10 @@ bool ApplyKeyValueUnsanitized(VRConfig& cfg, const std::string& rawKey, const st
         cfg.enableDynamic3DReticle = bVal;
         return true;
     }
+    if ((key == "immersivemode" || key == "enableimmersivemode") && ParseBoolValue(val, bVal)) {
+        cfg.immersiveMode = bVal;
+        return true;
+    }
     if (key == "snapturndegrees" && ParseFloatValue(val, fVal)) {
         cfg.snapTurnDegrees = fVal;
         return true;
@@ -342,6 +346,8 @@ std::string VRConfig::SerializeToString() const {
     ss << "comfortVignetteOuterRadius = " << clean.comfortVignetteOuterRadius << "\n";
     ss << "# Toggle 3D hit-depth dynamic reticle (false = pure hardcore iron sights)\n";
     ss << "enableDynamic3DReticle = " << (clean.enableDynamic3DReticle ? "true" : "false") << "\n";
+    ss << "# Immersive zero-UI mode during combat (hides all native BF1 UI and VR 3D overlays; menus & X-peek still restore UI)\n";
+    ss << "immersiveMode = " << (clean.immersiveMode ? "true" : "false") << "\n";
     ss << "# Multiplier on SteamVR recommended per-eye square resolution [0.50..2.00]\n";
     ss << "resolutionScale = " << clean.resolutionScale << "\n";
     ss << "# Cinema screen horizontal gaze deadzone (degrees) before lazy-follow recentering [10.0..60.0]\n";

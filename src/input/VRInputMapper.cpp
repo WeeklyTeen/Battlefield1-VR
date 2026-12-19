@@ -127,6 +127,15 @@ void VRInputMapper::Reset() {
     m_cavalrySwingHoldTimerSec = 0.0f;
     m_cavalrySwingCooldownSec = 0.0f;
     m_cavalrySwingReArmed = true;
+    m_cavalrySwingCooldownDurationSec = kCavalrySaberAttackCooldownSeconds;
+    m_cavalryMeleeBarFadeTimerSec = 0.0f;
+    m_cavalryMeleeEverTriggered = false;
+    m_cavalryLanceChargeActive = false;
+    m_cavalryLanceChargeTimerSec = 0.0f;
+    m_cavalryLanceChargeCooldownSec = 0.0f;
+    m_cavalryLanceChargeCooldownDurSec = kCavalryLanceChargeCooldownSeconds;
+    m_cavalryLanceChargeNeedsRelease = false;
+    m_cavalrySprintLatched = false;
     m_l3State = HoldButtonState{};
     m_r3State = HoldButtonState{};
     m_xState = HoldButtonState{};
@@ -890,6 +899,7 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
 
     if (inControlledVehicleSeat) {
         if (leftGripNow) {
+            m_cavalrySprintLatched = false;
             // Left Grip Chord active: mute seat-local driving & WASD movement completely
             out.vehicleDriveStick = XrVector2f{ 0.0f, 0.0f };
             out.moveHmdLocal      = XrVector2f{ 0.0f, 0.0f };
@@ -911,11 +921,16 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
             out.moveS = (out.moveHmdLocal.y < -kMoveKeyThreshold);
             out.moveD = (out.moveHmdLocal.x >  kMoveKeyThreshold);
             out.moveA = (out.moveHmdLocal.x < -kMoveKeyThreshold);
+            if (!input.inCavalryRider || rawLeftStick.y < 0.05f || rawLeftStickLen < 0.25f) {
+                m_cavalrySprintLatched = false;
+            } else if (input.leftInput.thumbstickClick && rawLeftStick.y >= 0.15f) {
+                m_cavalrySprintLatched = true;
+            }
             out.cavalrySprintHeld =
                 input.inCavalryRider &&
                 std::isfinite(rawLeftStickLen) &&
-                (rawLeftStickLen > safeCfg.autoSprintStickThreshold) &&
-                (rawLeftStick.y >= -0.15f);
+                (rawLeftStick.y >= -0.15f) &&
+                ((rawLeftStickLen > safeCfg.autoSprintStickThreshold) || m_cavalrySprintLatched);
         }
         out.autoSprintHeld = false;
     } else if (isInfantryPassenger6DoF) {
@@ -1020,7 +1035,7 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
         out.virtualGunstockActive  = out.stabilizeAimHeld;
     } else if (input.inCavalryRider) {
         out.opticalScopeActive     = false;
-        out.engineSecondaryUseHeld = out.stabilizeAimHeld;
+        out.engineSecondaryUseHeld = input.inCavalryMeleeWeapon ? false : out.stabilizeAimHeld;
         out.virtualGunstockActive  = out.stabilizeAimHeld;
     } else if (inControlledVehicleSeat) {
         out.opticalScopeActive     = (input.mountedWeaponHasOpticalScope && out.stabilizeAimHeld);
@@ -1068,10 +1083,11 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
     out.foregrip.distanceToAnchorMeters = distToForegrip;
 
     const bool wasTwoHanded = m_isTwoHandedGripping;
-    if (suppressInfantryBodyZones) {
+    const bool allowSeatForegrip = !suppressInfantryBodyZones || (input.inCavalryRider && input.inCavalryRifleWeapon);
+    if (!allowSeatForegrip) {
         // Wave 5 / Wave 12: Do NOT run infantry foregrip snap in controlled vehicle seats;
         // tripod spade-grips are reported explicitly via mountedLeftGripHeld / mountedRightGripHeld.
-        // W4 Open Infantry Passenger (suppressInfantryBodyZones == false) keeps full 2H foregrip!
+        // W4 Open Infantry Passenger & Wave 15 D5 Cavalry Rifle keep full 2H foregrip!
         m_isTwoHandedGripping = false;
     } else if (!m_isTwoHandedGripping) {
         if (effectiveAllowForegrip &&
@@ -1213,11 +1229,13 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
             m_smoothedWeaponRot = targetRot;
             m_hasSmoothedWeaponPose = true;
         } else {
-            const bool applyWeightDamping =
-                !suppressInfantryBodyZones &&
+            const bool cavalryMeleeDamping = input.inCavalryRider && input.inCavalryMeleeWeapon;
+            const bool applyInfantryOrCavRifleDamping =
+                (!suppressInfantryBodyZones || (input.inCavalryRider && input.inCavalryRifleWeapon)) &&
                 !input.isOneHandedWeapon &&
                 !m_isTwoHandedGripping &&
                 (safeCfg.oneHandedWeightDamping > 0.001f);
+            const bool applyWeightDamping = cavalryMeleeDamping || applyInfantryOrCavRifleDamping;
             const bool applyVirtualGunstock =
                 (out.virtualGunstockActive && (safeCfg.virtualGunstockStrength > 0.001f)) ||
                 highMagOpticalSmoothing;
@@ -1230,7 +1248,16 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
                 float rotHz = 1e6f;
                 float posHz = 1e6f;
 
-                if (applyWeightDamping) {
+                if (cavalryMeleeDamping) {
+                    const float dampScale = std::clamp(safeCfg.oneHandedWeightDamping, 0.45f, 2.50f);
+                    if (input.inCavalryLanceWeapon) {
+                        rotHz = std::min(rotHz, 5.5f / dampScale);
+                        posHz = std::min(posHz, 12.5f / dampScale);
+                    } else {
+                        rotHz = std::min(rotHz, 9.5f / dampScale);
+                        posHz = std::min(posHz, 18.0f / dampScale);
+                    }
+                } else if (applyInfantryOrCavRifleDamping) {
                     const float mass = std::max(0.05f, ComputeOneHandedMassFactor(input.activeWeaponClass, safeCfg.oneHandedWeightDamping));
                     rotHz = std::min(rotHz, 13.5f / mass);
                     posHz = std::min(posHz, 22.0f / mass);
@@ -1258,6 +1285,127 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
 
     out.effectiveRightWeaponPose = effectiveRightWeaponPose;
     out.effectiveRightWeaponPoseValid = rightWeaponValid;
+
+    const bool wasLanceChargeCoolingDown = (m_cavalryLanceChargeCooldownSec > 0.0f);
+    if (m_cavalryLanceChargeCooldownSec > 0.0f) {
+        m_cavalryLanceChargeCooldownSec = std::max(0.0f, m_cavalryLanceChargeCooldownSec - dt);
+    }
+    if (!out.stabilizeAimHeld) {
+        m_cavalryLanceChargeNeedsRelease = false;
+    }
+
+    // Wave 16: D5 Cavalry Lance Impale Charge (枪尖大致朝前 + 冲刺状态 + 长按 LT 持续维持；松开 LT 立即结束进入冷却)
+    if (input.inCavalryRider && input.inCavalryLanceWeapon) {
+        if (wasLanceChargeCoolingDown && m_cavalryLanceChargeCooldownSec <= 0.0f) {
+            EmitHaptic(xr::WeaponHapticKind::ForegripSnap);
+        }
+
+        XrVector3f horseFwdStage{ 0.0f, 0.0f, -1.0f };
+        if (input.hasCavalryHorseForwardStage) {
+            horseFwdStage = input.cavalryHorseForwardStage;
+        } else if (input.hmdPoseValid) {
+            horseFwdStage = RotateVecByQuat(input.hmdPose.orientation, XrVector3f{ 0.0f, 0.0f, -1.0f });
+        }
+        // Wave 16.1: 按真实视觉 2.5m 长枪枪尖向量（手柄握把/虎口轴，相对枪管前向轴上扬 +38°）判定端枪冲刺扇区！
+        DirectX::XMFLOAT3 lanceTipStage(0.0f, 1.0f, 0.0f);
+        if (rightWeaponValid) {
+            const XrVector3f barrelFwdStage =
+                RotateVecByQuat(effectiveRightWeaponPose.orientation, XrVector3f{ 0.0f, 0.0f, -1.0f });
+            const XrVector3f barrelUpStage =
+                RotateVecByQuat(effectiveRightWeaponPose.orientation, XrVector3f{ 0.0f, 1.0f, 0.0f });
+            lanceTipStage = bf1::FrostbiteWeaponBridge::ComputeCavalryLanceTipDirectionFromXrAxes(
+                DirectX::XMFLOAT3(barrelFwdStage.x, barrelFwdStage.y, barrelFwdStage.z),
+                DirectX::XMFLOAT3(barrelUpStage.x, barrelUpStage.y, barrelUpStage.z));
+        }
+        const bool couchedStart = bf1::FrostbiteWeaponBridge::IsCavalryLanceCouchedForwardPose(
+            lanceTipStage,
+            DirectX::XMFLOAT3(horseFwdStage.x, 0.0f, horseFwdStage.z),
+            kCavalryLanceCouchMaxYawDeg,
+            kCavalryLanceCouchMaxPitchDeg,
+            kCavalryLanceCouchMinPitchDeg);
+        const bool couchedContinue = bf1::FrostbiteWeaponBridge::IsCavalryLanceCouchedForwardPose(
+            lanceTipStage,
+            DirectX::XMFLOAT3(horseFwdStage.x, 0.0f, horseFwdStage.z),
+            kCavalryLanceContinueMaxYawDeg,
+            kCavalryLanceContinueMaxPitchDeg,
+            kCavalryLanceContinueMinPitchDeg);
+
+        const bool sprintAndForwardStart =
+            out.cavalrySprintHeld &&
+            (out.vehicleDriveStick.y >= 0.20f);
+        const bool sprintAndForwardKeep =
+            out.cavalrySprintHeld &&
+            (out.vehicleDriveStick.y >= 0.15f);
+
+        if (!m_cavalryLanceChargeActive) {
+            if ((leftTriggerJustPressed || out.stabilizeAimHeld) &&
+                !m_cavalryLanceChargeNeedsRelease &&
+                m_cavalryLanceChargeCooldownSec <= 0.0f &&
+                sprintAndForwardStart &&
+                couchedStart)
+            {
+                m_cavalryLanceChargeActive = true;
+                m_cavalryLanceChargeTimerSec = kCavalryLanceChargeDurationSeconds;
+                EmitHaptic(xr::WeaponHapticKind::Shotgun);
+            }
+        } else {
+            m_cavalryLanceChargeTimerSec = std::max(0.0f, m_cavalryLanceChargeTimerSec - dt);
+            const bool keepCharging =
+                out.stabilizeAimHeld &&
+                sprintAndForwardKeep &&
+                couchedContinue &&
+                (m_cavalryLanceChargeTimerSec > 0.0f);
+            if (!keepCharging) {
+                const float usedFrac = std::clamp(
+                    1.0f - (m_cavalryLanceChargeTimerSec / kCavalryLanceChargeDurationSeconds),
+                    0.25f,
+                    1.0f);
+                m_cavalryLanceChargeCooldownDurSec = kCavalryLanceChargeCooldownSeconds * usedFrac;
+                m_cavalryLanceChargeCooldownSec = m_cavalryLanceChargeCooldownDurSec;
+                if (out.stabilizeAimHeld) {
+                    m_cavalryLanceChargeNeedsRelease = true;
+                }
+                m_cavalryLanceChargeActive = false;
+                m_cavalryLanceChargeTimerSec = 0.0f;
+            }
+        }
+
+        out.cavalryLanceChargeActive = m_cavalryLanceChargeActive;
+        // 长按维持 BF1 原生 Zoom / LT 输入；松开 LT 即刻退出端枪冲刺！
+        out.engineSecondaryUseHeld = m_cavalryLanceChargeActive;
+
+        if (m_cavalryLanceChargeActive) {
+            out.showLanceChargeRing = true;
+            out.lanceChargeRingIsCooldown = false;
+            out.lanceChargeRingProgress = std::clamp(
+                m_cavalryLanceChargeTimerSec / kCavalryLanceChargeDurationSeconds,
+                0.0f,
+                1.0f);
+            out.lanceChargeRingAlpha = 1.0f;
+        } else if (m_cavalryLanceChargeCooldownSec > 0.0f) {
+            out.showLanceChargeRing = true;
+            out.lanceChargeRingIsCooldown = true;
+            out.lanceChargeRingProgress = std::clamp(
+                1.0f - (m_cavalryLanceChargeCooldownSec / std::max(0.10f, m_cavalryLanceChargeCooldownDurSec)),
+                0.0f,
+                1.0f);
+            out.lanceChargeRingAlpha = 0.72f;
+        } else {
+            out.showLanceChargeRing = false;
+            out.lanceChargeRingIsCooldown = false;
+            out.lanceChargeRingProgress = 1.0f;
+            out.lanceChargeRingAlpha = 0.0f;
+        }
+    } else {
+        m_cavalryLanceChargeActive = false;
+        m_cavalryLanceChargeTimerSec = 0.0f;
+        m_cavalryLanceChargeNeedsRelease = false;
+        out.cavalryLanceChargeActive = false;
+        out.showLanceChargeRing = false;
+        out.lanceChargeRingIsCooldown = false;
+        out.lanceChargeRingProgress = 1.0f;
+        out.lanceChargeRingAlpha = 0.0f;
+    }
 
     if (m_isTwoHandedGripping && bothHandsValid) {
         XrVector3f rawFwd{}, rawUp{}, rawRight{};
@@ -1651,8 +1799,10 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
             !m_isTwoHandedGripping &&
             !periscopeTwoHandStabilize &&
             !m_leftChestGrenadeArmed;
+        const bool cavalryRifleTwoHandLock = input.inCavalryRider && m_isTwoHandedGripping;
         const bool leftChordActive =
-            (inControlledVehicleSeat && leftGripNow) || w4LeftChordEligible;
+            !cavalryRifleTwoHandLock &&
+            ((inControlledVehicleSeat && leftGripNow) || w4LeftChordEligible);
 
         if (leftChordActive) {
             out.vehicleLeftChordHeld = true;
@@ -1791,69 +1941,123 @@ VRInputFrameOutput VRInputMapper::Update(const VRInputFrameInput& input, const V
     }
     out.chestGrenadeArmed = (m_rightChestGrenadeArmed || m_leftChestGrenadeArmed);
 
-    // --- 4f. Wave 13: D5 Cavalry Physical Right-Hand Saber / Lance Swing Detector ---
+    // --- 4f. Wave 13 / 15: D5 Cavalry Melee Dual Trigger (Swing + RT), Strict Cooldown (0.65s/0.95s) & MC Recharge Bar ---
     if (m_cavalrySwingHoldTimerSec > 0.0f) {
         m_cavalrySwingHoldTimerSec = std::max(0.0f, m_cavalrySwingHoldTimerSec - dt);
     }
+    const bool wasCoolingDown = (m_cavalrySwingCooldownSec > 0.0f);
     if (m_cavalrySwingCooldownSec > 0.0f) {
         m_cavalrySwingCooldownSec = std::max(0.0f, m_cavalrySwingCooldownSec - dt);
     }
 
-    if (input.inCavalryRider && input.inCavalryMeleeWeapon && rightWeaponValid) {
-        const XrVector3f curRelPos = input.hmdPoseValid
-            ? XrVector3f{
-                rightPalmPos.x - input.hmdPose.position.x,
-                rightPalmPos.y - input.hmdPose.position.y,
-                rightPalmPos.z - input.hmdPose.position.z }
-            : rightPalmPos;
-        const XrQuaternionf& rawHandRot = rightGripValid
-            ? input.rightHandPose.pose.orientation
-            : input.rightAimPose.pose.orientation;
-        const XMVECTOR qCurr = SafeNormalizeQuaternion(rawHandRot);
-
-        bool swingTriggered = false;
-        if (m_hasPrevCavalryHandSample && dt > 1e-4f && dt < 0.25f) {
-            const float linearSpeedMps = Distance3(curRelPos, m_prevCavalryRightHandRelPos) / dt;
-            const XMVECTOR qPrev = SafeNormalizeQuaternion(m_prevCavalryRightHandRot);
-            const float dotAbs = std::clamp(std::abs(XMVectorGetX(XMQuaternionDot(qPrev, qCurr))), 0.0f, 1.0f);
-            const float angularSpeedRadPs = (2.0f * std::acos(dotAbs)) / dt;
-
-            if (std::isfinite(linearSpeedMps) && linearSpeedMps < kCavalrySwingReArmSpeedMps) {
-                m_cavalrySwingReArmed = true;
-            }
-
-            if (EvaluateCavalryMeleeSwingTrigger(
-                    linearSpeedMps,
-                    angularSpeedRadPs,
-                    true,
-                    rightGripNow,
-                    m_cavalrySwingCooldownSec,
-                    m_cavalrySwingReArmed))
-            {
-                swingTriggered = true;
-                m_cavalrySwingHoldTimerSec = kCavalrySwingHoldSeconds;
-                m_cavalrySwingCooldownSec  = kCavalrySwingCooldownSeconds;
-                m_cavalrySwingReArmed      = false;
-                EmitHaptic(xr::WeaponHapticKind::Shotgun);
-            }
+    if (input.inCavalryRider && input.inCavalryMeleeWeapon) {
+        if (wasCoolingDown && m_cavalrySwingCooldownSec <= 0.0f) {
+            // Cooldown just hit 100% ready: emit light tactile snap & start post-full bar fade-out
+            EmitHaptic(xr::WeaponHapticKind::ForegripSnap);
+            m_cavalryMeleeBarFadeTimerSec = kCavalryMeleeBarPostFullFadeSeconds;
+        } else if (m_cavalrySwingCooldownSec <= 0.0f && m_cavalryMeleeBarFadeTimerSec > 0.0f) {
+            m_cavalryMeleeBarFadeTimerSec = std::max(0.0f, m_cavalryMeleeBarFadeTimerSec - dt);
         }
 
-        m_prevCavalryRightHandRelPos = curRelPos;
-        m_prevCavalryRightHandRot = math::XMToXrQuaternion(qCurr);
-        m_hasPrevCavalryHandSample = true;
+        const bool rawRtJustPressed = out.fireJustPressed;
+        bool swingTriggered = false;
+        if (rightWeaponValid) {
+            const XrVector3f curRelPos = input.hmdPoseValid
+                ? XrVector3f{
+                    rightPalmPos.x - input.hmdPose.position.x,
+                    rightPalmPos.y - input.hmdPose.position.y,
+                    rightPalmPos.z - input.hmdPose.position.z }
+                : rightPalmPos;
+            const XrQuaternionf& rawHandRot = rightGripValid
+                ? input.rightHandPose.pose.orientation
+                : input.rightAimPose.pose.orientation;
+            const XMVECTOR qCurr = SafeNormalizeQuaternion(rawHandRot);
 
-        if (m_cavalrySwingHoldTimerSec > 0.0f) {
-            out.cavalrySwingFireActive = true;
-            if (swingTriggered && !out.fireHeld) {
-                out.fireJustPressed = true;
+            if (m_hasPrevCavalryHandSample && dt > 1e-4f && dt < 0.25f) {
+                const float linearSpeedMps = Distance3(curRelPos, m_prevCavalryRightHandRelPos) / dt;
+                const XMVECTOR qPrev = SafeNormalizeQuaternion(m_prevCavalryRightHandRot);
+                const float dotAbs = std::clamp(std::abs(XMVectorGetX(XMQuaternionDot(qPrev, qCurr))), 0.0f, 1.0f);
+                const float angularSpeedRadPs = (2.0f * std::acos(dotAbs)) / dt;
+
+                if (std::isfinite(linearSpeedMps) && linearSpeedMps < kCavalrySwingReArmSpeedMps) {
+                    m_cavalrySwingReArmed = true;
+                }
+
+                if (EvaluateCavalryMeleeSwingTrigger(
+                        linearSpeedMps,
+                        angularSpeedRadPs,
+                        true,
+                        rightGripNow,
+                        m_cavalrySwingCooldownSec,
+                        m_cavalrySwingReArmed))
+                {
+                    swingTriggered = true;
+                }
             }
-            out.fireHeld = true;
+
+            m_prevCavalryRightHandRelPos = curRelPos;
+            m_prevCavalryRightHandRot = math::XMToXrQuaternion(qCurr);
+            m_hasPrevCavalryHandSample = true;
+        } else {
+            m_hasPrevCavalryHandSample = false;
+        }
+
+        if (out.cavalryLanceChargeActive) {
+            // Suppress normal melee swings & RT clicks during couched Lance Charge so the impale charge isn't interrupted
+            m_cavalrySwingHoldTimerSec = 0.0f;
+            out.cavalrySwingFireActive = false;
+            out.fireHeld = false;
+            out.fireJustPressed = false;
+        } else {
+            const bool rtMeleeTriggered = rawRtJustPressed && (m_cavalrySwingCooldownSec <= 0.0f);
+            bool attackTriggeredNow = false;
+            if ((swingTriggered || rtMeleeTriggered) && m_cavalrySwingCooldownSec <= 0.0f) {
+                const float cdDur = input.inCavalryLanceWeapon
+                    ? kCavalryLanceAttackCooldownSeconds
+                    : kCavalrySaberAttackCooldownSeconds;
+                m_cavalrySwingHoldTimerSec = kCavalrySwingHoldSeconds;
+                m_cavalrySwingCooldownSec = cdDur;
+                m_cavalrySwingCooldownDurationSec = cdDur;
+                m_cavalryMeleeBarFadeTimerSec = kCavalryMeleeBarPostFullFadeSeconds;
+                m_cavalryMeleeEverTriggered = true;
+                m_cavalrySwingReArmed = false;
+                EmitHaptic(xr::WeaponHapticKind::Shotgun);
+                attackTriggeredNow = true;
+            }
+            out.cavalrySwingFireActive = (m_cavalrySwingHoldTimerSec > 0.0f);
+            out.fireHeld = out.cavalrySwingFireActive;
+            out.fireJustPressed = attackTriggeredNow;
+        }
+
+        if (m_cavalrySwingCooldownSec > 0.0f) {
+            out.showMeleeRechargeBar = true;
+            out.meleeRechargeProgress = std::clamp(
+                1.0f - (m_cavalrySwingCooldownSec / std::max(0.05f, m_cavalrySwingCooldownDurationSec)),
+                0.0f,
+                1.0f);
+            out.meleeRechargeBarAlpha = 1.0f;
+        } else if (m_cavalryMeleeEverTriggered && m_cavalryMeleeBarFadeTimerSec > 0.0f) {
+            out.showMeleeRechargeBar = true;
+            out.meleeRechargeProgress = 1.0f;
+            out.meleeRechargeBarAlpha = std::clamp(
+                m_cavalryMeleeBarFadeTimerSec / kCavalryMeleeBarPostFullFadeSeconds,
+                0.0f,
+                1.0f);
+        } else {
+            out.showMeleeRechargeBar = false;
+            out.meleeRechargeProgress = 1.0f;
+            out.meleeRechargeBarAlpha = 0.0f;
         }
     } else {
         m_hasPrevCavalryHandSample = false;
         m_cavalrySwingHoldTimerSec = 0.0f;
         m_cavalrySwingReArmed = true;
+        m_cavalryMeleeBarFadeTimerSec = 0.0f;
+        m_cavalryMeleeEverTriggered = false;
         out.cavalrySwingFireActive = false;
+        out.showMeleeRechargeBar = false;
+        out.meleeRechargeProgress = 1.0f;
+        out.meleeRechargeBarAlpha = 0.0f;
     }
 
     // =========================================================================

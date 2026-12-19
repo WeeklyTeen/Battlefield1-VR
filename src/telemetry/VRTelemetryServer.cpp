@@ -690,6 +690,7 @@ std::string VRTelemetryServer::BuildStatusJsonLocked() const {
         << "\"comfortVignetteInnerRadius\":" << cfg.comfortVignetteInnerRadius << ","
         << "\"comfortVignetteOuterRadius\":" << cfg.comfortVignetteOuterRadius << ","
         << "\"enableDynamic3DReticle\":" << (cfg.enableDynamic3DReticle ? "true" : "false") << ","
+        << "\"immersiveMode\":" << (cfg.immersiveMode ? "true" : "false") << ","
         << "\"resolutionScale\":" << cfg.resolutionScale << ","
         << "\"snapTurnDegrees\":" << cfg.snapTurnDegrees << ","
         << "\"autoSprintStickThreshold\":" << cfg.autoSprintStickThreshold << ","

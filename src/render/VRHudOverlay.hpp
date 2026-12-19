@@ -35,6 +35,7 @@ struct HudOverlayFrameData {
 
     // ---- Config & Comfort ----
     bool enableDynamic3DReticle = true;
+    bool immersiveMode = false;
     bool enableComfortVignette = true;
     float comfortVignetteInnerRadius = 0.36f;
     float comfortVignetteOuterRadius = 0.54f;
@@ -146,6 +147,15 @@ struct HudOverlayFrameData {
     // ---- Branch 1: One-time 8s non-blocking driver FrameGen warning banner (top of HMD FOV) ----
     bool showFrameGenWarningBanner = false;
     float frameGenWarningAlpha = 0.0f; // [0.0 .. 1.0] smooth fade-in/out
+
+    // ---- Wave 15 / 16: MC-style Cavalry Melee Recharge Bar & Couched Lance Charge Circular Arc Ring ----
+    bool showMeleeRechargeBar = false;
+    float meleeRechargeProgress = 1.0f;
+    float meleeRechargeBarAlpha = 0.0f;
+    bool showLanceChargeRing = false;
+    float lanceChargeRingProgress = 1.0f;
+    bool lanceChargeRingIsCooldown = false;
+    float lanceChargeRingAlpha = 0.0f;
 };
 
 /**

@@ -1,6 +1,6 @@
 [package]
 name = "bf1vr-launcher"
-version = "0.0.4-beta.2"
+version = "0.0.4-beta.3"
 description = "Battlefield 1 VR Mod Launcher"
 edition = "2021"
 

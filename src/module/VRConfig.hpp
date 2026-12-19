@@ -18,6 +18,7 @@ struct VRConfig {
     float comfortVignetteInnerRadius = 0.36f;
     float comfortVignetteOuterRadius = 0.54f;
     bool enableDynamic3DReticle = true;
+    bool immersiveMode = false;
     float resolutionScale = 1.0f;
     float cinemaFollowYawThresholdDeg = 28.0f;   // [10.0 .. 60.0] horizontal gaze deadzone before Cinema screen glides back to center
     float cinemaFollowPitchThresholdDeg = 18.0f; // [8.0 .. 45.0] vertical gaze deadzone before Cinema screen glides back to center

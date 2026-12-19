@@ -11,7 +11,7 @@
     <header class="topbar">
       <div class="brand">
         <h1 class="brand-title">战地风云 1 VR</h1>
-        <span class="brand-version" id="launcher-version">0.0.4-beta2</span>
+        <span class="brand-version" id="launcher-version">0.0.4-beta3</span>
       </div>
       <nav class="tabs" role="tablist" aria-label="功能切换">
         <button
@@ -813,6 +813,17 @@
           <div class="settings-divider"></div>
 
           <div class="toggle-list">
+            <label class="toggle-row" for="ctrl-immersive-mode">
+              <span class="toggle-copy">
+                <span class="field-label">沉浸模式（关闭所有 UI 元素）</span>
+                <span class="field-desc">战斗中关闭全部游戏原生界面（含队友/目标标与字幕）及 VR 3D 准星与微件，仅在菜单或按住 X 键时恢复</span>
+              </span>
+              <span class="switch">
+                <input type="checkbox" id="ctrl-immersive-mode">
+                <span class="switch-track"></span>
+              </span>
+            </label>
+
             <label class="toggle-row" for="ctrl-reticle">
               <span class="toggle-copy">
                 <span class="field-label">显示 3D 动态准星</span>

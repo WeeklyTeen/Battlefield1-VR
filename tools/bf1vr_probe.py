@@ -43,7 +43,7 @@ KNOWN_ACTIONS = {
 
 KNOWN_CONFIG_KEYS = {
     "enablecomfortvignette", "comfortvignetteinnerradius", "comfortvignetteouterradius",
-    "enabledynamic3dreticle", "resolutionscale", "snapturndegrees",
+    "enabledynamic3dreticle", "immersivemode", "resolutionscale", "snapturndegrees",
     "autosprintstickthreshold", "physicalcrouchdropmeters",
     "foregripsnapradiusmeters", "foregripreleaseradiusmeters",
     "foregriphintradiusmeters", "hapticsstrength",

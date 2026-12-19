@@ -2150,6 +2150,7 @@ bool VRGamePresenter::LatchStereoTickOnMainThread(
     outSnapshot.isRightHandTracked             = m_sharedIsRightHandTracked;
     outSnapshot.isLeftHandTracked              = m_sharedIsLeftHandTracked;
     outSnapshot.allowVanillaHudPeek            = m_sharedAllowVanillaHudPeek;
+    outSnapshot.immersiveMode                  = m_sharedImmersiveMode;
     outSnapshot.isPhysicalCrouching            = m_sharedIsPhysicalCrouching;
     outSnapshot.hide1pTorsoMesh                = m_sharedHide1pTorsoMesh;
     outSnapshot.enable1pArmIk                  = m_sharedEnable1pArmIk;
@@ -2186,6 +2187,7 @@ bool VRGamePresenter::LatchStereoTickOnMainThread(
     outSnapshot.airshipDownwardBombSightActive  = m_sharedAirshipDownwardBombSightActive;
     outSnapshot.aircraftDownwardBombSightActive = m_sharedAircraftDownwardBombSightActive;
     outSnapshot.cavalrySprintHeld               = m_sharedCavalrySprintHeld;
+    outSnapshot.cavalryLanceChargeActive        = m_sharedCavalryLanceChargeActive;
     outSnapshot.requestedVehicleSlot            = m_sharedPendingRequestedVehicleSlot;
     m_sharedPendingRequestedVehicleSlot         = -1;
     return true;
@@ -2337,6 +2339,7 @@ void VRGamePresenter::PublishPoseSnapshotToMainThread(
     m_sharedIsLeftHandTracked      = leftHandTracked;
     m_sharedAllowVanillaHudPeek    = m_lastInputOutput.peekFullHudHeld ||
                                      (activeViewMode == VRViewMode::Cinema);
+    m_sharedImmersiveMode          = cfg.immersiveMode;
     m_sharedIsPhysicalCrouching    = m_lastInputOutput.isPhysicalCrouching;
     m_sharedHide1pTorsoMesh        = cfg.hide1pTorsoMesh;
     m_sharedEnable1pArmIk          = cfg.enable1pArmIk;
@@ -2362,6 +2365,7 @@ void VRGamePresenter::PublishPoseSnapshotToMainThread(
     m_sharedAirshipDownwardBombSightActive  = xrFocusedNow && (activeViewMode == VRViewMode::DirectHMD) && m_lastInputOutput.airshipDownwardBombSightActive;
     m_sharedAircraftDownwardBombSightActive = xrFocusedNow && (activeViewMode == VRViewMode::DirectHMD) && m_lastInputOutput.aircraftDownwardBombSightActive;
     m_sharedCavalrySprintHeld               = xrFocusedNow && (activeViewMode == VRViewMode::DirectHMD) && m_lastInputOutput.cavalrySprintHeld;
+    m_sharedCavalryLanceChargeActive        = xrFocusedNow && (activeViewMode == VRViewMode::DirectHMD) && m_lastInputOutput.cavalryLanceChargeActive;
 
     if (m_lastInputOutput.foregrip.isTwoHandedGripping && rightWeaponTracked) {
         m_sharedHasTwoHandedPose = true;
@@ -2758,7 +2762,8 @@ void VRGamePresenter::UpdateInteraction(
     float dtSeconds,
     const bf1::WeaponBridgeState& weaponState,
     VRViewMode activeViewMode,
-    VRConfig& cfg)
+    VRConfig& cfg,
+    const DirectX::XMFLOAT4X4* stageToWorldMat)
 {
     if (!m_xrActions) return;
 
@@ -2833,6 +2838,7 @@ void VRGamePresenter::UpdateInteraction(
         (activeViewMode == VRViewMode::DirectHMD) &&
         ((((m_activeCameraKind == bf1::ActiveCameraKind::InfantryFirstPerson) || weaponState.inVehiclePassenger6DoF) &&
           !weaponState.isOneHandedWeapon) ||
+         (weaponState.inCavalryRider && weaponState.inCavalryRifleWeapon) ||
          (weaponState.inMountedWeapon && !weaponState.inVehicleDriver && !weaponState.inFixedWingPilot && !weaponState.inCavalryRider && !weaponState.isMountedWeaponDamped && !weaponState.inIndirectArtillery));
     mapperIn.isOneHandedWeapon            = weaponState.isOneHandedWeapon;
     mapperIn.activeWeaponClass            = weaponState.rawWeaponClass;
@@ -2850,6 +2856,28 @@ void VRGamePresenter::UpdateInteraction(
     mapperIn.aircraftBombSlotActive       = weaponState.aircraftBombSlotActive;
     mapperIn.inCavalryRider               = weaponState.inCavalryRider;
     mapperIn.inCavalryMeleeWeapon         = weaponState.inCavalryMeleeWeapon;
+    mapperIn.inCavalryLanceWeapon         = weaponState.inCavalryLanceWeapon;
+    mapperIn.inCavalryRifleWeapon         = weaponState.inCavalryRifleWeapon;
+    if (weaponState.inCavalryRider && weaponState.hasMountHullTransform && stageToWorldMat != nullptr) {
+        const XMMATRIX stageToWorld = XMLoadFloat4x4(stageToWorldMat);
+        XMVECTOR det{};
+        const XMMATRIX worldToStage = XMMatrixInverse(&det, stageToWorld);
+        if (std::fabs(XMVectorGetX(det)) > 1e-6f) {
+            const XMVECTOR horseFwdWorld = XMVectorSet(
+                -std::sin(weaponState.mountHullYawRad),
+                0.0f,
+                -std::cos(weaponState.mountHullYawRad),
+                0.0f);
+            const XMVECTOR horseFwdStage = XMVector3TransformNormal(horseFwdWorld, worldToStage);
+            const float hx = XMVectorGetX(horseFwdStage);
+            const float hz = XMVectorGetZ(horseFwdStage);
+            const float hLen = std::hypot(hx, hz);
+            if (std::isfinite(hLen) && hLen > 1e-4f) {
+                mapperIn.hasCavalryHorseForwardStage = true;
+                mapperIn.cavalryHorseForwardStage = { hx / hLen, 0.0f, hz / hLen };
+            }
+        }
+    }
 
     // Detect physical iron-sight aiming using true palm-to-HMD distance (GripPose preferred, AimPose fallback)
     bool raisedToEye = false;
@@ -2921,6 +2949,7 @@ void VRGamePresenter::UpdateInteraction(
             m_sharedAirshipDownwardBombSightActive = false;
             m_sharedAircraftDownwardBombSightActive = false;
             m_sharedCavalrySprintHeld = false;
+            m_sharedCavalryLanceChargeActive = false;
             m_sharedPendingRequestedVehicleSlot = -1;
         }
         return;
@@ -3002,6 +3031,7 @@ void VRGamePresenter::UpdateInteraction(
             m_sharedAirshipDownwardBombSightActive = false;
             m_sharedAircraftDownwardBombSightActive = false;
             m_sharedCavalrySprintHeld = false;
+            m_sharedCavalryLanceChargeActive = false;
             m_sharedPendingRequestedVehicleSlot = -1;
         }
         m_hasSmoothedScopeCenter[0] = false;
@@ -3990,6 +4020,7 @@ void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
         (currentPass.cameraKind == bf1::ActiveCameraKind::InfantryFirstPerson) ||
         weaponState.inVehiclePassenger6DoF;
     hudData.enableDynamic3DReticle     = cfg.enableDynamic3DReticle;
+    hudData.immersiveMode              = cfg.immersiveMode;
     hudData.enableComfortVignette      = cfg.enableComfortVignette;
     hudData.comfortVignetteInnerRadius = cfg.comfortVignetteInnerRadius;
     hudData.comfortVignetteOuterRadius = cfg.comfortVignetteOuterRadius;
@@ -4165,6 +4196,13 @@ void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
     hudData.vehicleDynamicRollVignette   = (activeViewMode == VRViewMode::DirectHMD)
         ? std::clamp(currentPass.vehicleDynamicRollVignetteStrength, 0.0f, 1.0f)
         : 0.0f;
+    hudData.showMeleeRechargeBar         = (activeViewMode == VRViewMode::DirectHMD) && m_lastInputOutput.showMeleeRechargeBar;
+    hudData.meleeRechargeProgress        = m_lastInputOutput.meleeRechargeProgress;
+    hudData.meleeRechargeBarAlpha        = m_lastInputOutput.meleeRechargeBarAlpha;
+    hudData.showLanceChargeRing          = (activeViewMode == VRViewMode::DirectHMD) && m_lastInputOutput.showLanceChargeRing;
+    hudData.lanceChargeRingProgress      = m_lastInputOutput.lanceChargeRingProgress;
+    hudData.lanceChargeRingIsCooldown    = m_lastInputOutput.lanceChargeRingIsCooldown;
+    hudData.lanceChargeRingAlpha         = m_lastInputOutput.lanceChargeRingAlpha;
 
     // Branch 1: One-time 8-second gentle non-blocking warning banner when driver FrameGen (Smooth Motion / AFMF) is detected
     if (m_frameGenBannerArmPending.exchange(false, std::memory_order_acq_rel)) {
@@ -4187,6 +4225,7 @@ void VRGamePresenter::CompositeAndSubmitOpenXRFrame(
     if (activeViewMode == VRViewMode::DirectHMD &&
         isIndirectArtilleryMapSeat &&
         !weaponState.inMortarShellCamera &&
+        !cfg.immersiveMode &&
         currentPass.hasStageToWorldMatrix &&
         m_mortarMapVB)
     {
@@ -4982,7 +5021,8 @@ void VRGamePresenter::ProcessOpenXrFrame(const AsyncXrFramePacket& pkt, bool onA
             pkt.dtSeconds,
             pkt.weaponState,
             pkt.activeViewMode,
-            workCfg);
+            workCfg,
+            pkt.currentPass.hasStageToWorldMatrix ? &pkt.currentPass.stageToWorldMatrix : nullptr);
     }
 
     // 预测下一显示周期的 HMD 双眼姿态并连同手部/武器输入快照发布给 TID_Client
@@ -5661,6 +5701,7 @@ void VRGamePresenter::Shutdown() {
         m_sharedAirshipDownwardBombSightActive = false;
         m_sharedAircraftDownwardBombSightActive = false;
         m_sharedCavalrySprintHeld = false;
+        m_sharedCavalryLanceChargeActive = false;
         m_sharedPendingRequestedVehicleSlot = -1;
     }
 
